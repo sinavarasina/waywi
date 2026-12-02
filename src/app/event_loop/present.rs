@@ -198,7 +198,13 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
             #[cfg(feature = "idle-notify")]
             wl.sync_idle_watches(&rt.sub_mgr.idle_watches, &rt.qh);
             #[cfg(feature = "clipboard")]
-            wl.set_clipboard_watching(!rt.sub_mgr.clipboard_subs.is_empty(), &rt.qh);
+            {
+                let watching = !rt.sub_mgr.clipboard_subs.is_empty();
+                let read_sensitive = rt.sub_mgr.clipboard_subs.iter().any(|(_, policy, _)| {
+                    *policy == crate::clipboard::ClipboardSensitivePolicy::ReadPayload
+                });
+                wl.set_clipboard_watching(watching, read_sensitive, &rt.qh);
+            }
         }
 
         rt.core

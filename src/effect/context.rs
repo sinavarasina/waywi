@@ -687,6 +687,53 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
         )
     }
 
+    /// Publishes sensitive UTF-8 text to the Wayland standard clipboard
+    /// (`ClipboardSelection::Clipboard`) annotated with standard privacy hints
+    /// (`x-kde-passwordManagerHint=secret`, `org.nspasteboard.ConcealedType`, and
+    /// `ExcludeClipboardContentFromMonitorProcessing`) so compliant clipboard managers do not log
+    /// it to persistent history.
+    #[cfg(feature = "clipboard")]
+    pub fn set_clipboard_secret_text(&mut self, text: impl Into<String>) -> Result<()> {
+        let bytes = text.into().into_bytes();
+        self.set_clipboard_secret(
+            crate::clipboard::ClipboardSelection::Clipboard,
+            vec![
+                ("text/plain;charset=utf-8".to_owned(), bytes.clone()),
+                ("UTF8_STRING".to_owned(), bytes.clone()),
+                ("text/plain".to_owned(), bytes),
+            ],
+        )
+    }
+
+    /// Publishes sensitive UTF-8 text to the Wayland primary selection
+    /// (`ClipboardSelection::Primary`) annotated with standard privacy hints.
+    #[cfg(feature = "clipboard")]
+    pub fn set_clipboard_primary_secret_text(&mut self, text: impl Into<String>) -> Result<()> {
+        let bytes = text.into().into_bytes();
+        self.set_clipboard_secret(
+            crate::clipboard::ClipboardSelection::Primary,
+            vec![
+                ("text/plain;charset=utf-8".to_owned(), bytes.clone()),
+                ("UTF8_STRING".to_owned(), bytes.clone()),
+                ("text/plain".to_owned(), bytes),
+            ],
+        )
+    }
+
+    /// Publishes arbitrary `(mime_type, payload)` entries annotated with standard cross-desktop
+    /// privacy/secret hints to the requested Wayland selection buffer.
+    #[cfg(feature = "clipboard")]
+    pub fn set_clipboard_secret(
+        &mut self,
+        selection: crate::clipboard::ClipboardSelection,
+        mut entries: Vec<(String, Vec<u8>)>,
+    ) -> Result<()> {
+        if !entries.is_empty() {
+            crate::clipboard::with_secret_privacy_hints(&mut entries);
+        }
+        self.set_clipboard(selection, entries)
+    }
+
     /// Publishes arbitrary `(mime_type, payload)` entries (or clears with an empty vector) to the
     /// requested Wayland selection buffer.
     #[cfg(feature = "clipboard")]

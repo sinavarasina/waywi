@@ -795,3 +795,208 @@ fn dbus_client_subhandles_and_options_contracts() {
     assert_ne!(PowerAction::Suspend, PowerAction::Reboot);
     let _ = BluetoothAgentReply::Reject;
 }
+
+#[cfg(feature = "clipboard")]
+#[test]
+fn clipboard_privacy_hints_policies_and_outbound_markers_contracts() {
+    use waywi::clipboard::{
+        Clipboard, ClipboardPrivacyHint, ClipboardSelection, ClipboardSensitivePolicy,
+        ClipboardSnapshot, ClipboardWatchOptions, MIME_AUTO_GENERATED_TYPE,
+        MIME_CAN_INCLUDE_IN_HISTORY, MIME_CONCEALED_TYPE, MIME_EXCLUDE_FROM_MONITOR,
+        MIME_KDE_PASSWORD_MANAGER_HINT, MIME_TRANSIENT_TYPE, classify_clipboard_privacy,
+        is_metadata_mime, is_sensitive_clipboard_offer, select_preferred_mime,
+        with_secret_privacy_hints,
+    };
+
+    let opts = ClipboardWatchOptions::new();
+    assert_eq!(opts.selection, None);
+    assert_eq!(opts.sensitive_policy, ClipboardSensitivePolicy::MetadataOnly);
+
+    let custom = ClipboardWatchOptions::new()
+        .selection(ClipboardSelection::Primary)
+        .sensitive_policy(ClipboardSensitivePolicy::Ignore);
+    assert_eq!(custom.selection, Some(ClipboardSelection::Primary));
+    assert_eq!(custom.sensitive_policy, ClipboardSensitivePolicy::Ignore);
+
+    let _sub_default = Clipboard::subscribe(|_| ());
+    let _sub_with = Clipboard::subscribe_with(custom, |_| ());
+
+    let kde_pw = vec![
+        "text/plain;charset=utf-8".to_owned(),
+        MIME_KDE_PASSWORD_MANAGER_HINT.to_owned(),
+    ];
+    assert_eq!(
+        classify_clipboard_privacy(&kde_pw),
+        Some(ClipboardPrivacyHint::PasswordManager)
+    );
+    assert!(is_sensitive_clipboard_offer(&kde_pw));
+    assert_eq!(
+        select_preferred_mime(&kde_pw),
+        Some("text/plain;charset=utf-8")
+    );
+
+    let keepass = vec!["application/x-keepass-entry".to_owned()];
+    assert_eq!(
+        classify_clipboard_privacy(&keepass),
+        Some(ClipboardPrivacyHint::PasswordManager)
+    );
+
+    let concealed = vec![MIME_CONCEALED_TYPE.to_owned(), "text/plain".to_owned()];
+    assert_eq!(
+        classify_clipboard_privacy(&concealed),
+        Some(ClipboardPrivacyHint::Concealed)
+    );
+
+    for marker in [
+        MIME_EXCLUDE_FROM_MONITOR,
+        MIME_CAN_INCLUDE_IN_HISTORY,
+        MIME_TRANSIENT_TYPE,
+        MIME_AUTO_GENERATED_TYPE,
+        "application/x-qt-windows-mime;value=\"ExcludeClipboardContentFromMonitorProcessing\"",
+    ] {
+        let offers = vec![marker.to_owned()];
+        assert_eq!(
+            classify_clipboard_privacy(&offers),
+            Some(ClipboardPrivacyHint::ExcludeFromHistory),
+            "expected ExcludeFromHistory for {marker}"
+        );
+        assert!(is_metadata_mime(marker));
+        assert_eq!(select_preferred_mime(&offers), None);
+    }
+
+    let plain = vec!["text/plain;charset=utf-8".to_owned(), "image/png".to_owned()];
+    assert_eq!(classify_clipboard_privacy(&plain), None);
+    assert!(!is_sensitive_clipboard_offer(&plain));
+
+    let mut outbound = vec![("text/plain;charset=utf-8".to_owned(), b"hunter2".to_vec())];
+    with_secret_privacy_hints(&mut outbound);
+    assert!(
+        outbound
+            .iter()
+            .any(|(m, v)| m == MIME_KDE_PASSWORD_MANAGER_HINT && v == b"secret")
+    );
+    assert!(
+        outbound
+            .iter()
+            .any(|(m, _)| m == MIME_CONCEALED_TYPE)
+    );
+    assert!(
+        outbound
+            .iter()
+            .any(|(m, v)| m == MIME_EXCLUDE_FROM_MONITOR && v == b"1")
+    );
+    // Idempotent when called twice.
+    let len_after_first = outbound.len();
+    with_secret_privacy_hints(&mut outbound);
+    assert_eq!(outbound.len(), len_after_first);
+
+    let snap = ClipboardSnapshot {
+        selection: ClipboardSelection::Clipboard,
+        mime_types: kde_pw,
+        text: None,
+        bytes: Vec::new(),
+        primary_mime: Some("text/plain;charset=utf-8".to_owned()),
+        cleared: false,
+        sensitive: true,
+        privacy_hint: Some(ClipboardPrivacyHint::PasswordManager),
+    };
+    assert!(snap.is_sensitive());
+}
+
+#[cfg(feature = "dbus")]
+#[test]
+fn polkit1_types_subscriptions_and_validation_contracts() {
+    use std::collections::HashMap;
+    use waywi::dbus::{
+        Dbus, DbusClient, PolkitAgentOptions, PolkitAgentReply, PolkitAuthResult,
+        PolkitAuthorityFeatures, PolkitCheckFlags, PolkitIdentity, PolkitIdentityKind,
+        PolkitImplicitAuthorization, PolkitSubject,
+    };
+
+    assert!(
+        PolkitAuthorityFeatures::TEMPORARY_AUTHORIZATION
+            .contains(PolkitAuthorityFeatures::TEMPORARY_AUTHORIZATION)
+    );
+    assert!(
+        (PolkitCheckFlags::ALLOW_USER_INTERACTION | PolkitCheckFlags::ALWAYS_CHECK)
+            .contains(PolkitCheckFlags::ALWAYS_CHECK)
+    );
+    assert_eq!(
+        PolkitImplicitAuthorization::from_wire(5),
+        PolkitImplicitAuthorization::Authorized
+    );
+    assert_eq!(
+        PolkitImplicitAuthorization::from_wire(3),
+        PolkitImplicitAuthorization::AuthenticationRequiredRetained
+    );
+    assert_eq!(
+        PolkitImplicitAuthorization::from_wire(99),
+        PolkitImplicitAuthorization::Unknown
+    );
+
+    let subj = PolkitSubject::current_process();
+    assert!(matches!(subj, PolkitSubject::UnixProcess { pid, .. } if pid == std::process::id()));
+    let sess = PolkitSubject::unix_session("42");
+    assert_eq!(
+        sess,
+        PolkitSubject::UnixSession {
+            session_id: "42".to_owned()
+        }
+    );
+    let bus = PolkitSubject::system_bus_name(":1.55");
+    assert_eq!(
+        bus,
+        PolkitSubject::SystemBusName {
+            name: ":1.55".to_owned()
+        }
+    );
+
+    let opts = PolkitAgentOptions::new()
+        .subject(sess.clone())
+        .locale("id_ID.UTF-8")
+        .object_path("/org/example/PolkitAgent")
+        .fallback(true);
+    assert_eq!(opts.subject, Some(sess));
+    assert_eq!(opts.locale.as_deref(), Some("id_ID.UTF-8"));
+    assert_eq!(opts.object_path.as_deref(), Some("/org/example/PolkitAgent"));
+    assert!(opts.fallback);
+
+    let _sub_agent = Dbus::polkit_agent(|_| ());
+    let _sub_agent_with = Dbus::polkit_agent_with(opts, |_| ());
+    let _sub_authority = Dbus::polkit_authority(|_| ());
+
+    let user = PolkitIdentity::unix_user(1000, Some("alice".to_owned()));
+    assert_eq!(user.identity_kind(), PolkitIdentityKind::UnixUser);
+    assert!(user.is_unix_user());
+    assert_eq!(user.display_name(), Some("alice"));
+    let group = PolkitIdentity::unix_group(27, Some("sudo".to_owned()));
+    assert_eq!(group.identity_kind(), PolkitIdentityKind::UnixGroup);
+    assert!(!group.is_unix_user());
+    assert_eq!(group.display_name(), Some("sudo"));
+    let netgroup = PolkitIdentity::unix_netgroup("admins");
+    assert_eq!(netgroup.identity_kind(), PolkitIdentityKind::UnixNetgroup);
+    assert_eq!(netgroup.display_name(), Some("admins"));
+
+    let mut details = HashMap::new();
+    details.insert("polkit.dismissed".to_owned(), "true".to_owned());
+    details.insert("polkit.temporary_authorization_id".to_owned(), "tmpauth1".to_owned());
+    let res = PolkitAuthResult {
+        is_authorized: false,
+        is_challenge: false,
+        details,
+    };
+    assert!(res.is_dismissed());
+    assert!(res.is_temporary());
+    assert_eq!(res.temporary_authorization_id(), Some("tmpauth1"));
+
+    let client = DbusClient::new();
+    let polkit = client.polkit();
+    assert!(polkit.cached_authority().is_none());
+    assert!(polkit.reply("missing", PolkitAgentReply::Cancel).is_err());
+    assert!(polkit.start_session("missing", "root").is_err());
+    assert!(polkit.authenticate("missing", "root", "pw").is_err());
+    assert!(polkit.submit_response("missing", "otp").is_err());
+    assert!(polkit.cancel("missing").is_err());
+    assert!(polkit.cancel_check_authorization("").is_err());
+    assert!(polkit.revoke_temporary_authorization_by_id("").is_err());
+}

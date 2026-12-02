@@ -8,7 +8,10 @@ pub use crate::animation::{
 pub use crate::app::{App, Application, GpuMemoryPolicy, HeadlessRuntime, MemoryConfig};
 pub use crate::capabilities::{Capabilities, Capability};
 #[cfg(feature = "clipboard")]
-pub use crate::clipboard::{Clipboard, ClipboardEvent, ClipboardSelection, ClipboardSnapshot};
+pub use crate::clipboard::{
+    Clipboard, ClipboardEvent, ClipboardPrivacyHint, ClipboardSelection, ClipboardSensitivePolicy,
+    ClipboardSnapshot, ClipboardWatchOptions,
+};
 pub use crate::desktop::{
     DesktopAction, DesktopEntry, DesktopSearchMatch, LaunchOptions, SpawnOptions, XdgBaseDirs,
     XdgIconLookup, XdgUserDirs, filter_launcher_entries, resolve_icon_path, scan_desktop_entries,
@@ -126,7 +129,10 @@ pub use crate::dbus::{
     NmSecretAgentEvent, NmSecretAgentReply, NmSecretAgentRequest, NmVpnState,
     NotificationCapabilities, NotificationCloseReason, NotificationEvent, NotificationUrgency,
     NotificationsClient, OutgoingNotification, PackageKitClient, PackageKitSnapshot,
-    PolkitAgentEvent, PolkitAgentReply, PolkitAuthRequest, PolkitClient, PortalClient,
+    PolkitActionDescription, PolkitAgentEvent, PolkitAgentOptions, PolkitAgentReply,
+    PolkitAuthRequest, PolkitAuthResult, PolkitAuthorityFeatures, PolkitAuthoritySnapshot,
+    PolkitCheckFlags, PolkitClient, PolkitIdentity, PolkitIdentityKind,
+    PolkitImplicitAuthorization, PolkitSubject, PolkitTemporaryAuthorization, PortalClient,
     PortalColorScheme, PortalFileChooserOptions, PortalFileFilter, PortalInhibitFlags,
     PortalOpenUriOptions, PortalScreenCastOptions, PortalScreenshotOptions, PortalSettingsSnapshot,
     PowerAction, PowerProfileKind, PowerProfileSnapshot, PowerProfilesClient, ScreenSaverClient,

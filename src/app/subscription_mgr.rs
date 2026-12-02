@@ -309,6 +309,7 @@ pub(crate) struct SubscriptionManager<M> {
     #[cfg(feature = "clipboard")]
     pub(crate) clipboard_subs: Vec<(
         Option<crate::clipboard::ClipboardSelection>,
+        crate::clipboard::ClipboardSensitivePolicy,
         FrameSharedFn<crate::clipboard::ClipboardEvent, M>,
     )>,
     #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
@@ -403,6 +404,16 @@ pub(crate) struct SubscriptionManager<M> {
     #[cfg(feature = "dbus")]
     pub(crate) dbus_polkit_agent:
         BroadcastSlot<crate::dbus::PolkitAgentEvent, crate::dbus::PolkitAgentWorker, M>,
+    #[cfg(feature = "dbus")]
+    polkit_agent_desired_options: Option<crate::dbus::PolkitAgentOptions>,
+    #[cfg(feature = "dbus")]
+    polkit_agent_active_options: Option<crate::dbus::PolkitAgentOptions>,
+    #[cfg(feature = "dbus")]
+    pub(crate) dbus_polkit_authority: BroadcastSlot<
+        crate::dbus::PolkitAuthoritySnapshot,
+        crate::dbus::worker::ServiceWatchWorker,
+        M,
+    >,
     #[cfg(feature = "dbus")]
     pub(crate) dbus_systemd_user:
         BroadcastSlot<crate::dbus::SystemdUnitsSnapshot, crate::dbus::SystemdUnitsWorker, M>,
@@ -531,6 +542,12 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             #[cfg(feature = "dbus")]
             dbus_polkit_agent: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
+            polkit_agent_desired_options: None,
+            #[cfg(feature = "dbus")]
+            polkit_agent_active_options: None,
+            #[cfg(feature = "dbus")]
+            dbus_polkit_authority: BroadcastSlot::new(),
+            #[cfg(feature = "dbus")]
             dbus_systemd_user: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
             dbus_systemd_system: BroadcastSlot::new(),
@@ -635,6 +652,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             self.dbus_nm_secret_agent.clear_subs();
             self.dbus_sensors.clear_subs();
             self.dbus_polkit_agent.clear_subs();
+            self.polkit_agent_desired_options = None;
+            self.dbus_polkit_authority.clear_subs();
             self.dbus_systemd_user.clear_subs();
             self.dbus_systemd_system.clear_subs();
             self.dbus_timedate.clear_subs();
@@ -691,8 +710,14 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     }
                 }
                 #[cfg(feature = "clipboard")]
-                SubscriptionSpec::Clipboard { selection, map, .. } => {
-                    self.clipboard_subs.push((*selection, map.clone()));
+                SubscriptionSpec::Clipboard {
+                    selection,
+                    sensitive_policy,
+                    map,
+                    ..
+                } => {
+                    self.clipboard_subs
+                        .push((*selection, *sensitive_policy, map.clone()));
                 }
                 #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
                 SubscriptionSpec::AudioSnapshot { map } => {
@@ -807,8 +832,15 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     self.dbus_sensors.subs.push(map.clone());
                 }
                 #[cfg(feature = "dbus")]
-                SubscriptionSpec::DbusPolkitAgent { map } => {
-                    self.dbus_polkit_agent.subs.push(map.clone());
+                SubscriptionSpec::DbusPolkitAgent(spec) => {
+                    if self.polkit_agent_desired_options.is_none() {
+                        self.polkit_agent_desired_options = Some(spec.options.clone());
+                    }
+                    self.dbus_polkit_agent.subs.push(spec.map.clone());
+                }
+                #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusPolkitAuthority { map } => {
+                    self.dbus_polkit_authority.subs.push(map.clone());
                 }
                 #[cfg(feature = "dbus")]
                 SubscriptionSpec::DbusSystemdUnits { bus, map } => match bus {
@@ -1361,15 +1393,32 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             sensors,
             crate::dbus::SensorsWorker::spawn
         );
+        if self.polkit_agent_desired_options != self.polkit_agent_active_options {
+            self.dbus_polkit_agent.cleanup(loop_handle);
+            self.polkit_agent_active_options = None;
+        }
+        let polkit_opts = self.polkit_agent_desired_options.clone();
         self.dbus_polkit_agent.sync_worker_lazy(
             loop_handle,
             || |_| {},
             |tx| {
                 crate::dbus::PolkitAgentWorker::spawn(
+                    polkit_opts.clone().unwrap_or_default(),
                     tx,
-                    std::sync::Arc::clone(&dbus_client.polkit_agent_pending),
+                    std::sync::Arc::clone(&dbus_client.polkit_agent_state),
                 )
             },
+        );
+        self.polkit_agent_active_options = if self.dbus_polkit_agent.subs.is_empty() {
+            None
+        } else {
+            self.polkit_agent_desired_options.clone()
+        };
+        sync_cached_shared!(
+            self.dbus_polkit_authority,
+            sys_bus,
+            polkit_authority,
+            crate::dbus::spawn_polkit_authority_worker
         );
         sync_cached_shared!(
             self.dbus_systemd_user,
@@ -1554,6 +1603,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             self.dbus_nm_secret_agent.cleanup(loop_handle);
             self.dbus_sensors.cleanup(loop_handle);
             self.dbus_polkit_agent.cleanup(loop_handle);
+            self.polkit_agent_active_options = None;
+            self.dbus_polkit_authority.cleanup(loop_handle);
             self.dbus_systemd_user.cleanup(loop_handle);
             self.dbus_systemd_system.cleanup(loop_handle);
             self.dbus_timedate.cleanup(loop_handle);

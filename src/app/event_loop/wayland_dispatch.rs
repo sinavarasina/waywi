@@ -407,17 +407,44 @@ fn dispatch_clipboard_event<M: Clone + 'static>(
     rt: &LoopRuntime<M>,
     clip_ev: crate::clipboard::ClipboardEvent,
 ) {
+    use crate::clipboard::{ClipboardEvent, ClipboardSensitivePolicy, ClipboardSnapshot};
+
     let mut guard = rt.inbox.borrow_mut();
-    for (filter_sel, map) in &rt.sub_mgr.clipboard_subs {
-        let matches = match (filter_sel, &clip_ev) {
-            (None, _) => true,
-            (Some(_), crate::clipboard::ClipboardEvent::Error(_)) => true,
-            (Some(expected), crate::clipboard::ClipboardEvent::Changed(snap)) => {
-                *expected == snap.selection
+    for (filter_sel, policy, map) in &rt.sub_mgr.clipboard_subs {
+        match (filter_sel, &clip_ev) {
+            (_, ClipboardEvent::Error(_)) => {
+                guard.messages.push_back(map.call(clip_ev.clone()));
             }
-        };
-        if matches {
-            guard.messages.push_back(map.call(clip_ev.clone()));
+            (expected, ClipboardEvent::Changed(snap)) => {
+                if let Some(sel) = expected
+                    && *sel != snap.selection
+                {
+                    continue;
+                }
+                if snap.sensitive {
+                    match policy {
+                        ClipboardSensitivePolicy::Ignore => continue,
+                        ClipboardSensitivePolicy::MetadataOnly => {
+                            let redacted = ClipboardEvent::Changed(ClipboardSnapshot {
+                                selection: snap.selection,
+                                mime_types: snap.mime_types.clone(),
+                                text: None,
+                                bytes: Vec::new(),
+                                primary_mime: None,
+                                cleared: snap.cleared,
+                                sensitive: true,
+                                privacy_hint: snap.privacy_hint,
+                            });
+                            guard.messages.push_back(map.call(redacted));
+                        }
+                        ClipboardSensitivePolicy::ReadPayload => {
+                            guard.messages.push_back(map.call(clip_ev.clone()));
+                        }
+                    }
+                } else {
+                    guard.messages.push_back(map.call(clip_ev.clone()));
+                }
+            }
         }
     }
 }

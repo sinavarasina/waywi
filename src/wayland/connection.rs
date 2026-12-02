@@ -384,9 +384,15 @@ impl WaylandState {
     }
 
     #[cfg(feature = "clipboard")]
-    pub(crate) fn set_clipboard_watching(&mut self, watching: bool, qh: &QueueHandle<Self>) {
+    pub(crate) fn set_clipboard_watching(
+        &mut self,
+        watching: bool,
+        read_sensitive_payload: bool,
+        qh: &QueueHandle<Self>,
+    ) {
         let seat = self.seat_state.seats().next();
-        self.clipboard.set_watching(watching, seat.as_ref(), qh);
+        self.clipboard
+            .set_watching(watching, read_sensitive_payload, seat.as_ref(), qh);
     }
 
     fn populate_wayland_capabilities(&self, caps: &mut Capabilities) {

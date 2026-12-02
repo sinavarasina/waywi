@@ -29,7 +29,8 @@ use wayland_protocols_wlr::data_control::v1::client::{
 
 use crate::capabilities::Capability;
 use crate::clipboard::{
-    ClipboardEvent, ClipboardSelection, ClipboardSnapshot, select_preferred_mime,
+    ClipboardEvent, ClipboardPrivacyHint, ClipboardSelection, ClipboardSnapshot,
+    classify_clipboard_privacy, select_preferred_mime,
 };
 use crate::error::{Result, WaywiError};
 use crate::wayland::connection::WaylandState;
@@ -117,6 +118,8 @@ struct ClipReadMeta {
     selection: ClipboardSelection,
     mime_types: Vec<String>,
     primary_mime: String,
+    sensitive: bool,
+    privacy_hint: Option<ClipboardPrivacyHint>,
 }
 
 /// Manages Wayland clipboard / primary-selection watches and outbound data sources on `calloop`.
@@ -125,6 +128,7 @@ pub(crate) struct WaylandClipboardState {
     manager: Option<ManagerProxy>,
     device: Option<DeviceProxy>,
     watching: bool,
+    read_sensitive_payload: bool,
     pending_offers: HashMap<ObjectId, (OfferProxy, Vec<String>)>,
     active_clipboard_offer: Option<OfferProxy>,
     active_primary_offer: Option<OfferProxy>,
@@ -192,10 +196,12 @@ impl WaylandClipboardState {
     pub(crate) fn set_watching(
         &mut self,
         watching: bool,
+        read_sensitive_payload: bool,
         seat: Option<&wl_seat::WlSeat>,
         qh: &QueueHandle<WaylandState>,
     ) {
         self.watching = watching;
+        self.read_sensitive_payload = read_sensitive_payload;
         if watching {
             self.ensure_device(seat, qh);
         } else if self.active_sources.is_empty()
@@ -405,6 +411,8 @@ fn handle_selection(
                     bytes: Vec::new(),
                     primary_mime: None,
                     cleared: true,
+                    sensitive: false,
+                    privacy_hint: None,
                 },
             )));
         return;
@@ -413,6 +421,33 @@ fn handle_selection(
     let Some((offer, mime_types)) = state.clipboard.pending_offers.remove(&id) else {
         return;
     };
+    let privacy_hint = classify_clipboard_privacy(&mime_types);
+    let sensitive = privacy_hint.is_some();
+
+    // Privacy fast path: never call `receive()` or pull secret bytes through a pipe unless a
+    // subscriber explicitly opted into `ClipboardSensitivePolicy::ReadPayload`.
+    if sensitive && !state.clipboard.read_sensitive_payload {
+        match selection {
+            ClipboardSelection::Clipboard => state.clipboard.active_clipboard_offer = Some(offer),
+            ClipboardSelection::Primary => state.clipboard.active_primary_offer = Some(offer),
+        }
+        state
+            .events
+            .push_back(WaylandEvent::Clipboard(ClipboardEvent::Changed(
+                ClipboardSnapshot {
+                    selection,
+                    mime_types,
+                    text: None,
+                    bytes: Vec::new(),
+                    primary_mime: None,
+                    cleared: false,
+                    sensitive: true,
+                    privacy_hint,
+                },
+            )));
+        return;
+    }
+
     let preferred = select_preferred_mime(&mime_types).map(str::to_owned);
     let Some(target_mime) = preferred else {
         match selection {
@@ -429,6 +464,8 @@ fn handle_selection(
                     bytes: Vec::new(),
                     primary_mime: None,
                     cleared: false,
+                    sensitive,
+                    privacy_hint,
                 },
             )));
         return;
@@ -455,7 +492,17 @@ fn handle_selection(
         ClipboardSelection::Primary => state.clipboard.active_primary_offer = Some(offer),
     }
 
-    register_clipboard_pipe_reader(state, read_fd, selection, mime_types, target_mime);
+    register_clipboard_pipe_reader(
+        state,
+        read_fd,
+        ClipReadMeta {
+            selection,
+            mime_types,
+            primary_mime: target_mime,
+            sensitive,
+            privacy_hint,
+        },
+    );
 }
 
 fn on_clipboard_read_done(state: &mut WaylandState, meta: ClipReadMeta, outcome: PipeReadOutcome) {
@@ -469,6 +516,8 @@ fn on_clipboard_read_done(state: &mut WaylandState, meta: ClipReadMeta, outcome:
                 bytes: buf,
                 primary_mime: Some(meta.primary_mime),
                 cleared: false,
+                sensitive: meta.sensitive,
+                privacy_hint: meta.privacy_hint,
             })
         }
         PipeReadOutcome::Overflow => {
@@ -482,18 +531,7 @@ fn on_clipboard_read_done(state: &mut WaylandState, meta: ClipReadMeta, outcome:
     state.events.push_back(WaylandEvent::Clipboard(event));
 }
 
-fn register_clipboard_pipe_reader(
-    state: &mut WaylandState,
-    read_fd: OwnedFd,
-    selection: ClipboardSelection,
-    mime_types: Vec<String>,
-    primary_mime: String,
-) {
-    let meta = ClipReadMeta {
-        selection,
-        mime_types,
-        primary_mime,
-    };
+fn register_clipboard_pipe_reader(state: &mut WaylandState, read_fd: OwnedFd, meta: ClipReadMeta) {
     if let Err((_, reason)) = PipeIoTracker::start_read(
         state,
         |wl| &mut wl.clipboard.pipe_io,

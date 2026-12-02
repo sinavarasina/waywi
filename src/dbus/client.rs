@@ -23,7 +23,7 @@ use super::modem::{ModemClient, ModemSnapshot};
 use super::mpris::{MprisClient, MprisSnapshot};
 use super::network_manager::{NetworkManagerClient, NetworkManagerSnapshot};
 use super::notifications::NotificationsClient;
-use super::polkit::PolkitClient;
+use super::polkit::{PolkitAuthoritySnapshot, PolkitClient};
 use super::portal_settings::{PortalClient, PortalSettingsSnapshot};
 use super::power_profiles::{PowerProfileSnapshot, PowerProfilesClient};
 use super::secrets::SecretsClient;
@@ -746,6 +746,7 @@ pub(crate) struct DbusSnapshotCache {
     pub(crate) modem: RwLock<Option<ModemSnapshot>>,
     pub(crate) tray: RwLock<Option<Vec<TrayItemSnapshot>>>,
     pub(crate) sensors: RwLock<Option<SensorProxySnapshot>>,
+    pub(crate) polkit_authority: RwLock<Option<PolkitAuthoritySnapshot>>,
     pub(crate) systemd_user: RwLock<Option<SystemdUnitsSnapshot>>,
     pub(crate) systemd_system: RwLock<Option<SystemdUnitsSnapshot>>,
     pub(crate) timedate: RwLock<Option<TimedateSnapshot>>,
@@ -776,6 +777,7 @@ impl DbusSnapshotCache {
         clear_slot(&self.modem);
         clear_slot(&self.tray);
         clear_slot(&self.sensors);
+        clear_slot(&self.polkit_authority);
         clear_slot(&self.systemd_user);
         clear_slot(&self.systemd_system);
         clear_slot(&self.timedate);
@@ -829,7 +831,7 @@ pub struct DbusClient {
     pub(crate) notifications_state: Arc<super::notifications::NotificationServerState>,
     pub(crate) bluetooth_agent_pending: super::bluetooth::PendingAgentMap,
     pub(crate) nm_secret_agent_pending: super::network_manager::PendingNmSecretMap,
-    pub(crate) polkit_agent_pending: super::polkit::PendingPolkitMap,
+    pub(crate) polkit_agent_state: Arc<super::polkit::PolkitAgentSharedState>,
     cache_snapshots: bool,
     idle_disconnect: bool,
 }
@@ -862,7 +864,7 @@ impl DbusClient {
             notifications_state: Arc::new(super::notifications::NotificationServerState::default()),
             bluetooth_agent_pending: Arc::new(Mutex::new(HashMap::new())),
             nm_secret_agent_pending: Arc::new(Mutex::new(HashMap::new())),
-            polkit_agent_pending: Arc::new(Mutex::new(HashMap::new())),
+            polkit_agent_state: Arc::new(super::polkit::PolkitAgentSharedState::default()),
             cache_snapshots,
             idle_disconnect,
         }

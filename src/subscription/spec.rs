@@ -40,6 +40,14 @@ pub(crate) struct GlobalShortcutsSpec<M> {
     pub(crate) map: FrameSharedFn<crate::dbus::GlobalShortcutEvent, M>,
 }
 
+/// Boxed payload for [`SubscriptionSpec::DbusPolkitAgent`] so the enum stays compact.
+#[cfg(feature = "dbus")]
+#[derive(Clone)]
+pub(crate) struct DbusPolkitAgentSpec<M> {
+    pub(crate) options: crate::dbus::PolkitAgentOptions,
+    pub(crate) map: FrameSharedFn<crate::dbus::PolkitAgentEvent, M>,
+}
+
 /// Internal subscription descriptor kinds reconciled by the runtime.
 #[derive(Clone)]
 pub(crate) enum SubscriptionSpec<M> {
@@ -145,6 +153,7 @@ pub(crate) enum SubscriptionSpec<M> {
     Clipboard {
         key: SubscriptionKey,
         selection: Option<crate::clipboard::ClipboardSelection>,
+        sensitive_policy: crate::clipboard::ClipboardSensitivePolicy,
         map: FrameSharedFn<crate::clipboard::ClipboardEvent, M>,
     },
     #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
@@ -241,8 +250,10 @@ pub(crate) enum SubscriptionSpec<M> {
         map: FrameSharedFn<crate::dbus::SensorProxySnapshot, M>,
     },
     #[cfg(feature = "dbus")]
-    DbusPolkitAgent {
-        map: FrameSharedFn<crate::dbus::PolkitAgentEvent, M>,
+    DbusPolkitAgent(Box<DbusPolkitAgentSpec<M>>),
+    #[cfg(feature = "dbus")]
+    DbusPolkitAuthority {
+        map: FrameSharedFn<crate::dbus::PolkitAuthoritySnapshot, M>,
     },
     #[cfg(feature = "dbus")]
     DbusSystemdUnits {
@@ -423,6 +434,14 @@ impl<M: 'static> Subscription<M> {
                             map: compose(mapper, map),
                         }))
                     }
+                    #[cfg(feature = "dbus")]
+                    SubscriptionSpec::DbusPolkitAgent(spec) => {
+                        let DbusPolkitAgentSpec { options, map } = *spec;
+                        SubscriptionSpec::DbusPolkitAgent(Box::new(DbusPolkitAgentSpec {
+                            options,
+                            map: compose(mapper, map),
+                        }))
+                    }
                     $(
                         $(#[$meta])*
                         SubscriptionSpec::$variant { $($field,)* map } => SubscriptionSpec::$variant {
@@ -500,7 +519,7 @@ impl<M: 'static> Subscription<M> {
             #[cfg(feature = "dbus")]
             DbusSensors {},
             #[cfg(feature = "dbus")]
-            DbusPolkitAgent {},
+            DbusPolkitAuthority {},
             #[cfg(feature = "dbus")]
             DbusSystemdUnits { bus },
             #[cfg(feature = "dbus")]
@@ -522,7 +541,7 @@ impl<M: 'static> Subscription<M> {
             #[cfg(feature = "idle-notify")]
             IdleNotify { key, timeout, input_only },
             #[cfg(feature = "clipboard")]
-            Clipboard { key, selection },
+            Clipboard { key, selection, sensitive_policy },
             #[cfg(feature = "control-ipc")]
             ControlSocket { key, path },
         };

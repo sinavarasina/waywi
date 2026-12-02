@@ -162,6 +162,7 @@ pub(crate) fn collect_sources<M: Clone + 'static>(
         rt.sub_mgr.dbus_nm_secret_agent.drain_into(messages);
         rt.sub_mgr.dbus_sensors.drain_into(messages);
         rt.sub_mgr.dbus_polkit_agent.drain_into(messages);
+        rt.sub_mgr.dbus_polkit_authority.drain_into(messages);
         rt.sub_mgr.dbus_systemd_user.drain_into(messages);
         rt.sub_mgr.dbus_systemd_system.drain_into(messages);
         rt.sub_mgr.dbus_timedate.drain_into(messages);
