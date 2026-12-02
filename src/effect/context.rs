@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use crate::asset::{AssetCache, AssetId, AssetRetention};
 use crate::capabilities::{Capabilities, Capability};
-#[cfg(feature = "foreign-toplevel")]
-use crate::display::OutputId;
 #[cfg(feature = "gamma-control")]
 use crate::display::Output;
+#[cfg(feature = "foreign-toplevel")]
+use crate::display::OutputId;
 use crate::display::OutputInfo;
 use crate::error::{Result, WaywiError};
 use crate::image::ImageAsset;
@@ -16,12 +16,12 @@ use crate::input::VirtualKeyState;
 use crate::memory::MemoryConfig;
 use crate::surface::{IntoSurfaceKey, SurfaceKey};
 use crate::system::SystemProviders;
-#[cfg(feature = "ext-workspace")]
-use crate::wayland_ext::{ExtWorkspaceGroupId, ExtWorkspaceId};
 #[cfg(feature = "foreign-toplevel")]
 use crate::wayland_ext::ForeignToplevelId;
 #[cfg(feature = "gamma-control")]
 use crate::wayland_ext::GammaRamp;
+#[cfg(feature = "ext-workspace")]
+use crate::wayland_ext::{ExtWorkspaceGroupId, ExtWorkspaceId};
 #[cfg(feature = "screencopy")]
 use crate::wayland_ext::{ScreencopyFrame, ScreencopyTarget};
 
@@ -859,12 +859,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     ) -> usize {
         let shared = crate::text::SharedStr::from_str_inline_or_arc(text);
         let style = crate::text::TextMeasureStyle::from_options(options);
-        self.text_engine.hit_test_text_byte(
-            &shared,
-            style,
-            point,
-            options.scale,
-            self.frame_seq,
-        )
+        self.text_engine
+            .hit_test_text_byte(&shared, style, point, options.scale, self.frame_seq)
     }
 }

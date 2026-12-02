@@ -160,8 +160,9 @@ impl CpuSampler {
             self.cpufreq_paths.clear();
             self.cpufreq_paths.reserve(logical_cores);
             for core in 0..logical_cores {
-                let scaling =
-                    PathBuf::from(format!("/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_cur_freq"));
+                let scaling = PathBuf::from(format!(
+                    "/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_cur_freq"
+                ));
                 if scaling.exists() {
                     self.cpufreq_paths.push(Some(scaling));
                 } else {

@@ -64,6 +64,8 @@ pub use crate::text::{
     TextLayoutOptions, TextOverflow, TextSelectionMetrics, TextSpan,
 };
 pub use crate::timer::Timer;
+#[cfg(feature = "gamma-control")]
+pub use crate::wayland_ext::GammaRamp;
 #[cfg(feature = "ext-workspace")]
 pub use crate::wayland_ext::{
     ExtWorkspace, ExtWorkspaceCapabilities, ExtWorkspaceGroupId, ExtWorkspaceGroupInfo,
@@ -74,8 +76,6 @@ pub use crate::wayland_ext::{
     ForeignToplevel, ForeignToplevelId, ForeignToplevelInfo, ForeignToplevelSnapshot,
     ForeignToplevelState,
 };
-#[cfg(feature = "gamma-control")]
-pub use crate::wayland_ext::GammaRamp;
 #[cfg(feature = "screencopy")]
 pub use crate::wayland_ext::{ScreencopyFrame, ScreencopyTarget};
 #[cfg(feature = "session-lock")]

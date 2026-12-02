@@ -7,8 +7,6 @@ use crate::arena::FrameArenaPool;
 use crate::asset::{AssetCache, AssetId};
 use crate::capabilities::{Capabilities, Capability};
 use crate::display::OutputInfo;
-#[cfg(feature = "clipboard")]
-use crate::effect::context::ClipboardSetter;
 #[cfg(feature = "ext-workspace")]
 use crate::effect::ExtWorkspaceAction;
 #[cfg(feature = "foreign-toplevel")]
@@ -19,6 +17,8 @@ use crate::effect::GammaAction;
 use crate::effect::ScreencopyCallback;
 #[cfg(feature = "virtual-keyboard")]
 use crate::effect::VirtualKeyboardAction;
+#[cfg(feature = "clipboard")]
+use crate::effect::context::ClipboardSetter;
 use crate::effect::{
     ActivationCallback, AssetCallback, AsyncAssetWorker, AsyncTaskWorker, BlockingTaskCallback,
     DragStartRequest, EffectCtx,

@@ -146,18 +146,21 @@ impl WaylandPointerConstraintsState {
             if let Some((_, c)) = self.active.remove(&wl_id) {
                 c.destroy();
             }
-            if let (Some(cmgr), Some(ptr), Some((surf, mode))) =
-                (&self.constraints_mgr, fallback_pointer, self.desired.get(&wl_id))
-            {
-                let next = match mode {
-                    PointerConstraintMode::Locked => ActiveConstraint::Locked(
-                        cmgr.lock_pointer(surf, ptr, None, Lifetime::Persistent, qh, ()),
-                    ),
-                    PointerConstraintMode::Confined => ActiveConstraint::Confined(
-                        cmgr.confine_pointer(surf, ptr, None, Lifetime::Persistent, qh, ()),
-                    ),
-                    PointerConstraintMode::None => continue,
-                };
+            if let (Some(cmgr), Some(ptr), Some((surf, mode))) = (
+                &self.constraints_mgr,
+                fallback_pointer,
+                self.desired.get(&wl_id),
+            ) {
+                let next =
+                    match mode {
+                        PointerConstraintMode::Locked => ActiveConstraint::Locked(
+                            cmgr.lock_pointer(surf, ptr, None, Lifetime::Persistent, qh, ()),
+                        ),
+                        PointerConstraintMode::Confined => ActiveConstraint::Confined(
+                            cmgr.confine_pointer(surf, ptr, None, Lifetime::Persistent, qh, ()),
+                        ),
+                        PointerConstraintMode::None => continue,
+                    };
                 self.active.insert(wl_id, (ptr.id(), next));
             }
         }

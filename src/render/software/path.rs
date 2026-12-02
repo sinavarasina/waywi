@@ -113,8 +113,10 @@ pub(crate) fn build_rounded_rect_path(
         return Some(tiny_skia::PathBuilder::from_rect(r));
     }
 
-    let [tl, tr, br, bl] =
-        radius.clamped(crate::geometry::LogicalSize::new(rect.width, rect.height), scale);
+    let [tl, tr, br, bl] = radius.clamped(
+        crate::geometry::LogicalSize::new(rect.width, rect.height),
+        scale,
+    );
 
     // Kappa approximation for quarter-circle cubic Beziers.
     const K: f32 = 0.552_284_8;

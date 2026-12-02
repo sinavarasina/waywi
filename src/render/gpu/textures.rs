@@ -587,7 +587,8 @@ impl GpuTextureCache {
             && needed <= MAX_TEXT_SCRATCH_RETAIN_BYTES
         {
             self.text_scratch_rgba.clear();
-            self.text_scratch_rgba.shrink_to(MAX_TEXT_SCRATCH_RETAIN_BYTES);
+            self.text_scratch_rgba
+                .shrink_to(MAX_TEXT_SCRATCH_RETAIN_BYTES);
         }
         let id = id?;
         let entry = CachedGpuImage {

@@ -808,17 +808,17 @@ async fn run_tray_worker(
 
     let (conn, is_watcher_owner) = match watcher_attempt {
         Ok(c) => (c, true),
-        Err(_) => match super::client::connect_shared_bus_async(DbusBus::Session, &shared_session)
-            .await
-        {
-            Ok(c) => (c, false),
-            Err(e) => {
-                let _ = sender.send(TrayEvent::Error(format!(
-                    "failed to connect session D-Bus for tray: {e}"
-                )));
-                return;
+        Err(_) => {
+            match super::client::connect_shared_bus_async(DbusBus::Session, &shared_session).await {
+                Ok(c) => (c, false),
+                Err(e) => {
+                    let _ = sender.send(TrayEvent::Error(format!(
+                        "failed to connect session D-Bus for tray: {e}"
+                    )));
+                    return;
+                }
             }
-        },
+        }
     };
 
     let host_name = format!("org.kde.StatusNotifierHost-{}", std::process::id());

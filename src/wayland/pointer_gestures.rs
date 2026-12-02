@@ -14,9 +14,9 @@ use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gestures_v1::{self, ZwpPointerGesturesV1},
 };
 
+use crate::display::RetainedSurfaceKey;
 use crate::geometry::Point;
 use crate::input::{GestureEvent, GestureKind, GesturePhase};
-use crate::display::RetainedSurfaceKey;
 use crate::wayland::connection::WaylandState;
 use crate::wayland::surface_state::WaylandEvent;
 

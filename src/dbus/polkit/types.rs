@@ -626,7 +626,10 @@ mod tests {
 
         let mut details = HashMap::new();
         details.insert("polkit.dismissed".into(), "true".into());
-        details.insert("polkit.temporary_authorization_id".into(), "tmpauth1".into());
+        details.insert(
+            "polkit.temporary_authorization_id".into(),
+            "tmpauth1".into(),
+        );
         let res = PolkitAuthResult {
             is_authorized: false,
             is_challenge: false,

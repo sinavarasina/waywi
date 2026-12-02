@@ -579,13 +579,8 @@ impl TextEngine {
                 occ.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(vac) => {
-                let (cached, may_have_mapped_fonts) = shape_text_buffer(
-                    font_system,
-                    swash_cache,
-                    seen_font_ids,
-                    params,
-                    frame_seq,
-                );
+                let (cached, may_have_mapped_fonts) =
+                    shape_text_buffer(font_system, swash_cache, seen_font_ids, params, frame_seq);
                 if may_have_mapped_fonts
                     && !*font_system_bloated
                     && exceeds_mapped_font_limit_db(font_system.db(), *max_mapped_font_files)
@@ -643,13 +638,8 @@ impl TextEngine {
                 occ.into_mut()
             }
             std::collections::hash_map::Entry::Vacant(vac) => {
-                let (cached, may_have_mapped_fonts) = shape_text_buffer(
-                    font_system,
-                    swash_cache,
-                    seen_font_ids,
-                    params,
-                    frame_seq,
-                );
+                let (cached, may_have_mapped_fonts) =
+                    shape_text_buffer(font_system, swash_cache, seen_font_ids, params, frame_seq);
                 if may_have_mapped_fonts
                     && !*font_system_bloated
                     && exceeds_mapped_font_limit_db(font_system.db(), *max_mapped_font_files)
@@ -1355,20 +1345,10 @@ mod tests {
         assert_eq!(m_empty.cursor_y, LogicalPx::ZERO);
         assert!(m_empty.line_height.0 > 16.0);
 
-        let narrow = engine.measure_text_cursor(
-            &SharedStr::from("iii"),
-            style,
-            3,
-            ScaleFactor::ONE,
-            2,
-        );
-        let wide = engine.measure_text_cursor(
-            &SharedStr::from("WWW"),
-            style,
-            3,
-            ScaleFactor::ONE,
-            3,
-        );
+        let narrow =
+            engine.measure_text_cursor(&SharedStr::from("iii"), style, 3, ScaleFactor::ONE, 2);
+        let wide =
+            engine.measure_text_cursor(&SharedStr::from("WWW"), style, 3, ScaleFactor::ONE, 3);
         assert!(
             narrow.cursor_x.0 > 0.0 && narrow.cursor_x.0 < wide.cursor_x.0,
             "proportional sans font must measure `iii` ({:?}) narrower than `WWW` ({:?})",
@@ -1388,8 +1368,7 @@ mod tests {
         // Unaligned byte offset into multi-byte UTF-8 and multiline newline increments cursor_y.
         let multi = SharedStr::from("a\n日本");
         let line1 = engine.measure_text_cursor(&multi, style, 3, ScaleFactor::ONE, 5); // lands inside '日' -> snaps to line 1 col 0
-        let line1_end =
-            engine.measure_text_cursor(&multi, style, multi.len(), ScaleFactor::ONE, 5);
+        let line1_end = engine.measure_text_cursor(&multi, style, multi.len(), ScaleFactor::ONE, 5);
         assert!(line1.cursor_y.0 >= line1.line_height.0 - 0.01);
         assert_eq!(line1.cursor_x, LogicalPx::ZERO);
         assert!(line1_end.cursor_x.0 > 0.0);

@@ -152,8 +152,7 @@ async fn run_portal_worker(
     shared_session: super::client::DbusSharedBus,
     stop_sig: AsyncStopSignal,
 ) {
-    let Ok(conn) =
-        super::client::connect_shared_bus_async(DbusBus::Session, &shared_session).await
+    let Ok(conn) = super::client::connect_shared_bus_async(DbusBus::Session, &shared_session).await
     else {
         let _ = sender.send(GlobalShortcutEvent::Unavailable(
             "session D-Bus connection unavailable".to_owned(),

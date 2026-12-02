@@ -699,11 +699,12 @@ fn wait_pa_wake(
         return;
     }
     guard = match timeout {
-        Some(dur) => wake
-            .1
-            .wait_timeout(guard, dur)
-            .unwrap_or_else(|e| e.into_inner())
-            .0,
+        Some(dur) => {
+            wake.1
+                .wait_timeout(guard, dur)
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+        }
         None => wake.1.wait(guard).unwrap_or_else(|e| e.into_inner()),
     };
     *guard = false;

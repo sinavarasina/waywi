@@ -234,11 +234,7 @@ fn wait_interruptible(stop: &(Mutex<bool>, Condvar), dur: Duration) -> bool {
     *guard
 }
 
-fn ddc_read_vcp(
-    dev_path: &Path,
-    vcp: u8,
-    stop: &(Mutex<bool>, Condvar),
-) -> Result<(u16, u16)> {
+fn ddc_read_vcp(dev_path: &Path, vcp: u8, stop: &(Mutex<bool>, Condvar)) -> Result<(u16, u16)> {
     let mut file = open_ddc_slave(dev_path)?;
     let req = encode_ddc_get_vcp(vcp);
     file.write_all(&req)?;
@@ -462,8 +458,13 @@ impl DdcWorker {
                             let target = ((f64::from(percent.clamp(0.0, 100.0)) / 100.0)
                                 * f64::from(max_lum))
                             .round() as u16;
-                            if ddc_write_vcp(&path, VCP_LUMINANCE, target.min(max_lum), &worker_stop)
-                                .is_ok()
+                            if ddc_write_vcp(
+                                &path,
+                                VCP_LUMINANCE,
+                                target.min(max_lum),
+                                &worker_stop,
+                            )
+                            .is_ok()
                                 && let Ok(mut g) = shared.lock()
                                 && let Some(m) = g.iter_mut().find(|m| m.i2c_bus == i2c_bus)
                             {

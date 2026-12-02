@@ -55,8 +55,10 @@ pub(super) fn draw_bitmap_region(
         let draw_y_px = (dy + cmd.affine.ty) * scale_f - tile.origin_y as f32;
         let prev_clip = tile.pixels.clip;
         if clip_to_box {
-            let bx = ((cmd.local_rect.x.0 + cmd.affine.tx) * scale_f).floor() as i32 - tile.origin_x;
-            let by = ((cmd.local_rect.y.0 + cmd.affine.ty) * scale_f).floor() as i32 - tile.origin_y;
+            let bx =
+                ((cmd.local_rect.x.0 + cmd.affine.tx) * scale_f).floor() as i32 - tile.origin_x;
+            let by =
+                ((cmd.local_rect.y.0 + cmd.affine.ty) * scale_f).floor() as i32 - tile.origin_y;
             let bw = (cmd.local_rect.width.0 * scale_f).ceil().max(0.0) as i32;
             let bh = (cmd.local_rect.height.0 * scale_f).ceil().max(0.0) as i32;
             let box_rect = BufferRect {

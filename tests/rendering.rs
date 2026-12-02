@@ -1338,8 +1338,8 @@ fn assert_rotated_cover_and_canvas_preserve_circular_clip(pref: RendererPreferen
                 4,
                 2,
                 &[
-                    0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0,
-                    255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
+                    0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
+                    0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
                 ],
             );
             Ok(SpinState {
@@ -1360,7 +1360,9 @@ fn assert_rotated_cover_and_canvas_preserve_circular_clip(pref: RendererPreferen
 
         fn view(state: &Self::State) -> Surfaces<Self::Message> {
             let mut s = Surfaces::new();
-            let spin = Transform::identity().pivot(0.5, 0.5).rotate_rad(state.angle);
+            let spin = Transform::identity()
+                .pivot(0.5, 0.5)
+                .rotate_rad(state.angle);
             s.push(
                 Surface::floating("spin-clip", Output::Primary)
                     .size((80.logical_px(), 30.logical_px()))

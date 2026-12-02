@@ -145,7 +145,9 @@ pub(crate) async fn enumerate_temporary_authorizations(
         )
         .await
         .map_err(|e| {
-            WaywiError::DbusError(format!("Polkit EnumerateTemporaryAuthorizations failed: {e}"))
+            WaywiError::DbusError(format!(
+                "Polkit EnumerateTemporaryAuthorizations failed: {e}"
+            ))
         })?;
     let raw: Vec<RawTemporaryAuthorization> = reply
         .body()
@@ -217,26 +219,26 @@ pub(crate) async fn read_authority_snapshot(
     .await?;
     let backend_name = dict_str(&props, "BackendName").unwrap_or_default();
     let backend_version = dict_str(&props, "BackendVersion").unwrap_or_default();
-    let backend_features =
-        PolkitAuthorityFeatures::from_bits_truncate(dict_u32(&props, "BackendFeatures").unwrap_or(0));
+    let backend_features = PolkitAuthorityFeatures::from_bits_truncate(
+        dict_u32(&props, "BackendFeatures").unwrap_or(0),
+    );
 
-    let temporary_authorizations = if backend_features
-        .contains(PolkitAuthorityFeatures::TEMPORARY_AUTHORIZATION)
-    {
-        let resolved;
-        let subj = match subject_override {
-            Some(s) => s,
-            None => {
-                resolved = resolve_default_subject(conn).await;
-                &resolved
-            }
+    let temporary_authorizations =
+        if backend_features.contains(PolkitAuthorityFeatures::TEMPORARY_AUTHORIZATION) {
+            let resolved;
+            let subj = match subject_override {
+                Some(s) => s,
+                None => {
+                    resolved = resolve_default_subject(conn).await;
+                    &resolved
+                }
+            };
+            enumerate_temporary_authorizations(conn, subj)
+                .await
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
-        enumerate_temporary_authorizations(conn, subj)
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
 
     Ok(PolkitAuthoritySnapshot {
         backend_name,

@@ -217,10 +217,10 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::input::AccessibleProps;
     use crate::asset::{AssetId, ImageAsset};
     use crate::geometry::Affine2D;
     use crate::image::ImageFilter;
+    use crate::input::AccessibleProps;
     use crate::input::{EventHandlers, NodeId};
     use crate::sprite::{FpsExt, Frames, PlaybackMode, SpriteSheet, SpriteTimeline};
     use crate::text::SharedStr;

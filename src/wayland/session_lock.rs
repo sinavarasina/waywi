@@ -10,9 +10,9 @@ use wayland_protocols::ext::session_lock::v1::client::{
 };
 
 use crate::capabilities::Capability;
+use crate::display::RetainedSurfaceKey;
 use crate::error::{Result, WaywiError};
 use crate::geometry::{LogicalPx, LogicalSize};
-use crate::display::RetainedSurfaceKey;
 use crate::wayland::connection::WaylandState;
 use crate::wayland::surface_state::WaylandEvent;
 use crate::wayland_ext::SessionLockEvent;

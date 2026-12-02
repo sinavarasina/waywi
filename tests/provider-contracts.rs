@@ -810,7 +810,10 @@ fn clipboard_privacy_hints_policies_and_outbound_markers_contracts() {
 
     let opts = ClipboardWatchOptions::new();
     assert_eq!(opts.selection, None);
-    assert_eq!(opts.sensitive_policy, ClipboardSensitivePolicy::MetadataOnly);
+    assert_eq!(
+        opts.sensitive_policy,
+        ClipboardSensitivePolicy::MetadataOnly
+    );
 
     let custom = ClipboardWatchOptions::new()
         .selection(ClipboardSelection::Primary)
@@ -864,7 +867,10 @@ fn clipboard_privacy_hints_policies_and_outbound_markers_contracts() {
         assert_eq!(select_preferred_mime(&offers), None);
     }
 
-    let plain = vec!["text/plain;charset=utf-8".to_owned(), "image/png".to_owned()];
+    let plain = vec![
+        "text/plain;charset=utf-8".to_owned(),
+        "image/png".to_owned(),
+    ];
     assert_eq!(classify_clipboard_privacy(&plain), None);
     assert!(!is_sensitive_clipboard_offer(&plain));
 
@@ -875,11 +881,7 @@ fn clipboard_privacy_hints_policies_and_outbound_markers_contracts() {
             .iter()
             .any(|(m, v)| m == MIME_KDE_PASSWORD_MANAGER_HINT && v == b"secret")
     );
-    assert!(
-        outbound
-            .iter()
-            .any(|(m, _)| m == MIME_CONCEALED_TYPE)
-    );
+    assert!(outbound.iter().any(|(m, _)| m == MIME_CONCEALED_TYPE));
     assert!(
         outbound
             .iter()
@@ -958,7 +960,10 @@ fn polkit1_types_subscriptions_and_validation_contracts() {
         .fallback(true);
     assert_eq!(opts.subject, Some(sess));
     assert_eq!(opts.locale.as_deref(), Some("id_ID.UTF-8"));
-    assert_eq!(opts.object_path.as_deref(), Some("/org/example/PolkitAgent"));
+    assert_eq!(
+        opts.object_path.as_deref(),
+        Some("/org/example/PolkitAgent")
+    );
     assert!(opts.fallback);
 
     let _sub_agent = Dbus::polkit_agent(|_| ());
@@ -979,7 +984,10 @@ fn polkit1_types_subscriptions_and_validation_contracts() {
 
     let mut details = HashMap::new();
     details.insert("polkit.dismissed".to_owned(), "true".to_owned());
-    details.insert("polkit.temporary_authorization_id".to_owned(), "tmpauth1".to_owned());
+    details.insert(
+        "polkit.temporary_authorization_id".to_owned(),
+        "tmpauth1".to_owned(),
+    );
     let res = PolkitAuthResult {
         is_authorized: false,
         is_challenge: false,

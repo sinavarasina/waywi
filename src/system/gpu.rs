@@ -34,8 +34,7 @@ impl GpuSampler {
         let nvidia_root = Path::new("/proc/driver/nvidia/gpus");
         let stale = self.cards.as_ref().is_none_or(|cards| {
             cards.iter().any(|c| {
-                !c.device_dir.is_dir()
-                    || c.hwmon_dir.as_ref().is_some_and(|h| !h.is_dir())
+                !c.device_dir.is_dir() || c.hwmon_dir.as_ref().is_some_and(|h| !h.is_dir())
             })
         });
         if stale {

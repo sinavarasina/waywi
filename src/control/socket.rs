@@ -661,8 +661,7 @@ fn insert_reply_writer<D: 'static>(
     let lh_cb = loop_handle.clone();
     let writer_src = Generic::new(stream, Interest::WRITE, Mode::Level);
     if let Ok(token) = loop_handle.insert_source(writer_src, move |_, fd, _| {
-        let finish = |pool_cb: &Rc<RefCell<PendingControlPool>>,
-                      lh_cb: &LoopHandle<'static, D>| {
+        let finish = |pool_cb: &Rc<RefCell<PendingControlPool>>, lh_cb: &LoopHandle<'static, D>| {
             let timer_to_remove = {
                 let mut p = pool_cb.borrow_mut();
                 p.reply_writers.remove(&writer_id);

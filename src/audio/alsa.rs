@@ -137,7 +137,9 @@ fn run_alsa_worker(
                     break;
                 };
                 match cmd_rx.recv_timeout(rem) {
-                    Ok(AudioCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Ok(AudioCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return;
+                    }
                     Ok(_) => {}
                     Err(mpsc::RecvTimeoutError::Timeout) => break,
                 }

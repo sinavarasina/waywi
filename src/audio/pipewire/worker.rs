@@ -1420,11 +1420,9 @@ pub(crate) fn run_worker_loop(
         if *guard || stop_flag.load(Ordering::Acquire) {
             break;
         }
-        let _ = stop_cv
-            .1
-            .wait_timeout_while(guard, backoff, |stopped| {
-                !*stopped && !stop_flag.load(Ordering::Acquire)
-            });
+        let _ = stop_cv.1.wait_timeout_while(guard, backoff, |stopped| {
+            !*stopped && !stop_flag.load(Ordering::Acquire)
+        });
     }
 }
 

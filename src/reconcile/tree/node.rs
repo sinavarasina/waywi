@@ -326,9 +326,7 @@ pub(super) fn relocate_retained_subtree<M>(
     node.bounds.y = node.bounds.y + dy;
     let (local_affine, affine, world_bounds) =
         compose_node_affine(node.bounds, node.local_transform, parent_affine);
-    let moved = world_bounds != old_world
-        || affine != node.affine
-        || node.clip_rect != parent_clip;
+    let moved = world_bounds != old_world || affine != node.affine || node.clip_rect != parent_clip;
     node.local_affine = local_affine;
     node.affine = affine;
     node.world_bounds = world_bounds;

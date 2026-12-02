@@ -1931,6 +1931,7 @@ fn animation_frames_subscription_and_new_surface_props_headless() {
         ticks: usize,
         rel_deltas: Vec<(f64, f64)>,
         dnd_drops: Vec<String>,
+        #[cfg(feature = "screencopy")]
         screencopy_res: Option<std::result::Result<[u8; 4], String>>,
     }
     #[derive(Clone)]
@@ -1938,7 +1939,9 @@ fn animation_frames_subscription_and_new_surface_props_headless() {
         Frame(Instant),
         Rel(RelativePointerEvent),
         Dnd(DndEvent),
+        #[cfg(feature = "screencopy")]
         Capture,
+        #[cfg(feature = "screencopy")]
         Captured(std::result::Result<[u8; 4], String>),
     }
     struct ExtApp;
@@ -1959,6 +1962,7 @@ fn animation_frames_subscription_and_new_surface_props_headless() {
                 ticks: 0,
                 rel_deltas: Vec::new(),
                 dnd_drops: Vec::new(),
+                #[cfg(feature = "screencopy")]
                 screencopy_res: None,
             })
         }
@@ -1967,6 +1971,7 @@ fn animation_frames_subscription_and_new_surface_props_headless() {
             msg: Self::Message,
             ctx: &mut EffectCtx<'_, Self::Message>,
         ) -> Result<()> {
+            let _ = ctx;
             match msg {
                 Msg::Frame(now) => {
                     state.ticks += 1;
@@ -1982,6 +1987,7 @@ fn animation_frames_subscription_and_new_surface_props_headless() {
                         .push(String::from_utf8_lossy(&data).into_owned());
                 }
                 Msg::Dnd(_) => {}
+                #[cfg(feature = "screencopy")]
                 Msg::Capture => {
                     ctx.capture_screen(ScreencopyTarget::Output(Output::Primary), false, |res| {
                         Msg::Captured(
@@ -1990,6 +1996,7 @@ fn animation_frames_subscription_and_new_surface_props_headless() {
                         )
                     });
                 }
+                #[cfg(feature = "screencopy")]
                 Msg::Captured(r) => state.screencopy_res = Some(r),
             }
             Ok(())
@@ -2072,32 +2079,36 @@ fn animation_frames_subscription_and_new_surface_props_headless() {
     ));
 
     // Honest headless screencopy: without a synthetic frame injected, must fail honestly.
-    rt.enqueue(Msg::Capture);
     let t_done = Instant::now() + Duration::from_millis(200);
+    #[cfg(feature = "screencopy")]
+    rt.enqueue(Msg::Capture);
     rt.step_at(t_done).unwrap();
     rt.step_at(t_done + Duration::from_millis(10)).unwrap();
-    assert!(
-        rt.state()
-            .screencopy_res
-            .as_ref()
-            .is_some_and(|r| r.is_err()),
-        "headless screencopy without injected synthetic frame must fail honestly"
-    );
+    #[cfg(feature = "screencopy")]
+    {
+        assert!(
+            rt.state()
+                .screencopy_res
+                .as_ref()
+                .is_some_and(|r| r.is_err()),
+            "headless screencopy without injected synthetic frame must fail honestly"
+        );
 
-    // Inject synthetic screencopy frame and verify exact pixel delivery.
-    rt.set_synthetic_screencopy(Some(ScreencopyFrame {
-        width: 2,
-        height: 1,
-        stride: 8,
-        rgba: vec![0, 0, 0, 255, 42, 128, 200, 255],
-    }));
-    rt.enqueue(Msg::Capture);
-    rt.step_at(t_done + Duration::from_millis(20)).unwrap();
-    rt.step_at(t_done + Duration::from_millis(30)).unwrap();
+        // Inject synthetic screencopy frame and verify exact pixel delivery.
+        rt.set_synthetic_screencopy(Some(ScreencopyFrame {
+            width: 2,
+            height: 1,
+            stride: 8,
+            rgba: vec![0, 0, 0, 255, 42, 128, 200, 255],
+        }));
+        rt.enqueue(Msg::Capture);
+        rt.step_at(t_done + Duration::from_millis(20)).unwrap();
+        rt.step_at(t_done + Duration::from_millis(30)).unwrap();
+        assert_eq!(rt.state().screencopy_res, Some(Ok([42, 128, 200, 255])));
+    }
 
     assert_eq!(rt.state().rel_deltas, vec![(3.0, -4.0)]);
     assert_eq!(rt.state().dnd_drops, vec!["dropped-ok".to_string()]);
-    assert_eq!(rt.state().screencopy_res, Some(Ok([42, 128, 200, 255])));
     assert!(!rt.state().animating);
     let ticks_settled = rt.state().ticks;
     rt.step_at(t_done + Duration::from_millis(100)).unwrap();
@@ -2206,10 +2217,13 @@ fn container_transform_transition_from_zero_scale_and_backout_opacity_clamp() {
 
 #[test]
 fn headless_records_protocol_actions_and_defaults_window_decoration_to_server() {
-    use waywi::app::headless::{
-        HeadlessDragStart, HeadlessExtWorkspaceAction, HeadlessToplevelAction,
-        HeadlessVirtualKeyboardAction,
-    };
+    use waywi::app::headless::HeadlessDragStart;
+    #[cfg(feature = "ext-workspace")]
+    use waywi::app::headless::HeadlessExtWorkspaceAction;
+    #[cfg(feature = "foreign-toplevel")]
+    use waywi::app::headless::HeadlessToplevelAction;
+    #[cfg(feature = "virtual-keyboard")]
+    use waywi::app::headless::HeadlessVirtualKeyboardAction;
 
     struct State;
     #[derive(Clone)]
@@ -2230,9 +2244,14 @@ fn headless_records_protocol_actions_and_defaults_window_decoration_to_server() 
         ) -> Result<()> {
             match msg {
                 Msg::FireActions => {
+                    #[cfg(feature = "foreign-toplevel")]
                     ctx.activate_toplevel(ForeignToplevelId(7))?;
-                    ctx.activate_ext_workspace(ExtWorkspaceId(3))?;
-                    ctx.create_ext_workspace(ExtWorkspaceGroupId(1), "code")?;
+                    #[cfg(feature = "ext-workspace")]
+                    {
+                        ctx.activate_ext_workspace(ExtWorkspaceId(3))?;
+                        ctx.create_ext_workspace(ExtWorkspaceGroupId(1), "code")?;
+                    }
+                    #[cfg(feature = "virtual-keyboard")]
                     ctx.virtual_key(30, VirtualKeyState::Pressed)?;
                     ctx.start_drag(
                         "default-win",
@@ -2266,10 +2285,12 @@ fn headless_records_protocol_actions_and_defaults_window_decoration_to_server() 
     rt.enqueue(Msg::FireActions);
     rt.step().unwrap();
 
+    #[cfg(feature = "foreign-toplevel")]
     assert_eq!(
         rt.recorded_toplevel_actions(),
         &[HeadlessToplevelAction::Activate(ForeignToplevelId(7))]
     );
+    #[cfg(feature = "ext-workspace")]
     assert_eq!(
         rt.recorded_ext_workspace_actions(),
         &[
@@ -2280,6 +2301,7 @@ fn headless_records_protocol_actions_and_defaults_window_decoration_to_server() 
             },
         ]
     );
+    #[cfg(feature = "virtual-keyboard")]
     assert_eq!(
         rt.recorded_virtual_keyboard_actions(),
         &[HeadlessVirtualKeyboardAction::Key {
@@ -2422,6 +2444,7 @@ fn flex_justify_and_min_max_layout_positions_children_accurately() {
 
 #[test]
 fn spawn_blocking_new_surface_protocols_and_gamma_actions_headless() {
+    #[cfg(feature = "gamma-control")]
     use waywi::app::headless::HeadlessGammaAction;
 
     struct ProtoState {
@@ -2435,6 +2458,7 @@ fn spawn_blocking_new_surface_protocols_and_gamma_actions_headless() {
     enum ProtoMsg {
         RunTask,
         TaskDone(u64),
+        #[cfg(feature = "gamma-control")]
         SetGamma,
     }
     struct ProtoApp;
@@ -2482,6 +2506,7 @@ fn spawn_blocking_new_surface_protocols_and_gamma_actions_headless() {
                 ProtoMsg::TaskDone(v) => {
                     state.computed = Some(v);
                 }
+                #[cfg(feature = "gamma-control")]
                 ProtoMsg::SetGamma => {
                     ctx.set_output_color_temperature(Output::Primary, 3500, 0.9)?;
                     ctx.set_output_gamma(Output::Primary, GammaRamp::identity(128))?;
@@ -2528,11 +2553,13 @@ fn spawn_blocking_new_surface_protocols_and_gamma_actions_headless() {
     }
 
     rt.enqueue(ProtoMsg::RunTask);
+    #[cfg(feature = "gamma-control")]
     rt.enqueue(ProtoMsg::SetGamma);
     rt.step().unwrap();
     // Inline blocking task delivers deterministically without sleeping.
     rt.step().unwrap();
     assert_eq!(rt.state().computed, Some(42));
+    #[cfg(feature = "gamma-control")]
     assert_eq!(
         rt.recorded_gamma_actions(),
         &[
@@ -2620,9 +2647,11 @@ fn memo_inside_auto_container_relocates_and_updates_hit_test() {
         }
     }
 
-    let mut rt =
-        HeadlessRuntime::<MemoRelocApp>::new(Capabilities::from_compile_features(), vec![OutputInfo::default()])
-            .unwrap();
+    let mut rt = HeadlessRuntime::<MemoRelocApp>::new(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+    )
+    .unwrap();
     rt.step().unwrap();
 
     // Initially header is 0..20, memo-btn is 20..50.
@@ -2692,9 +2721,11 @@ fn deep_nested_auto_layout_finishes_in_linear_time() {
     }
 
     let start = Instant::now();
-    let mut rt =
-        HeadlessRuntime::<DeepAutoApp>::new(Capabilities::from_compile_features(), vec![OutputInfo::default()])
-            .unwrap();
+    let mut rt = HeadlessRuntime::<DeepAutoApp>::new(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+    )
+    .unwrap();
     rt.step().unwrap();
     assert!(
         start.elapsed() < Duration::from_secs(2),
@@ -2760,13 +2791,18 @@ fn headless_multi_output_rendered_buffer_is_deterministic() {
     rt.step().unwrap();
 
     // Lowest OutputId is OutputId(3) (1x -> 20*10*4 bytes); OutputId(7) is 2x -> 40*20*4 bytes.
-    assert_eq!(rt.rendered_buffer("bar").map(<[u8]>::len), Some(20 * 10 * 4));
     assert_eq!(
-        rt.rendered_buffer_on("bar", Some(OutputId(3))).map(<[u8]>::len),
+        rt.rendered_buffer("bar").map(<[u8]>::len),
         Some(20 * 10 * 4)
     );
     assert_eq!(
-        rt.rendered_buffer_on("bar", Some(OutputId(7))).map(<[u8]>::len),
+        rt.rendered_buffer_on("bar", Some(OutputId(3)))
+            .map(<[u8]>::len),
+        Some(20 * 10 * 4)
+    );
+    assert_eq!(
+        rt.rendered_buffer_on("bar", Some(OutputId(7)))
+            .map(<[u8]>::len),
         Some(40 * 20 * 4)
     );
 }

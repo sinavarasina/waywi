@@ -24,8 +24,8 @@ use crate::display::OutputInfo;
 use crate::error::{Result, WaywiError};
 use crate::geometry::{Bounds, BufferRect, LogicalSize, ScaleFactor};
 use crate::input::Modifiers;
-use crate::surface::{RetainedSurfaceKey, SurfaceSpec};
 use crate::surface::{InputMode, SurfaceKey, SurfaceKind};
+use crate::surface::{RetainedSurfaceKey, SurfaceSpec};
 use crate::wayland::layer_shell::{apply_layer_spec, create_layer_surface};
 use crate::wayland::output::collect_outputs;
 use crate::wayland::shm_pool::{AcquireSlot, SurfaceShmPool};
@@ -687,12 +687,8 @@ impl WaylandState {
         #[cfg(feature = "pointer-constraints")]
         if spec.pointer_constraint != crate::input::PointerConstraintMode::None {
             let ptr = self.pointers.first().map(|(_, p)| p);
-            self.pointer_constraints.sync_surface(
-                &wl_surface,
-                spec.pointer_constraint,
-                ptr,
-                qh,
-            );
+            self.pointer_constraints
+                .sync_surface(&wl_surface, spec.pointer_constraint, ptr, qh);
         }
         #[cfg(feature = "background-effect")]
         if spec.background_blur != crate::surface::BackgroundBlur::None {

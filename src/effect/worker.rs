@@ -474,7 +474,10 @@ mod tests {
                     assert!(done.payload.is_none());
                     got_panic_cleanup = true;
                 } else if done.job_id == 2 {
-                    got_second = done.payload.and_then(|p| p.downcast::<u32>().ok()).map(|v| *v);
+                    got_second = done
+                        .payload
+                        .and_then(|p| p.downcast::<u32>().ok())
+                        .map(|v| *v);
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(2));

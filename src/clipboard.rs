@@ -182,7 +182,10 @@ pub fn classify_clipboard_privacy(mimes: &[String]) -> Option<ClipboardPrivacyHi
                 return Some(ClipboardPrivacyHint::PasswordManager);
             }
             (None, Some(h)) => detected = Some(h),
-            (Some(ClipboardPrivacyHint::ExcludeFromHistory), Some(ClipboardPrivacyHint::Concealed)) => {
+            (
+                Some(ClipboardPrivacyHint::ExcludeFromHistory),
+                Some(ClipboardPrivacyHint::Concealed),
+            ) => {
                 detected = Some(ClipboardPrivacyHint::Concealed);
             }
             _ => {}
@@ -339,10 +342,7 @@ mod tests {
     #[test]
     fn classifies_all_standard_clipboard_privacy_hints() {
         assert_eq!(
-            classify_clipboard_privacy(&[
-                "text/plain".into(),
-                "x-kde-passwordManagerHint".into(),
-            ]),
+            classify_clipboard_privacy(&["text/plain".into(), "x-kde-passwordManagerHint".into(),]),
             Some(ClipboardPrivacyHint::PasswordManager)
         );
         assert_eq!(

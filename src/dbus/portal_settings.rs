@@ -448,12 +448,7 @@ impl PortalClient<'_> {
     /// an active [`Dbus::portal_settings`] subscription, or `None` if unsubscribed.
     #[must_use]
     pub fn cached_snapshot(&self) -> Option<PortalSettingsSnapshot> {
-        self.0
-            .cache
-            .portal_settings
-            .read()
-            .ok()
-            .and_then(|g| *g)
+        self.0.cache.portal_settings.read().ok().and_then(|g| *g)
     }
 
     /// Reads the current `org.freedesktop.appearance` snapshot (`color-scheme`, `contrast`,
@@ -696,10 +691,8 @@ impl PortalClient<'_> {
     ) -> Result<Vec<String>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
         let opts = options.clone();
-        self.0.block_on_with_timeout(
-            DBUS_PORTAL_INTERACTIVE_TIMEOUT,
-            method,
-            async move {
+        self.0
+            .block_on_with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT, method, async move {
                 let Some(results) =
                     call_portal_request(&conn, PORTAL_FILE_CHOOSER_IFACE, method, |token| {
                         let mut m: HashMap<&str, Value<'_>> = HashMap::new();
@@ -735,8 +728,7 @@ impl PortalClient<'_> {
                     return Ok(Vec::new());
                 };
                 Ok(dict_str_vec(&results, "uris"))
-            },
-        )
+            })
     }
 
     /// Acquires a desktop session inhibitor via `org.freedesktop.portal.Inhibit.Inhibit` and

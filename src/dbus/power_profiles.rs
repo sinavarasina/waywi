@@ -340,8 +340,7 @@ impl PowerProfilesWorker {
                     let Some(Some(Ok(_))) = next_msg else {
                         break;
                     };
-                    let stream_closed =
-                        super::worker::drain_ready_signals(&mut stream).await;
+                    let stream_closed = super::worker::drain_ready_signals(&mut stream).await;
                     if stop_sig.is_stopped() {
                         break;
                     }

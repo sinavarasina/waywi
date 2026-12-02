@@ -123,10 +123,7 @@ pub(crate) fn kill_polkit_helper_for_cookie(
     }
 }
 
-pub(crate) fn kill_all_polkit_helpers(
-    active: &ActivePolkitHelpers,
-    responses: &HelperResponseMap,
-) {
+pub(crate) fn kill_all_polkit_helpers(active: &ActivePolkitHelpers, responses: &HelperResponseMap) {
     let channels: Vec<Arc<HelperResponseChannel>> = match responses.lock() {
         Ok(mut map) => map.drain().map(|(_, c)| c).collect(),
         Err(poisoned) => poisoned.into_inner().drain().map(|(_, c)| c).collect(),

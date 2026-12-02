@@ -86,8 +86,7 @@ pub(crate) fn collect_sources<M: Clone + 'static>(
                 if *sub_k == filter_key
                     && let Some(prev_i) = last_match.replace(i)
                 {
-                    messages
-                        .push_back(rt.sub_mgr.audio_capture_subs[prev_i].3.call(frame.clone()));
+                    messages.push_back(rt.sub_mgr.audio_capture_subs[prev_i].3.call(frame.clone()));
                 }
             }
             if let Some(idx) = last_match {

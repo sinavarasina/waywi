@@ -96,8 +96,8 @@ pub fn read_usb_devices_from(base: &Path) -> Result<Vec<UsbDevice>> {
         let manufacturer = read_sysfs_string(&dir.join("manufacturer"));
         let product = read_sysfs_string(&dir.join("product"));
         let serial = read_sysfs_string(&dir.join("serial"));
-        let speed_mbps = read_sysfs_parse::<f32>(&dir.join("speed"))
-            .filter(|v| v.is_finite() && *v > 0.0);
+        let speed_mbps =
+            read_sysfs_parse::<f32>(&dir.join("speed")).filter(|v| v.is_finite() && *v > 0.0);
         let mut pwr_buf = [0u8; 64];
         let max_power_ma = read_sysfs_stack(&dir.join("bMaxPower"), &mut pwr_buf).and_then(|s| {
             let digits = s.trim_end_matches("mA").trim();

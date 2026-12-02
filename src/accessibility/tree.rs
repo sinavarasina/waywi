@@ -157,8 +157,8 @@ fn push_retained_node<M>(
         });
     }
 
-    let clickable =
-        node.input_enabled && (node.handlers.on_click.is_some() || node.handlers.on_pointer_down.is_some());
+    let clickable = node.input_enabled
+        && (node.handlers.on_click.is_some() || node.handlers.on_pointer_down.is_some());
     if clickable {
         ak_node.add_action(Action::Click);
         ak_node.add_action(Action::Focus);
@@ -376,9 +376,9 @@ pub(crate) fn apply_accessibility_action<M: Clone + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::AccessibleProps;
     use crate::display::OutputId;
     use crate::geometry::{Affine2D, Bounds, Edges, LogicalSize, ScaleFactor};
+    use crate::input::AccessibleProps;
     use crate::input::EventHandlers;
     use crate::surface::SurfaceSpec;
     use crate::surface::{Anchor, InputMode, KeyboardInteractivity, Layer, SurfaceKey};

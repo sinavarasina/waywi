@@ -6,9 +6,9 @@ use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 use wayland_client::QueueHandle;
 use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
 
+use crate::display::RetainedSurfaceKey;
 use crate::error::{Result, WaywiError};
 use crate::geometry::BufferRect;
-use crate::display::RetainedSurfaceKey;
 use crate::wayland::connection::WaylandState;
 
 fn align_64(n: usize) -> usize {

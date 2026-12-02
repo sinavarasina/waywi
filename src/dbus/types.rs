@@ -184,14 +184,16 @@ impl Dbus {
         path.hash(&mut hasher);
         let key = SubscriptionKey(hasher.finish());
         Subscription {
-            spec: SubscriptionSpec::DbusSignal(Box::new(crate::subscription::spec::DbusSignalSpec {
-                key,
-                bus,
-                interface: iface,
-                member: mem,
-                path,
-                map: FrameSharedFn::new(map),
-            })),
+            spec: SubscriptionSpec::DbusSignal(Box::new(
+                crate::subscription::spec::DbusSignalSpec {
+                    key,
+                    bus,
+                    interface: iface,
+                    member: mem,
+                    path,
+                    map: FrameSharedFn::new(map),
+                },
+            )),
         }
     }
 }

@@ -166,10 +166,8 @@ impl PackageKitClient<'_> {
     /// updates until `Finished` (bounded by `DBUS_SLOW_TIMEOUT`).
     pub fn check_updates_blocking(&self) -> Result<Vec<PackageKitUpdate>> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        self.0.block_on_with_timeout(
-            DBUS_SLOW_TIMEOUT,
-            "PackageKit.GetUpdates",
-            async move {
+        self.0
+            .block_on_with_timeout(DBUS_SLOW_TIMEOUT, "PackageKit.GetUpdates", async move {
                 let tx_reply = conn
                     .call_method(
                         Some(PK_DEST),
@@ -229,8 +227,7 @@ impl PackageKitClient<'_> {
                     }
                 }
                 Ok(updates)
-            },
-        )
+            })
     }
 }
 

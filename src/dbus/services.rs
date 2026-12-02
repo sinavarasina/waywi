@@ -646,8 +646,8 @@ async fn read_colord_snapshot(conn: &zbus::Connection) -> Result<ColordSnapshot>
         ),
     )
     .await;
-    let dev_reply =
-        dev_reply.map_err(|e| WaywiError::DbusError(format!("ColorManager.GetDevices failed: {e}")))?;
+    let dev_reply = dev_reply
+        .map_err(|e| WaywiError::DbusError(format!("ColorManager.GetDevices failed: {e}")))?;
     let dev_paths: Vec<OwnedObjectPath> = dev_reply
         .body()
         .deserialize()

@@ -299,7 +299,8 @@ fn run_pulse_worker(
                 break;
             };
             match rx.recv_timeout(rem) {
-                Ok(PulseWorkerMsg::Cmd(AudioCommand::Shutdown)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                Ok(PulseWorkerMsg::Cmd(AudioCommand::Shutdown))
+                | Err(mpsc::RecvTimeoutError::Disconnected) => {
                     return;
                 }
                 Ok(_) => {}

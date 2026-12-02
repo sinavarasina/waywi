@@ -247,7 +247,11 @@ fn sway_input_event_and_persistent_connection_reconnect() {
     assert_eq!(client.workspaces().unwrap()[0].output, "DP-1");
     assert_eq!(client.workspaces().unwrap()[0].output, "DP-1");
     assert_eq!(client.workspaces().unwrap()[0].output, "DP-2");
-    assert_eq!(srv.join().unwrap(), 2, "expected 1 reused connection + 1 reconnect");
+    assert_eq!(
+        srv.join().unwrap(),
+        2,
+        "expected 1 reused connection + 1 reconnect"
+    );
 }
 
 #[cfg(feature = "control-ipc")]

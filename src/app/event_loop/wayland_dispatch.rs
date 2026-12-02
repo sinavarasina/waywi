@@ -151,10 +151,10 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
             }
             WaylandEvent::SurfaceFrame { key } => {
                 let now = Instant::now();
-                let (dirty_surfs, _, anim_msgs) = rt
-                    .core
-                    .reconciler
-                    .tick_animations_scoped(crate::reconcile::AnimationTickScope::SurfaceVSync(key), now);
+                let (dirty_surfs, _, anim_msgs) = rt.core.reconciler.tick_animations_scoped(
+                    crate::reconcile::AnimationTickScope::SurfaceVSync(key),
+                    now,
+                );
                 if !anim_msgs.is_empty() {
                     rt.inbox.borrow_mut().messages.extend(anim_msgs);
                 }

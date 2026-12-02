@@ -116,9 +116,6 @@ mod tests {
 
     #[test]
     fn frame_shared_fn_is_two_pointers_wide() {
-        assert_eq!(
-            size_of::<FrameSharedFn<u32, u32>>(),
-            2 * size_of::<usize>()
-        );
+        assert_eq!(size_of::<FrameSharedFn<u32, u32>>(), 2 * size_of::<usize>());
     }
 }

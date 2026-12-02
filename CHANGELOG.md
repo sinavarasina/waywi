@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.3.2] - 2026-12-02
 
 ### Breaking Changes
 - **Uniform `Option<M>` event callbacks (`input`, `surface`, `render`)**:
@@ -52,7 +52,7 @@ All notable changes to this project will be documented in this file.
   - Replaced `cosmic-text` per-pixel closure blitting with direct row-wise `SwashCache::get_image` blitting, fast optical ink bounds, single-lookup split-borrow shaping, $O(1)$ steady-state fallback-font checks, `Option<Vec<TextSpan>>` on `Text`, zero-alloc SVG sniffing, and in-place RGBA premultiplication in PNG/WebP decoders.
 - **Platform I/O, D-Bus & audio efficiency (`system`, `desktop`, `audio`, `compositor`, `control`, `dbus`)**:
   - Added stack-buffered `[u8; 64]` `sysfs` numeric readers and topology/buffer caching across `CpuSampler`, `DiskSampler`, `NetworkSampler`, and `GpuSampler`; switched `spawn_detached` to a single shared `eventfd` + `pidfd_open` reaper thread; added LRU icon cache eviction and zero-alloc ASCII entry search; added interruptible DDC settle waits and cached I2C bus discovery; moved subscribed `PrivacyMonitor` `/proc` scanning onto a background thread while keeping unsubscribed/oneshot queries synchronous; added persistent auto-reconnecting Unix sockets to `SwayClient`; added bounded concurrency (`8` in-flight) for multi-object D-Bus snapshots; reused the shared session bus in `GlobalShortcutsWorker` and host-only `TrayWorker`; and added path/theme caching plus reconnect loops across PipeWire, PulseAudio, and ALSA.
-- **Documentation**: Updated `docs/{api,architecture,integrations,performance,reference,wayland}.md` for all `[Unreleased]` API, architecture, and lifecycle updates.
+- **Documentation**: Updated `docs/{api,architecture,integrations,performance,reference,wayland}.md` and `CONTRIBUTING.md` for all `0.3.2` API, architecture, and lifecycle updates.
 
 ### Fixed
 - **Critical runtime & concurrency bugs (`audio`, `dbus`, `timer`, `effect`, `control`, `desktop`)**:

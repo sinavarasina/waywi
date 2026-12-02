@@ -579,9 +579,10 @@ impl PolkitAgentWorker {
                 // while `Drop` joins the worker thread; dropping `conn` also closes the bus socket
                 // which `polkitd` treats as automatic agent cleanup.
                 let wire_subject = subject.to_wire();
-                if let Ok(builder) =
-                    zbus::Message::method_call(POLKIT_AUTHORITY_PATH, "UnregisterAuthenticationAgent")
-                    && let Ok(builder) = builder.destination(POLKIT_DEST)
+                if let Ok(builder) = zbus::Message::method_call(
+                    POLKIT_AUTHORITY_PATH,
+                    "UnregisterAuthenticationAgent",
+                ) && let Ok(builder) = builder.destination(POLKIT_DEST)
                     && let Ok(builder) = builder.interface(POLKIT_AUTHORITY_IFACE)
                     && let Ok(msg) = builder
                         .with_flags(zbus::message::Flags::NoReplyExpected)

@@ -267,22 +267,21 @@ impl<M: Clone + 'static> Reconciler<M> {
                     && let Some(mut retained) = prev_slots[idx].take()
                 {
                     *pass.skipped_memo += 1;
-                    let (dx, dy) = if effective_flow.flow != LayoutFlow::Stack
-                        && retained.is_flow_auto
-                    {
-                        let (target_x, target_y) = node::resolve_auto_position(
-                            effective_flow.flow,
-                            effective_flow.cross_align,
-                            effective_flow.gap,
-                            inner_rect,
-                            retained.bounds.width,
-                            retained.bounds.height,
-                            &mut cursor_main,
-                        );
-                        (target_x - retained.bounds.x, target_y - retained.bounds.y)
-                    } else {
-                        (LogicalPx::ZERO, LogicalPx::ZERO)
-                    };
+                    let (dx, dy) =
+                        if effective_flow.flow != LayoutFlow::Stack && retained.is_flow_auto {
+                            let (target_x, target_y) = node::resolve_auto_position(
+                                effective_flow.flow,
+                                effective_flow.cross_align,
+                                effective_flow.gap,
+                                inner_rect,
+                                retained.bounds.width,
+                                retained.bounds.height,
+                                &mut cursor_main,
+                            );
+                            (target_x - retained.bounds.x, target_y - retained.bounds.y)
+                        } else {
+                            (LogicalPx::ZERO, LogicalPx::ZERO)
+                        };
                     let shifted_bounds = Bounds::new(
                         retained.bounds.x + dx,
                         retained.bounds.y + dy,

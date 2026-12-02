@@ -216,7 +216,9 @@ mod tests {
             wall_start.elapsed() < Duration::from_millis(50),
             "post-suspend timer advance must be O(1)"
         );
-        let next = sched.next_deadline().expect("repeating timer stays scheduled");
+        let next = sched
+            .next_deadline()
+            .expect("repeating timer stays scheduled");
         assert!(next > after_suspend);
         assert!(next <= after_suspend + Duration::from_millis(1));
     }

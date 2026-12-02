@@ -104,7 +104,9 @@ pub(crate) fn teardown_surface_with_popups<M: Clone + 'static>(
             false
         };
         teardown_surface(rt, wl, target_rk, detach);
-        rt.core.memo_store.invalidate_surface(target_rk.surface_key.0);
+        rt.core
+            .memo_store
+            .invalidate_surface(target_rk.surface_key.0);
         if let Some((on_close, retired)) = rt.core.reconciler.remove_surface(target_rk) {
             rt.core.renderer.drop_canvas_cache_for(&retired);
             if target_rk == rk {

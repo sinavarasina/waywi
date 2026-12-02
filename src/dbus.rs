@@ -76,13 +76,13 @@ pub use notifications::{
     DesktopNotification, NotificationCapabilities, NotificationCloseReason, NotificationEvent,
     NotificationImageData, NotificationUrgency, NotificationsClient, OutgoingNotification,
 };
-pub(crate) use polkit::{PolkitAgentWorker, spawn_polkit_authority_worker};
 pub use polkit::{
     PolkitActionDescription, PolkitAgentEvent, PolkitAgentOptions, PolkitAgentReply,
     PolkitAuthRequest, PolkitAuthResult, PolkitAuthorityFeatures, PolkitAuthoritySnapshot,
     PolkitCheckFlags, PolkitClient, PolkitIdentity, PolkitIdentityKind,
     PolkitImplicitAuthorization, PolkitSubject, PolkitTemporaryAuthorization,
 };
+pub(crate) use polkit::{PolkitAgentWorker, spawn_polkit_authority_worker};
 pub(crate) use portal_settings::spawn_portal_settings_worker;
 pub use portal_settings::{
     PortalAccentColor, PortalBackgroundOptions, PortalBackgroundResult, PortalClient,

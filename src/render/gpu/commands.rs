@@ -87,8 +87,7 @@ fn draw_femto_box_shadow(
     if sw <= 0.0 || sh <= 0.0 {
         return;
     }
-    let [tl, tr, br, bl] =
-        corner_radius.clamped(LogicalSize::new(rect.width, rect.height), 1.0);
+    let [tl, tr, br, bl] = corner_radius.clamped(LogicalSize::new(rect.width, rect.height), 1.0);
     let uniform_r = (tl.max(tr).max(br).max(bl) + spread).max(0.0);
     if blur <= 0.5 {
         let p = build_rounded_rect(
@@ -336,8 +335,11 @@ pub(crate) fn encode_commands(
                         draw,
                         frame_seq,
                     );
-                    if !canvas_ops_within_bounds(ops, cmd.local_rect.width.0, cmd.local_rect.height.0)
-                    {
+                    if !canvas_ops_within_bounds(
+                        ops,
+                        cmd.local_rect.width.0,
+                        cmd.local_rect.height.0,
+                    ) {
                         let mut clip_rect = Path::new();
                         clip_rect.rect(0.0, 0.0, cmd.local_rect.width.0, cmd.local_rect.height.0);
                         canvas.clip_path(&clip_rect, FillRule::NonZero);
@@ -522,14 +524,8 @@ fn draw_textured_subrect(
     if r.width.0 <= 0.0 || r.height.0 <= 0.0 || cw == 0 || ch == 0 {
         return;
     }
-    let (dx, dy, dw, dh) = fit.resolve_rect(
-        r.x.0,
-        r.y.0,
-        r.width.0,
-        r.height.0,
-        cw as f32,
-        ch as f32,
-    );
+    let (dx, dy, dw, dh) =
+        fit.resolve_rect(r.x.0, r.y.0, r.width.0, r.height.0, cw as f32, ch as f32);
     let Some((px, py, pw, ph)) = clip_image_dest_rect(dx, dy, dw, dh, r, fit) else {
         return;
     };

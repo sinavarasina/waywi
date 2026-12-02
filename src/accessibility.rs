@@ -5,6 +5,7 @@ pub(crate) mod bridge;
 #[cfg(feature = "accessibility")]
 pub(crate) mod tree;
 
+pub use crate::input::AccessibleRole;
 #[cfg(feature = "accessibility")]
 pub use accesskit::{
     Action as AccessibleAction, ActionData as AccessibleActionData,
@@ -14,6 +15,5 @@ pub use accesskit::{
 };
 #[cfg(feature = "accessibility")]
 pub(crate) use bridge::{AccessibilityBridge, atspi_runtime_available};
-pub use crate::input::AccessibleRole;
 #[cfg(feature = "accessibility")]
 pub(crate) use tree::{AccessibilityTreeState, apply_accessibility_action, build_tree_update};

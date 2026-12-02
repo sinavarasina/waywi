@@ -1021,7 +1021,10 @@ fn first_exec_token(raw: &str) -> Option<Cow<'_, str>> {
     if !first_word.contains('"') && !first_word.contains('\\') {
         return Some(Cow::Borrowed(first_word));
     }
-    split_exec_tokens(trimmed).into_iter().next().map(Cow::Owned)
+    split_exec_tokens(trimmed)
+        .into_iter()
+        .next()
+        .map(Cow::Owned)
 }
 
 #[inline]

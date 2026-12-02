@@ -1073,9 +1073,7 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     .global_shortcut_workers
                     .get(key)
                     .is_some_and(|e| e.app_id != *app_id || e.shortcuts != *shortcuts);
-                if needs_restart
-                    && let Some(old) = self.global_shortcut_workers.remove(key)
-                {
+                if needs_restart && let Some(old) = self.global_shortcut_workers.remove(key) {
                     drop(old.worker);
                     loop_handle.remove(old.token);
                 }
@@ -1420,12 +1418,9 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             polkit_authority,
             crate::dbus::spawn_polkit_authority_worker
         );
-        sync_cached_shared!(
-            self.dbus_systemd_user,
-            sess_bus,
-            systemd_user,
-            |tx, bus| crate::dbus::SystemdUnitsWorker::spawn(crate::dbus::DbusBus::Session, tx, bus)
-        );
+        sync_cached_shared!(self.dbus_systemd_user, sess_bus, systemd_user, |tx, bus| {
+            crate::dbus::SystemdUnitsWorker::spawn(crate::dbus::DbusBus::Session, tx, bus)
+        });
         sync_cached_shared!(
             self.dbus_systemd_system,
             sys_bus,

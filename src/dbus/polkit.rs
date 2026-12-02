@@ -141,11 +141,10 @@ impl PolkitClient<'_> {
     /// authorizations for the current session/process.
     pub fn authority_snapshot_blocking(&self) -> Result<PolkitAuthoritySnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        self.0.block_on_with_timeout(
-            DBUS_FAST_TIMEOUT,
-            "Polkit.AuthoritySnapshot",
-            async move { authority::read_authority_snapshot(&conn, None).await },
-        )
+        self.0
+            .block_on_with_timeout(DBUS_FAST_TIMEOUT, "Polkit.AuthoritySnapshot", async move {
+                authority::read_authority_snapshot(&conn, None).await
+            })
     }
 
     /// Lists all registered Polkit actions localized for `locale` (empty string uses default
@@ -153,11 +152,10 @@ impl PolkitClient<'_> {
     pub fn enumerate_actions_blocking(&self, locale: &str) -> Result<Vec<PolkitActionDescription>> {
         let conn = self.0.async_connection(DbusBus::System)?;
         let locale_owned = locale.to_owned();
-        self.0.block_on_with_timeout(
-            DBUS_FAST_TIMEOUT,
-            "Polkit.EnumerateActions",
-            async move { authority::enumerate_actions(&conn, &locale_owned).await },
-        )
+        self.0
+            .block_on_with_timeout(DBUS_FAST_TIMEOUT, "Polkit.EnumerateActions", async move {
+                authority::enumerate_actions(&conn, &locale_owned).await
+            })
     }
 
     /// Checks whether the current process is authorized for `action_id` via
@@ -201,10 +199,8 @@ impl PolkitClient<'_> {
         } else {
             DBUS_FAST_TIMEOUT
         };
-        self.0.block_on_with_timeout(
-            timeout,
-            "Polkit.CheckAuthorization",
-            async move {
+        self.0
+            .block_on_with_timeout(timeout, "Polkit.CheckAuthorization", async move {
                 authority::check_authorization(
                     &conn,
                     &subject_owned,
@@ -214,8 +210,7 @@ impl PolkitClient<'_> {
                     &cancel_owned,
                 )
                 .await
-            },
-        )
+            })
     }
 
     /// Cancels an in-flight `CheckAuthorization` call identified by `cancellation_id`

@@ -180,9 +180,10 @@ impl SoftwareRenderer {
                 } = &cmd.payload
                 {
                     let cmd_buf = cmd.world_bounds.to_buffer_rect(scale, buf_w, buf_h);
-                    let intersects = regions
-                        .iter()
-                        .any(|r| r.intersect(full_rect).is_some_and(|c| cmd_buf.intersect(c).is_some()));
+                    let intersects = regions.iter().any(|r| {
+                        r.intersect(full_rect)
+                            .is_some_and(|c| cmd_buf.intersect(c).is_some())
+                    });
                     if !intersects || frame_uncached_canvases.contains_key(&cmd.node_id) {
                         continue;
                     }
@@ -264,10 +265,8 @@ impl SoftwareRenderer {
                                 width: c.width,
                                 height: c.height,
                             };
-                            let prev_rect =
-                                clip_stack.last().map_or(tile_local_clip, |e| e.rect);
-                            let prev_non_rect =
-                                clip_stack.last().is_some_and(|e| e.has_non_rect);
+                            let prev_rect = clip_stack.last().map_or(tile_local_clip, |e| e.rect);
+                            let prev_non_rect = clip_stack.last().is_some_and(|e| e.has_non_rect);
                             let next_rect = prev_rect.intersect(shifted).unwrap_or_default();
                             let is_non_rect = prev_non_rect
                                 || !corner_radius.is_zero()
@@ -276,8 +275,7 @@ impl SoftwareRenderer {
                             let mask = if next_rect.is_empty() {
                                 None
                             } else {
-                                let parent_mask =
-                                    clip_stack.last().and_then(|e| e.mask.as_ref());
+                                let parent_mask = clip_stack.last().and_then(|e| e.mask.as_ref());
                                 path::build_pushed_clip_mask(
                                     rw,
                                     rh,

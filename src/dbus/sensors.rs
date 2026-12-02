@@ -225,8 +225,7 @@ impl SensorsWorker {
                         let Some(Some(Ok(_))) = next else {
                             break;
                         };
-                        let stream_closed =
-                            super::worker::drain_ready_signals(&mut stream).await;
+                        let stream_closed = super::worker::drain_ready_signals(&mut stream).await;
                         if stop.is_stopped() {
                             break;
                         }
