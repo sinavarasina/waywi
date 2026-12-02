@@ -18,7 +18,9 @@
 
 pub(crate) mod arena;
 pub(crate) mod asset;
+pub(crate) mod memory;
 pub(crate) mod reconcile;
+pub(crate) mod sync;
 pub(crate) mod wayland;
 
 pub mod accessibility;
@@ -57,6 +59,13 @@ pub mod surface;
 pub mod system;
 pub mod text;
 pub mod timer;
+#[cfg(any(
+    feature = "session-lock",
+    feature = "screencopy",
+    feature = "foreign-toplevel",
+    feature = "ext-workspace",
+    feature = "gamma-control"
+))]
 pub mod wayland_ext;
 
 pub use app::{App, Application, GpuMemoryPolicy, HeadlessRuntime, MemoryConfig};

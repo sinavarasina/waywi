@@ -295,7 +295,7 @@ fn pointer_buttons_and_surface_drag_routing() {
                         })
                         .size((120.logical_px(), 40.logical_px()))
                         .fill(Color::rgb(60, 120, 200))
-                        .on_pointer_down(DragMsg::Down),
+                        .on_pointer_down(|ev| Some(DragMsg::Down(ev))),
                 );
             }
             s.push(overlay);
@@ -1061,7 +1061,7 @@ fn nested_memo_with_capturing_closures_preserves_entries_and_zero_arena_fallback
                         .key("inner-btn")
                         .size((48.logical_px(), 24.logical_px()))
                         .fill(Color::BLUE)
-                        .on_pointer_down(move |_| NestedMsg::Clicked(captured))
+                        .on_pointer_down(move |_| Some(NestedMsg::Clicked(captured)))
                         .into()
                 });
                 Column::new().child(inner).into()
@@ -1361,7 +1361,7 @@ fn touch_capture_multitouch_and_primary_pointer_drag_fallback() {
                                     .key("canvas")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::BLUE)
-                                    .on_touch(TouchMsg::CanvasTouch),
+                                    .on_touch(|ev| Some(TouchMsg::CanvasTouch(ev))),
                             )
                             .child(
                                 Rect::new()
@@ -1369,7 +1369,7 @@ fn touch_capture_multitouch_and_primary_pointer_drag_fallback() {
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::GREEN)
                                     .on_click(TouchMsg::ButtonClick)
-                                    .on_pointer_down(|_| TouchMsg::ButtonDown),
+                                    .on_pointer_down(|_| Some(TouchMsg::ButtonDown)),
                             ),
                     ),
             );
@@ -1485,7 +1485,7 @@ fn scroll_metadata_and_gesture_dispatch() {
             match msg {
                 PadMsg::Scroll(e) => state.scrolls.push((
                     e.source,
-                    e.delta_y,
+                    e.delta_y.0,
                     e.stop_x,
                     e.stop_y,
                     e.modifiers.contains(Modifiers::CTRL),
@@ -1512,8 +1512,8 @@ fn scroll_metadata_and_gesture_dispatch() {
                             .position(Position::absolute(20.logical_px(), 10.logical_px()))
                             .size((150.logical_px(), 100.logical_px()))
                             .fill(Color::GRAY)
-                            .on_scroll(PadMsg::Scroll)
-                            .on_gesture(PadMsg::NodeGesture),
+                            .on_scroll(|ev| Some(PadMsg::Scroll(ev)))
+                            .on_gesture(|ev| Some(PadMsg::NodeGesture(ev))),
                     ),
             );
             s
@@ -1531,8 +1531,8 @@ fn scroll_metadata_and_gesture_dispatch() {
         ScrollEvent {
             position: Point::new(LogicalPx(50.0), LogicalPx(40.0)),
             local_position: Point::ZERO,
-            delta_x: 0.0,
-            delta_y: 3.5,
+            delta_x: LogicalPx(0.0),
+            delta_y: LogicalPx(3.5),
             discrete_x: 0,
             discrete_y: 0,
             source: ScrollSource::Finger,
@@ -1546,8 +1546,8 @@ fn scroll_metadata_and_gesture_dispatch() {
         ScrollEvent {
             position: Point::new(LogicalPx(50.0), LogicalPx(40.0)),
             local_position: Point::ZERO,
-            delta_x: 0.0,
-            delta_y: 0.0,
+            delta_x: LogicalPx(0.0),
+            delta_y: LogicalPx(0.0),
             discrete_x: 0,
             discrete_y: 0,
             source: ScrollSource::Finger,
@@ -1560,8 +1560,8 @@ fn scroll_metadata_and_gesture_dispatch() {
         "pad-win",
         GestureEvent {
             kind: GestureKind::Pinch {
-                dx: 1.0,
-                dy: -2.0,
+                dx: LogicalPx(1.0),
+                dy: LogicalPx(-2.0),
                 scale: 1.25,
                 rotation: 12.0,
             },
@@ -1662,7 +1662,7 @@ fn tablet_stroke_capture_mixed_toolbar_fallback_and_pad() {
                                     .key("draw-canvas")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::WHITE)
-                                    .on_tablet(TabMsg::Canvas),
+                                    .on_tablet(|ev| Some(TabMsg::Canvas(ev))),
                             )
                             .child(
                                 Rect::new()
@@ -1673,7 +1673,9 @@ fn tablet_stroke_capture_mixed_toolbar_fallback_and_pad() {
                                     .on_hover(TabMsg::ToolbarHover)
                                     .on_leave(TabMsg::ToolbarLeave)
                                     .on_pointer_down(|e| {
-                                        TabMsg::ToolbarDown(e.button.unwrap_or(MouseButton::Left))
+                                        Some(TabMsg::ToolbarDown(
+                                            e.button.unwrap_or(MouseButton::Left),
+                                        ))
                                     }),
                             ),
                     ),
@@ -2547,5 +2549,224 @@ fn spawn_blocking_new_surface_protocols_and_gamma_actions_headless() {
                 output: Output::Primary,
             },
         ]
+    );
+}
+
+#[test]
+fn memo_inside_auto_container_relocates_and_updates_hit_test() {
+    #[derive(Default)]
+    struct MemoRelocState {
+        header_h: f32,
+        clicked: u32,
+    }
+
+    #[derive(Clone)]
+    enum MemoRelocMsg {
+        GrowHeader,
+        ClickedMemo,
+    }
+
+    struct MemoRelocApp;
+
+    impl Application for MemoRelocApp {
+        type State = MemoRelocState;
+        type Message = MemoRelocMsg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(MemoRelocState {
+                header_h: 20.0,
+                clicked: 0,
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                MemoRelocMsg::GrowHeader => state.header_h = 60.0,
+                MemoRelocMsg::ClickedMemo => state.clicked += 1,
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut s = Surfaces::new();
+            s.push(
+                Surface::floating("memo-reloc", Output::Primary)
+                    .size((120.logical_px(), 140.logical_px()))
+                    .child(
+                        Column::new()
+                            .size((120.logical_px(), Length::Auto))
+                            .child(
+                                Rect::new()
+                                    .key("hdr")
+                                    .size((120.logical_px(), LogicalPx(state.header_h)))
+                                    .fill(Color::GRAY),
+                            )
+                            // Dependency is constant `1u32`, yet preceding sibling grows by +40px.
+                            .child(Element::memo("memo-btn", &1u32, |_| {
+                                Rect::new()
+                                    .key("inner-btn")
+                                    .size((120.logical_px(), 30.logical_px()))
+                                    .fill(Color::BLUE)
+                                    .on_click(MemoRelocMsg::ClickedMemo)
+                                    .into()
+                            })),
+                    ),
+            );
+            s
+        }
+    }
+
+    let mut rt =
+        HeadlessRuntime::<MemoRelocApp>::new(Capabilities::from_compile_features(), vec![OutputInfo::default()])
+            .unwrap();
+    rt.step().unwrap();
+
+    // Initially header is 0..20, memo-btn is 20..50.
+    assert!(rt.click_surface_point("memo-reloc", 60.0, 35.0));
+    rt.step().unwrap();
+    assert_eq!(rt.state().clicked, 1);
+
+    // Grow header to 0..60 -> memo-btn relocates to 60..90 with unchanged memo dep!
+    rt.enqueue(MemoRelocMsg::GrowHeader);
+    rt.step().unwrap();
+    assert!(!rt.click_surface_point("memo-reloc", 60.0, 35.0));
+    assert!(rt.click_surface_point("memo-reloc", 60.0, 75.0));
+    rt.step().unwrap();
+    assert_eq!(rt.state().clicked, 2);
+}
+
+#[test]
+fn deep_nested_auto_layout_finishes_in_linear_time() {
+    struct DeepAutoApp;
+
+    fn build_nested(depth: usize) -> Element<()> {
+        if depth == 0 {
+            return Rect::new()
+                .size((16.logical_px(), 16.logical_px()))
+                .fill(Color::WHITE)
+                .into();
+        }
+        if depth.is_multiple_of(2) {
+            Column::new()
+                .size((Length::Auto, Length::Auto))
+                .child(build_nested(depth - 1))
+                .into()
+        } else {
+            Row::new()
+                .size((Length::Auto, Length::Auto))
+                .child(build_nested(depth - 1))
+                .into()
+        }
+    }
+
+    impl Application for DeepAutoApp {
+        type State = ();
+        type Message = ();
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(())
+        }
+
+        fn update(
+            _state: &mut Self::State,
+            _msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn view(_state: &Self::State) -> Surfaces<Self::Message> {
+            let mut s = Surfaces::new();
+            // Depth 28 would take 2^28 (~268M) recursive calls without IntrinsicCache.
+            s.push(
+                Surface::floating("deep-auto", Output::Primary)
+                    .size((200.logical_px(), 200.logical_px()))
+                    .child(build_nested(28)),
+            );
+            s
+        }
+    }
+
+    let start = Instant::now();
+    let mut rt =
+        HeadlessRuntime::<DeepAutoApp>::new(Capabilities::from_compile_features(), vec![OutputInfo::default()])
+            .unwrap();
+    rt.step().unwrap();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "deep nested Auto layout regressed to exponential time: {:?}",
+        start.elapsed()
+    );
+}
+
+#[cfg(feature = "renderer-software")]
+#[test]
+fn headless_multi_output_rendered_buffer_is_deterministic() {
+    struct MultiOutApp;
+
+    impl Application for MultiOutApp {
+        type State = ();
+        type Message = ();
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(())
+        }
+
+        fn update(
+            _state: &mut Self::State,
+            _msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn view(_state: &Self::State) -> Surfaces<Self::Message> {
+            let mut s = Surfaces::new();
+            s.push(
+                Surface::floating("bar", Output::All)
+                    .size((20.logical_px(), 10.logical_px()))
+                    .background(Color::rgb(10, 20, 30)),
+            );
+            s
+        }
+    }
+
+    let outputs = vec![
+        OutputInfo {
+            id: OutputId(7),
+            name: Some("DP-1".into()),
+            logical_size: LogicalSize::new(1920.logical_px(), 1080.logical_px()),
+            scale_factor: ScaleFactor::from_f32(2.0),
+            ..OutputInfo::default()
+        },
+        OutputInfo {
+            id: OutputId(3),
+            name: Some("eDP-1".into()),
+            logical_size: LogicalSize::new(1280.logical_px(), 720.logical_px()),
+            scale_factor: ScaleFactor::ONE,
+            ..OutputInfo::default()
+        },
+    ];
+    let mut rt = HeadlessRuntime::<MultiOutApp>::new_with_renderer(
+        Capabilities::from_compile_features(),
+        outputs,
+        RendererPreference::Software,
+    )
+    .unwrap();
+    rt.step().unwrap();
+
+    // Lowest OutputId is OutputId(3) (1x -> 20*10*4 bytes); OutputId(7) is 2x -> 40*20*4 bytes.
+    assert_eq!(rt.rendered_buffer("bar").map(<[u8]>::len), Some(20 * 10 * 4));
+    assert_eq!(
+        rt.rendered_buffer_on("bar", Some(OutputId(3))).map(<[u8]>::len),
+        Some(20 * 10 * 4)
+    );
+    assert_eq!(
+        rt.rendered_buffer_on("bar", Some(OutputId(7))).map(<[u8]>::len),
+        Some(40 * 20 * 4)
     );
 }

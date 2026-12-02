@@ -1,4 +1,35 @@
+use std::hash::Hash;
+
 use crate::geometry::{LogicalPx, LogicalSize, Point, ScaleFactor};
+
+/// Stable key identifying a declared Wayland surface across `view(state)` updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SurfaceKey(pub u64);
+
+impl SurfaceKey {
+    #[must_use]
+    pub fn from_hashable<T: Hash + 'static>(value: &T) -> Self {
+        Self(crate::arena::hash_typed_key::<T, Self>(value, |k| k.0))
+    }
+}
+
+/// Conversion trait allowing `&str`, integers, tuples, and domain keys to identify surfaces.
+pub trait IntoSurfaceKey {
+    fn into_surface_key(self) -> SurfaceKey;
+}
+
+impl<T: Hash + 'static> IntoSurfaceKey for T {
+    fn into_surface_key(self) -> SurfaceKey {
+        SurfaceKey::from_hashable(&self)
+    }
+}
+
+/// Identity of a live retained Wayland surface instance (surface key + optional output target).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct RetainedSurfaceKey {
+    pub(crate) surface_key: SurfaceKey,
+    pub(crate) output_id: Option<OutputId>,
+}
 
 /// Opaque WayWi identifier for a logical Wayland output (`wl_output`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -126,20 +157,48 @@ pub fn resolve_outputs<'a>(selector: &Output, outputs: &'a [OutputInfo]) -> Vec<
     }
 }
 
-/// WayWi's documented primary output selection policy.
+/// WayWi's documented primary output selection policy: prefer `logical_position == (0, 0)`,
+/// otherwise choose the output with the smallest `(y, x, id)` tuple.
 #[must_use]
 pub fn select_primary_output(outputs: &[OutputInfo]) -> Option<&OutputInfo> {
     outputs.iter().min_by(|a, b| {
+        let a_is_origin = a.logical_position.x.0 == 0.0 && a.logical_position.y.0 == 0.0;
+        let b_is_origin = b.logical_position.x.0 == 0.0 && b.logical_position.y.0 == 0.0;
         let key_a = (
+            !a_is_origin,
             a.logical_position.y.0 as i64,
             a.logical_position.x.0 as i64,
             a.id.0,
         );
         let key_b = (
+            !b_is_origin,
             b.logical_position.y.0 as i64,
             b.logical_position.x.0 as i64,
             b.id.0,
         );
         key_a.cmp(&key_b)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_primary_output_prefers_origin_even_with_negative_monitors() {
+        let left = OutputInfo {
+            id: OutputId(1),
+            logical_position: Point::new(LogicalPx(-1920.0), LogicalPx(0.0)),
+            ..OutputInfo::default()
+        };
+        let origin = OutputInfo {
+            id: OutputId(2),
+            logical_position: Point::new(LogicalPx(0.0), LogicalPx(0.0)),
+            ..OutputInfo::default()
+        };
+
+        let outputs = [left, origin];
+        let picked = select_primary_output(&outputs).expect("primary");
+        assert_eq!(picked.id, OutputId(2));
+    }
 }

@@ -1,6 +1,8 @@
 //! `/proc/diskstats` parser and stateful delta I/O sampler.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::time::Instant;
 
 use crate::error::Result;
@@ -27,24 +29,23 @@ pub struct DiskIoCounters {
 pub fn parse_proc_diskstats(contents: &str) -> Vec<DiskIoCounters> {
     let mut out = Vec::new();
     for line in contents.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 10 {
+        let mut cols = line.split_whitespace();
+        let Some(name) = cols.nth(2) else {
             continue;
-        }
-        let name = cols[2];
+        };
         if name.starts_with("loop") || name.starts_with("ram") {
             continue;
         }
-        let Ok(reads_completed) = cols[3].parse::<u64>() else {
+        let Some(Ok(reads_completed)) = cols.next().map(str::parse::<u64>) else {
             continue;
         };
-        let Ok(sectors_read) = cols[5].parse::<u64>() else {
+        let Some(Ok(sectors_read)) = cols.nth(1).map(str::parse::<u64>) else {
             continue;
         };
-        let Ok(writes_completed) = cols[7].parse::<u64>() else {
+        let Some(Ok(writes_completed)) = cols.nth(1).map(str::parse::<u64>) else {
             continue;
         };
-        let Ok(sectors_written) = cols[9].parse::<u64>() else {
+        let Some(Ok(sectors_written)) = cols.nth(1).map(str::parse::<u64>) else {
             continue;
         };
         out.push(DiskIoCounters {
@@ -97,6 +98,8 @@ fn is_whole_block_device(name: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct DiskSampler {
     prev: HashMap<String, DiskIoCounters>,
+    prev_scratch: HashMap<String, DiskIoCounters>,
+    read_buf: String,
     prev_time: Option<Instant>,
 }
 
@@ -109,14 +112,22 @@ impl DiskSampler {
     pub fn reset(&mut self) {
         self.prev.clear();
         self.prev.shrink_to_fit();
+        self.prev_scratch.clear();
+        self.prev_scratch.shrink_to_fit();
+        self.read_buf.clear();
+        self.read_buf.shrink_to_fit();
         self.prev_time = None;
     }
 
     /// Reads current mounts (`statvfs`) + `/proc/diskstats` delta rates.
     pub fn sample(&mut self) -> Result<DiskSnapshot> {
         let mounts = read_disk_mounts().unwrap_or_default();
-        let diskstats = std::fs::read_to_string("/proc/diskstats")?;
-        Ok(self.feed_snapshot(mounts, &diskstats, Instant::now()))
+        self.read_buf.clear();
+        File::open("/proc/diskstats")?.read_to_string(&mut self.read_buf)?;
+        let buf = std::mem::take(&mut self.read_buf);
+        let snap = self.feed_snapshot(mounts, &buf, Instant::now());
+        self.read_buf = buf;
+        Ok(snap)
     }
 
     /// Pure deterministic step computing I/O throughput deltas from provided `/proc/diskstats`.
@@ -135,7 +146,7 @@ impl DiskSampler {
         let mut io = Vec::with_capacity(counters.len());
         let mut total_read_bytes_per_sec = 0.0;
         let mut total_write_bytes_per_sec = 0.0;
-        let mut next_prev = HashMap::with_capacity(counters.len());
+        self.prev_scratch.clear();
 
         for cur in counters {
             let (read_bps, write_bps, read_iops, write_iops) =
@@ -178,10 +189,11 @@ impl DiskSampler {
                 read_iops,
                 write_iops,
             });
-            next_prev.insert(cur.name.clone(), cur);
+            self.prev_scratch.insert(cur.name.clone(), cur);
         }
 
-        self.prev = next_prev;
+        std::mem::swap(&mut self.prev, &mut self.prev_scratch);
+        self.prev_scratch.clear();
         self.prev_time = Some(now);
 
         DiskSnapshot {

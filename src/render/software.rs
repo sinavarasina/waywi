@@ -18,6 +18,9 @@ pub(crate) mod raster;
 /// Default upper bound retained on reusable software rasterization scratch buffers between frames.
 const DEFAULT_SCRATCH_RETAIN_MAX_BYTES: usize = 512 * 1024;
 const DEFAULT_CANVAS_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Consecutive frames where scratch buffers stay below `scratch_max_bytes` before shrinking
+/// oversized allocations (prevents resize/realloc thrashing during animations).
+const SCRATCH_SHRINK_HYSTERESIS_FRAMES: u32 = 60;
 
 /// Cached rasterized `Canvas` output keyed by `(NodeId, cache_key, pixel_w, pixel_h)`.
 pub(crate) struct CachedCanvasPixmap {
@@ -26,6 +29,13 @@ pub(crate) struct CachedCanvasPixmap {
     pub(crate) height_px: u32,
     pub(crate) last_used_frame: u64,
     pub(crate) rgba_pixels: Vec<u8>,
+}
+
+struct ClipStackEntry {
+    rect: BufferRect,
+    #[cfg(feature = "renderer-software")]
+    mask: Option<tiny_skia::Mask>,
+    has_non_rect: bool,
 }
 
 /// Software CPU renderer powered by `tiny-skia` + axis-aligned fast paths.
@@ -37,6 +47,7 @@ pub(crate) struct SoftwareRenderer {
     pub(crate) scratch_sprite_cell: Vec<u8>,
     pub(crate) scratch_canvas: Vec<u8>,
     pub(crate) scratch_max_bytes: usize,
+    scratch_under_cap_streak: u32,
 }
 
 impl Default for SoftwareRenderer {
@@ -62,6 +73,7 @@ impl SoftwareRenderer {
             scratch_sprite_cell: Vec::new(),
             scratch_canvas: Vec::new(),
             scratch_max_bytes,
+            scratch_under_cap_streak: 0,
         }
     }
 
@@ -80,10 +92,23 @@ impl SoftwareRenderer {
         self.canvas_cache.clear();
         self.canvas_cache.shrink_to_fit();
         self.canvas_bytes = 0;
+        self.scratch_under_cap_streak = 0;
     }
 
-    fn shrink_scratch(&mut self) {
+    fn shrink_scratch(&mut self, max_tile_bytes_this_frame: usize) {
         let cap = self.scratch_max_bytes;
+        let any_oversized = self.scratch_rgba.capacity() > cap
+            || self.scratch_sprite_cell.capacity() > cap
+            || self.scratch_canvas.capacity() > cap;
+        if !any_oversized || max_tile_bytes_this_frame > cap {
+            self.scratch_under_cap_streak = 0;
+            return;
+        }
+        self.scratch_under_cap_streak = self.scratch_under_cap_streak.saturating_add(1);
+        if self.scratch_under_cap_streak < SCRATCH_SHRINK_HYSTERESIS_FRAMES {
+            return;
+        }
+        self.scratch_under_cap_streak = 0;
         for buf in [
             &mut self.scratch_rgba,
             &mut self.scratch_sprite_cell,
@@ -143,6 +168,48 @@ impl SoftwareRenderer {
             dirty_rects
         };
 
+        // When multiple dirty rects are present, pre-rasterize any uncached `Canvas` once per
+        // frame so `Canvas::draw` is never invoked repeatedly across overlapping tiles.
+        let mut frame_uncached_canvases: HashMap<NodeId, (u32, u32, Vec<u8>)> = HashMap::new();
+        if regions.len() > 1 {
+            let scale_f = scale.as_f32();
+            for cmd in commands {
+                if let PaintPayload::Canvas {
+                    cache_key: None,
+                    draw,
+                } = &cmd.payload
+                {
+                    let cmd_buf = cmd.world_bounds.to_buffer_rect(scale, buf_w, buf_h);
+                    let intersects = regions
+                        .iter()
+                        .any(|r| r.intersect(full_rect).is_some_and(|c| cmd_buf.intersect(c).is_some()));
+                    if !intersects || frame_uncached_canvases.contains_key(&cmd.node_id) {
+                        continue;
+                    }
+                    let px_w = cmd.local_rect.width.to_buffer_ceil(scale).as_u32().max(1);
+                    let px_h = cmd.local_rect.height.to_buffer_ceil(scale).as_u32().max(1);
+                    let needed = (px_w as usize) * (px_h as usize) * 4;
+                    let mut buf = vec![0u8; needed];
+                    let mut painter = crate::render::canvas::Painter::new_pixels(
+                        crate::geometry::LogicalSize::new(
+                            cmd.local_rect.width,
+                            cmd.local_rect.height,
+                        ),
+                        scale_f,
+                        &mut buf,
+                        px_w,
+                        px_h,
+                    );
+                    let ptr: *mut crate::render::canvas::Painter<'_> = &mut painter;
+                    // SAFETY: `painter` lives exclusively on this stack frame for `draw.func`.
+                    draw.func
+                        .call(ptr.cast::<crate::render::canvas::Painter<'static>>());
+                    frame_uncached_canvases.insert(cmd.node_id, (px_w, px_h, buf));
+                }
+            }
+        }
+
+        let mut max_tile_bytes = 0usize;
         for &dirty in regions {
             let Some(clipped) = dirty.intersect(full_rect) else {
                 continue;
@@ -153,6 +220,7 @@ impl SoftwareRenderer {
             let rw = clipped.width as u32;
             let rh = clipped.height as u32;
             let needed = (rw as usize) * (rh as usize) * 4;
+            max_tile_bytes = max_tile_bytes.max(needed);
             let mut scratch = std::mem::take(&mut self.scratch_rgba);
             if scratch.len() < needed {
                 scratch.resize(needed, 0);
@@ -176,7 +244,7 @@ impl SoftwareRenderer {
                     height: rh as i32,
                 };
 
-                let mut clip_stack: Vec<BufferRect> = Vec::new();
+                let mut clip_stack: Vec<ClipStackEntry> = Vec::new();
                 for cmd in commands {
                     let cmd_buf = cmd.world_bounds.to_buffer_rect(scale, buf_w, buf_h);
                     if cmd_buf.intersect(clipped).is_none()
@@ -188,7 +256,7 @@ impl SoftwareRenderer {
                         continue;
                     }
                     match &cmd.payload {
-                        PaintPayload::ClipPush { .. } => {
+                        PaintPayload::ClipPush { corner_radius } => {
                             let c = cmd_buf.intersect(clipped).unwrap_or(BufferRect::default());
                             let shifted = BufferRect {
                                 x: c.x - clipped.x,
@@ -196,18 +264,52 @@ impl SoftwareRenderer {
                                 width: c.width,
                                 height: c.height,
                             };
-                            let prev = clip_stack.last().copied().unwrap_or(tile_local_clip);
-                            clip_stack
-                                .push(prev.intersect(shifted).unwrap_or(BufferRect::default()));
+                            let prev_rect =
+                                clip_stack.last().map_or(tile_local_clip, |e| e.rect);
+                            let prev_non_rect =
+                                clip_stack.last().is_some_and(|e| e.has_non_rect);
+                            let next_rect = prev_rect.intersect(shifted).unwrap_or_default();
+                            let is_non_rect = prev_non_rect
+                                || !corner_radius.is_zero()
+                                || !cmd.affine.is_axis_aligned_unscaled();
+                            #[cfg(feature = "renderer-software")]
+                            let mask = if next_rect.is_empty() {
+                                None
+                            } else {
+                                let parent_mask =
+                                    clip_stack.last().and_then(|e| e.mask.as_ref());
+                                path::build_pushed_clip_mask(
+                                    rw,
+                                    rh,
+                                    clipped.x,
+                                    clipped.y,
+                                    cmd.local_rect,
+                                    *corner_radius,
+                                    cmd.affine,
+                                    scale.as_f32(),
+                                    next_rect,
+                                    parent_mask,
+                                )
+                            };
+                            clip_stack.push(ClipStackEntry {
+                                rect: next_rect,
+                                #[cfg(feature = "renderer-software")]
+                                mask,
+                                has_non_rect: is_non_rect,
+                            });
                         }
                         PaintPayload::ClipPop => {
                             clip_stack.pop();
                         }
                         _ => {
-                            let active_clip = clip_stack.last().copied().unwrap_or(tile_local_clip);
+                            let (active_clip, active_non_rect) = clip_stack
+                                .last()
+                                .map_or((tile_local_clip, false), |e| (e.rect, e.has_non_rect));
                             if active_clip.is_empty() {
                                 continue;
                             }
+                            #[cfg(feature = "renderer-software")]
+                            let active_mask = clip_stack.last().and_then(|e| e.mask.as_ref());
                             let mut tile = TileTarget {
                                 pixels: PixelTarget {
                                     dst: tile_rgba,
@@ -217,6 +319,9 @@ impl SoftwareRenderer {
                                 },
                                 origin_x: clipped.x,
                                 origin_y: clipped.y,
+                                #[cfg(feature = "renderer-software")]
+                                clip_mask: active_mask,
+                                has_non_rect_clip: active_non_rect,
                             };
                             self.render_command_into_tile(
                                 &mut tile,
@@ -226,6 +331,7 @@ impl SoftwareRenderer {
                                 cmd,
                                 assets,
                                 frame_seq,
+                                &frame_uncached_canvases,
                             );
                         }
                     }
@@ -255,7 +361,7 @@ impl SoftwareRenderer {
             }
         }
 
-        self.shrink_scratch();
+        self.shrink_scratch(max_tile_bytes);
 
         Ok(())
     }
@@ -294,6 +400,36 @@ mod tests {
                 },
             )
             .unwrap();
+        // Hysteresis retains the oversized scratch buffer across immediate follow-up frames so
+        // animations don't thrash allocator capacity.
+        assert!(renderer.scratch_rgba.capacity() > DEFAULT_SCRATCH_RETAIN_MAX_BYTES);
+
+        // After `SCRATCH_SHRINK_HYSTERESIS_FRAMES` consecutive small tiles, scratch shrinks below cap.
+        let small_dirty = [BufferRect {
+            x: 0,
+            y: 0,
+            width: 32,
+            height: 32,
+        }];
+        for frame in 2..=(SCRATCH_SHRINK_HYSTERESIS_FRAMES as u64 + 1) {
+            renderer
+                .render_argb8888(
+                    #[cfg(feature = "text")]
+                    &mut text_engine,
+                    &mut dst,
+                    BufferPx(w),
+                    BufferPx(h),
+                    &small_dirty,
+                    FrameScene {
+                        scale: ScaleFactor::ONE,
+                        background: Color::BLACK,
+                        commands: &[],
+                        assets: &assets,
+                        frame_seq: frame,
+                    },
+                )
+                .unwrap();
+        }
         assert!(
             renderer.scratch_rgba.capacity() <= DEFAULT_SCRATCH_RETAIN_MAX_BYTES,
             "expected scratch_rgba capacity <= {DEFAULT_SCRATCH_RETAIN_MAX_BYTES}, got {}",

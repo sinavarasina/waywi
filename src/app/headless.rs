@@ -2,92 +2,34 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Instant;
 
 use crate::capabilities::{Capabilities, Capability};
-use crate::display::{Output, OutputId, OutputInfo};
-use crate::effect::{
-    DragStartRequest, ExtWorkspaceAction, ForeignToplevelAction, GammaAction, VirtualKeyboardAction,
-};
+use crate::display::OutputInfo;
+pub use crate::effect::DragStartRequest as HeadlessDragStart;
+#[cfg(feature = "ext-workspace")]
+pub use crate::effect::ExtWorkspaceAction as HeadlessExtWorkspaceAction;
+#[cfg(feature = "foreign-toplevel")]
+pub use crate::effect::ForeignToplevelAction as HeadlessToplevelAction;
+#[cfg(feature = "gamma-control")]
+pub use crate::effect::GammaAction as HeadlessGammaAction;
+#[cfg(feature = "virtual-keyboard")]
+pub use crate::effect::VirtualKeyboardAction as HeadlessVirtualKeyboardAction;
 use crate::error::{Result, WaywiError};
 use crate::geometry::{LogicalPx, LogicalSize, Point};
 use crate::input::{
-    CursorShape, DndAction, DndEvent, GestureEvent, ImeConfig, ImeEvent, KeyEvent, Modifiers,
-    MouseButton, PointerConstraintMode, RelativePointerEvent, ScrollEvent, ScrollSource,
-    TabletEvent, TouchEvent, VirtualKeyState,
+    CursorShape, DndEvent, GestureEvent, ImeConfig, ImeEvent, KeyEvent, Modifiers, MouseButton,
+    PointerConstraintMode, RelativePointerEvent, ScrollEvent, ScrollSource, TabletEvent,
+    TouchEvent,
 };
 use crate::reconcile::RetainedSurfaceKey;
 use crate::render::{FrameScene, RenderBackend, RendererPreference};
 use crate::surface::{BackgroundBlur, ColorSpace, SurfaceKey, WindowDecoration, WindowIcon};
 use crate::text::SharedStr;
-use crate::wayland_ext::{
-    ExtWorkspaceGroupId, ExtWorkspaceId, ForeignToplevelId, GammaRamp, ScreencopyFrame,
-};
+#[cfg(feature = "screencopy")]
+use crate::wayland_ext::ScreencopyFrame;
 
 use super::core::{CoreEngine, EffectPostWork};
 use super::memory::MemoryConfig;
 use super::runner::Application;
 use super::subscription_mgr::flatten_specs;
-
-/// Foreign-toplevel control action recorded by [`HeadlessRuntime`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HeadlessToplevelAction {
-    Activate(ForeignToplevelId),
-    Close(ForeignToplevelId),
-    SetMinimized(ForeignToplevelId, bool),
-    SetMaximized(ForeignToplevelId, bool),
-    SetFullscreen(ForeignToplevelId, bool, Option<OutputId>),
-}
-
-/// `ext_workspace_v1` mutation recorded by [`HeadlessRuntime`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HeadlessExtWorkspaceAction {
-    Activate(ExtWorkspaceId),
-    Deactivate(ExtWorkspaceId),
-    Create {
-        group: ExtWorkspaceGroupId,
-        name: String,
-    },
-    Remove(ExtWorkspaceId),
-}
-
-/// `zwp_virtual_keyboard_v1` action recorded by [`HeadlessRuntime`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HeadlessVirtualKeyboardAction {
-    Key {
-        keycode: u32,
-        state: VirtualKeyState,
-    },
-    Modifiers {
-        depressed: u32,
-        latched: u32,
-        locked: u32,
-        group: u32,
-    },
-    Keymap(String),
-}
-
-/// Outgoing Drag & Drop request recorded by [`HeadlessRuntime`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeadlessDragStart {
-    pub surface_key: SurfaceKey,
-    pub entries: Vec<(String, Vec<u8>)>,
-    pub actions: DndAction,
-}
-
-/// `zwlr_gamma_control_manager_v1` action recorded by [`HeadlessRuntime`].
-#[derive(Debug, Clone, PartialEq)]
-pub enum HeadlessGammaAction {
-    SetRamp {
-        output: Output,
-        ramp: GammaRamp,
-    },
-    SetTemperature {
-        output: Output,
-        kelvin: u32,
-        brightness: f32,
-    },
-    Reset {
-        output: Output,
-    },
-}
 
 /// Deterministic headless runtime driving any [`Application`] without opening a Wayland socket.
 ///
@@ -102,11 +44,16 @@ pub struct HeadlessRuntime<A: Application> {
     frame_buffers: HashMap<RetainedSurfaceKey, Vec<u8>>,
     activation_seq: u64,
     activated_surfaces: Vec<(SurfaceKey, String)>,
+    #[cfg(feature = "screencopy")]
     synthetic_screencopy: Option<ScreencopyFrame>,
+    #[cfg(feature = "foreign-toplevel")]
     recorded_toplevel_actions: Vec<HeadlessToplevelAction>,
+    #[cfg(feature = "ext-workspace")]
     recorded_ext_workspace_actions: Vec<HeadlessExtWorkspaceAction>,
+    #[cfg(feature = "virtual-keyboard")]
     recorded_virtual_keyboard_actions: Vec<HeadlessVirtualKeyboardAction>,
     recorded_drag_starts: Vec<HeadlessDragStart>,
+    #[cfg(feature = "gamma-control")]
     recorded_gamma_actions: Vec<HeadlessGammaAction>,
     #[cfg(feature = "accessibility")]
     a11y_tree_state: crate::accessibility::AccessibilityTreeState,
@@ -171,11 +118,16 @@ impl<A: Application> HeadlessRuntime<A> {
             frame_buffers: HashMap::new(),
             activation_seq: 0,
             activated_surfaces: Vec::new(),
+            #[cfg(feature = "screencopy")]
             synthetic_screencopy: None,
+            #[cfg(feature = "foreign-toplevel")]
             recorded_toplevel_actions: Vec::new(),
+            #[cfg(feature = "ext-workspace")]
             recorded_ext_workspace_actions: Vec::new(),
+            #[cfg(feature = "virtual-keyboard")]
             recorded_virtual_keyboard_actions: Vec::new(),
             recorded_drag_starts: Vec::new(),
+            #[cfg(feature = "gamma-control")]
             recorded_gamma_actions: Vec::new(),
             #[cfg(feature = "accessibility")]
             a11y_tree_state: crate::accessibility::AccessibilityTreeState::default(),
@@ -201,117 +153,52 @@ impl<A: Application> HeadlessRuntime<A> {
             self.activated_surfaces.extend(post.surface_activations);
         }
 
-        let sc_supported = self.core.capabilities.has(Capability::Screencopy);
-        for (_target, _overlay_cursor, callback) in post.screencopy_requests {
-            let result = if !sc_supported {
-                Err(WaywiError::UnsupportedCapability(Capability::Screencopy))
-            } else if let Some(frame) = self.synthetic_screencopy.clone() {
-                Ok(frame)
-            } else {
-                Err(WaywiError::InvalidState(
-                    "no synthetic screencopy frame configured on HeadlessRuntime; call set_synthetic_screencopy(...)"
-                        .to_owned(),
-                ))
-            };
-            self.inbox.push_back(callback(result));
+        #[cfg(feature = "screencopy")]
+        {
+            let sc_supported = self.core.capabilities.has(Capability::Screencopy);
+            for (_target, _overlay_cursor, callback) in post.screencopy_requests {
+                let result = if !sc_supported {
+                    Err(WaywiError::UnsupportedCapability(Capability::Screencopy))
+                } else if let Some(frame) = self.synthetic_screencopy.clone() {
+                    Ok(frame)
+                } else {
+                    Err(WaywiError::InvalidState(
+                        "no synthetic screencopy frame configured on HeadlessRuntime; call set_synthetic_screencopy(...)"
+                            .to_owned(),
+                    ))
+                };
+                self.inbox.push_back(callback(result));
+            }
         }
 
+        #[cfg(feature = "foreign-toplevel")]
         if self
             .core
             .capabilities
             .has(Capability::ForeignToplevelControl)
         {
-            for action in post.toplevel_actions {
-                let recorded = match action {
-                    ForeignToplevelAction::Activate(id) => HeadlessToplevelAction::Activate(id),
-                    ForeignToplevelAction::Close(id) => HeadlessToplevelAction::Close(id),
-                    ForeignToplevelAction::SetMinimized(id, m) => {
-                        HeadlessToplevelAction::SetMinimized(id, m)
-                    }
-                    ForeignToplevelAction::SetMaximized(id, m) => {
-                        HeadlessToplevelAction::SetMaximized(id, m)
-                    }
-                    ForeignToplevelAction::SetFullscreen(id, f, out) => {
-                        HeadlessToplevelAction::SetFullscreen(id, f, out)
-                    }
-                };
-                self.recorded_toplevel_actions.push(recorded);
-            }
+            self.recorded_toplevel_actions.extend(post.toplevel_actions);
         }
 
+        #[cfg(feature = "ext-workspace")]
         if self.core.capabilities.has(Capability::ExtWorkspace) {
-            for action in post.ext_workspace_actions {
-                let recorded = match action {
-                    ExtWorkspaceAction::Activate(id) => HeadlessExtWorkspaceAction::Activate(id),
-                    ExtWorkspaceAction::Deactivate(id) => {
-                        HeadlessExtWorkspaceAction::Deactivate(id)
-                    }
-                    ExtWorkspaceAction::Create { group, name } => {
-                        HeadlessExtWorkspaceAction::Create { group, name }
-                    }
-                    ExtWorkspaceAction::Remove(id) => HeadlessExtWorkspaceAction::Remove(id),
-                };
-                self.recorded_ext_workspace_actions.push(recorded);
-            }
+            self.recorded_ext_workspace_actions
+                .extend(post.ext_workspace_actions);
         }
 
+        #[cfg(feature = "virtual-keyboard")]
         if self.core.capabilities.has(Capability::VirtualKeyboard) {
-            for action in post.virtual_keyboard_actions {
-                let recorded = match action {
-                    VirtualKeyboardAction::Key { keycode, state } => {
-                        HeadlessVirtualKeyboardAction::Key { keycode, state }
-                    }
-                    VirtualKeyboardAction::Modifiers {
-                        depressed,
-                        latched,
-                        locked,
-                        group,
-                    } => HeadlessVirtualKeyboardAction::Modifiers {
-                        depressed,
-                        latched,
-                        locked,
-                        group,
-                    },
-                    VirtualKeyboardAction::Keymap(km) => HeadlessVirtualKeyboardAction::Keymap(km),
-                };
-                self.recorded_virtual_keyboard_actions.push(recorded);
-            }
+            self.recorded_virtual_keyboard_actions
+                .extend(post.virtual_keyboard_actions);
         }
 
         if self.core.capabilities.has(Capability::DragAndDrop) {
-            for DragStartRequest {
-                surface_key,
-                entries,
-                actions,
-            } in post.drag_starts
-            {
-                self.recorded_drag_starts.push(HeadlessDragStart {
-                    surface_key,
-                    entries,
-                    actions,
-                });
-            }
+            self.recorded_drag_starts.extend(post.drag_starts);
         }
 
+        #[cfg(feature = "gamma-control")]
         if self.core.capabilities.has(Capability::GammaControl) {
-            for action in post.gamma_actions {
-                let recorded = match action {
-                    GammaAction::SetRamp { output, ramp } => {
-                        HeadlessGammaAction::SetRamp { output, ramp }
-                    }
-                    GammaAction::SetTemperature {
-                        output,
-                        kelvin,
-                        brightness,
-                    } => HeadlessGammaAction::SetTemperature {
-                        output,
-                        kelvin,
-                        brightness,
-                    },
-                    GammaAction::Reset { output } => HeadlessGammaAction::Reset { output },
-                };
-                self.recorded_gamma_actions.push(recorded);
-            }
+            self.recorded_gamma_actions.extend(post.gamma_actions);
         }
     }
 
@@ -328,6 +215,9 @@ impl<A: Application> HeadlessRuntime<A> {
         self.step_at(Instant::now())
     }
 
+    /// Runs one deterministic runtime cycle at `now`: collects due core timers/samplers,
+    /// drains queued messages through `Application::update`, reconciles `Application::subscriptions`
+    /// and `Application::view`, and renders dirty surfaces.
     pub fn step_at(&mut self, now: Instant) -> Result<()> {
         let _ = self.core.collect_core_due(now, &mut self.inbox);
 
@@ -443,7 +333,8 @@ impl<A: Application> HeadlessRuntime<A> {
             .reconciler
             .surfaces
             .keys()
-            .find(|rk| rk.surface_key == skey)
+            .filter(|rk| rk.surface_key == skey)
+            .min_by_key(|rk| rk.output_id)
             .copied()
     }
 
@@ -556,8 +447,8 @@ impl<A: Application> HeadlessRuntime<A> {
             ScrollEvent {
                 position: Point::new(LogicalPx(x), LogicalPx(y)),
                 local_position: Point::ZERO,
-                delta_x: delta.0,
-                delta_y: delta.1,
+                delta_x: LogicalPx(delta.0),
+                delta_y: LogicalPx(delta.1),
                 discrete_x: discrete.0,
                 discrete_y: discrete.1,
                 source: ScrollSource::Unknown,
@@ -724,6 +615,7 @@ impl<A: Application> HeadlessRuntime<A> {
     }
 
     /// Returns all `zwlr_gamma_control_manager_v1` actions recorded so far.
+    #[cfg(feature = "gamma-control")]
     #[must_use]
     pub fn recorded_gamma_actions(&self) -> &[HeadlessGammaAction] {
         &self.recorded_gamma_actions
@@ -851,12 +743,14 @@ impl<A: Application> HeadlessRuntime<A> {
     /// [`EffectCtx::capture_screen`](crate::effect::EffectCtx::capture_screen) when
     /// [`Capability::Screencopy`] is enabled. Passing `None` causes headless screencopy requests
     /// to return `Err(WaywiError::InvalidState(..))`.
+    #[cfg(feature = "screencopy")]
     pub fn set_synthetic_screencopy(&mut self, frame: Option<ScreencopyFrame>) {
         self.synthetic_screencopy = frame;
     }
 
     /// Returns all foreign-toplevel actions recorded via [`EffectCtx`](crate::effect::EffectCtx)
     /// when [`Capability::ForeignToplevelControl`] is enabled.
+    #[cfg(feature = "foreign-toplevel")]
     #[must_use]
     pub fn recorded_toplevel_actions(&self) -> &[HeadlessToplevelAction] {
         &self.recorded_toplevel_actions
@@ -864,6 +758,7 @@ impl<A: Application> HeadlessRuntime<A> {
 
     /// Returns all `ext_workspace_v1` actions recorded via [`EffectCtx`](crate::effect::EffectCtx)
     /// when [`Capability::ExtWorkspace`] is enabled.
+    #[cfg(feature = "ext-workspace")]
     #[must_use]
     pub fn recorded_ext_workspace_actions(&self) -> &[HeadlessExtWorkspaceAction] {
         &self.recorded_ext_workspace_actions
@@ -871,6 +766,7 @@ impl<A: Application> HeadlessRuntime<A> {
 
     /// Returns all virtual-keyboard actions recorded via [`EffectCtx`](crate::effect::EffectCtx)
     /// when [`Capability::VirtualKeyboard`] is enabled.
+    #[cfg(feature = "virtual-keyboard")]
     #[must_use]
     pub fn recorded_virtual_keyboard_actions(&self) -> &[HeadlessVirtualKeyboardAction] {
         &self.recorded_virtual_keyboard_actions
@@ -931,16 +827,30 @@ impl<A: Application> HeadlessRuntime<A> {
         self.core.assets.decoded_pixel_bytes()
     }
 
+    /// Returns the rendered ARGB8888 pixel buffer for the lowest-`OutputId` instance of
+    /// `surface_key`, guaranteeing deterministic selection when a surface targets multiple outputs.
     #[must_use]
     pub fn rendered_buffer(
         &self,
         surface_key: impl crate::surface::IntoSurfaceKey,
     ) -> Option<&[u8]> {
-        let skey = surface_key.into_surface_key();
-        self.frame_buffers
-            .iter()
-            .find(|(rk, _)| rk.surface_key == skey)
-            .map(|(_, b)| b.as_slice())
+        let rk = self.surface_key_match(surface_key)?;
+        self.frame_buffers.get(&rk).map(Vec::as_slice)
+    }
+
+    /// Returns the rendered ARGB8888 pixel buffer for `surface_key` on a specific `output_id`
+    /// (or `None` for output-unscoped surfaces).
+    #[must_use]
+    pub fn rendered_buffer_on(
+        &self,
+        surface_key: impl crate::surface::IntoSurfaceKey,
+        output_id: Option<crate::display::OutputId>,
+    ) -> Option<&[u8]> {
+        let rk = RetainedSurfaceKey {
+            surface_key: surface_key.into_surface_key(),
+            output_id,
+        };
+        self.frame_buffers.get(&rk).map(Vec::as_slice)
     }
 
     /// Builds a full AccessKit / AT-SPI2 tree snapshot for the current retained surfaces.

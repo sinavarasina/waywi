@@ -18,8 +18,8 @@ use crate::render::Color;
 use crate::subscription::{Subscription, SubscriptionSpec};
 
 use super::client::{
-    DBUS_SLOW_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus, LaneActionSpec,
-    owned_value_to_dbus, validate_object_path,
+    DBUS_PORTAL_INTERACTIVE_TIMEOUT, DBUS_SLOW_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus,
+    LaneActionSpec, owned_value_to_dbus, validate_object_path,
 };
 use super::types::{Dbus, DbusBus, DbusValue};
 use super::worker::ServiceWatchWorker;
@@ -444,6 +444,18 @@ pub struct PortalScreenCastResult {
 pub struct PortalClient<'a>(pub(super) &'a DbusClient);
 
 impl PortalClient<'_> {
+    /// Returns the latest cached `org.freedesktop.portal.Settings` appearance snapshot observed by
+    /// an active [`Dbus::portal_settings`] subscription, or `None` if unsubscribed.
+    #[must_use]
+    pub fn cached_snapshot(&self) -> Option<PortalSettingsSnapshot> {
+        self.0
+            .cache
+            .portal_settings
+            .read()
+            .ok()
+            .and_then(|g| *g)
+    }
+
     /// Reads the current `org.freedesktop.appearance` snapshot (`color-scheme`, `contrast`,
     /// `accent-color`) synchronously from `org.freedesktop.portal.Settings`.
     pub fn settings_blocking(&self) -> Result<PortalSettingsSnapshot> {
@@ -620,21 +632,25 @@ impl PortalClient<'_> {
     pub fn screenshot_blocking(&self, options: &PortalScreenshotOptions) -> Result<Option<String>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
         let opts = options.clone();
-        futures_lite::future::block_on(async move {
-            let Some(results) =
-                call_portal_request(&conn, PORTAL_SCREENSHOT_IFACE, "Screenshot", |token| {
-                    let mut m: HashMap<&str, Value<'_>> = HashMap::new();
-                    m.insert("handle_token", Value::from(token));
-                    m.insert("modal", Value::from(opts.modal));
-                    m.insert("interactive", Value::from(opts.interactive));
-                    (opts.parent_window.as_str(), m)
-                })
-                .await?
-            else {
-                return Ok(None);
-            };
-            Ok(dict_str(&results, "uri"))
-        })
+        self.0.block_on_with_timeout(
+            DBUS_PORTAL_INTERACTIVE_TIMEOUT,
+            "portal.Screenshot.Screenshot",
+            async move {
+                let Some(results) =
+                    call_portal_request(&conn, PORTAL_SCREENSHOT_IFACE, "Screenshot", |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        m.insert("modal", Value::from(opts.modal));
+                        m.insert("interactive", Value::from(opts.interactive));
+                        (opts.parent_window.as_str(), m)
+                    })
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                Ok(dict_str(&results, "uri"))
+            },
+        )
     }
 
     /// Launches the compositor's interactive color picker via
@@ -642,19 +658,23 @@ impl PortalClient<'_> {
     pub fn pick_color_blocking(&self, parent_window: &str) -> Result<Option<PortalAccentColor>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
         let parent = parent_window.to_owned();
-        futures_lite::future::block_on(async move {
-            let Some(results) =
-                call_portal_request(&conn, PORTAL_SCREENSHOT_IFACE, "PickColor", |token| {
-                    let mut m: HashMap<&str, Value<'_>> = HashMap::new();
-                    m.insert("handle_token", Value::from(token));
-                    (parent.as_str(), m)
-                })
-                .await?
-            else {
-                return Ok(None);
-            };
-            Ok(results.get("color").and_then(|v| value_as_accent_color(v)))
-        })
+        self.0.block_on_with_timeout(
+            DBUS_PORTAL_INTERACTIVE_TIMEOUT,
+            "portal.Screenshot.PickColor",
+            async move {
+                let Some(results) =
+                    call_portal_request(&conn, PORTAL_SCREENSHOT_IFACE, "PickColor", |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        (parent.as_str(), m)
+                    })
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                Ok(results.get("color").and_then(|v| value_as_accent_color(v)))
+            },
+        )
     }
 
     /// Opens the desktop file picker via `org.freedesktop.portal.FileChooser.OpenFile`, returning
@@ -676,43 +696,47 @@ impl PortalClient<'_> {
     ) -> Result<Vec<String>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
         let opts = options.clone();
-        futures_lite::future::block_on(async move {
-            let Some(results) =
-                call_portal_request(&conn, PORTAL_FILE_CHOOSER_IFACE, method, |token| {
-                    let mut m: HashMap<&str, Value<'_>> = HashMap::new();
-                    m.insert("handle_token", Value::from(token));
-                    m.insert("modal", Value::from(opts.modal));
-                    if method == "OpenFile" {
-                        m.insert("multiple", Value::from(opts.multiple));
-                        m.insert("directory", Value::from(opts.directory));
-                    }
-                    if let Some(ref lbl) = opts.accept_label {
-                        m.insert("accept_label", Value::from(lbl.as_str()));
-                    }
-                    if let Some(ref name) = opts.current_name {
-                        m.insert("current_name", Value::from(name.as_str()));
-                    }
-                    if let Some(ref folder) = opts.current_folder {
-                        let mut bytes = folder.as_bytes().to_vec();
-                        bytes.push(0);
-                        m.insert("current_folder", Value::from(bytes));
-                    }
-                    if !opts.filters.is_empty() {
-                        let encoded: Vec<(String, Vec<(u32, String)>)> = opts
-                            .filters
-                            .iter()
-                            .map(|f| (f.label.clone(), f.patterns.clone()))
-                            .collect();
-                        m.insert("filters", Value::from(encoded));
-                    }
-                    (opts.parent_window.as_str(), opts.title.as_str(), m)
-                })
-                .await?
-            else {
-                return Ok(Vec::new());
-            };
-            Ok(dict_str_vec(&results, "uris"))
-        })
+        self.0.block_on_with_timeout(
+            DBUS_PORTAL_INTERACTIVE_TIMEOUT,
+            method,
+            async move {
+                let Some(results) =
+                    call_portal_request(&conn, PORTAL_FILE_CHOOSER_IFACE, method, |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        m.insert("modal", Value::from(opts.modal));
+                        if method == "OpenFile" {
+                            m.insert("multiple", Value::from(opts.multiple));
+                            m.insert("directory", Value::from(opts.directory));
+                        }
+                        if let Some(ref lbl) = opts.accept_label {
+                            m.insert("accept_label", Value::from(lbl.as_str()));
+                        }
+                        if let Some(ref name) = opts.current_name {
+                            m.insert("current_name", Value::from(name.as_str()));
+                        }
+                        if let Some(ref folder) = opts.current_folder {
+                            let mut bytes = folder.as_bytes().to_vec();
+                            bytes.push(0);
+                            m.insert("current_folder", Value::from(bytes));
+                        }
+                        if !opts.filters.is_empty() {
+                            let encoded: Vec<(String, Vec<(u32, String)>)> = opts
+                                .filters
+                                .iter()
+                                .map(|f| (f.label.clone(), f.patterns.clone()))
+                                .collect();
+                            m.insert("filters", Value::from(encoded));
+                        }
+                        (opts.parent_window.as_str(), opts.title.as_str(), m)
+                    })
+                    .await?
+                else {
+                    return Ok(Vec::new());
+                };
+                Ok(dict_str_vec(&results, "uris"))
+            },
+        )
     }
 
     /// Acquires a desktop session inhibitor via `org.freedesktop.portal.Inhibit.Inhibit` and
@@ -814,36 +838,40 @@ impl PortalClient<'_> {
     ) -> Result<Option<PortalBackgroundResult>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
         let opts = options.clone();
-        futures_lite::future::block_on(async move {
-            let Some(results) = call_portal_request(
-                &conn,
-                PORTAL_BACKGROUND_IFACE,
-                "RequestBackground",
-                |token| {
-                    let mut m: HashMap<&str, Value<'_>> = HashMap::new();
-                    m.insert("handle_token", Value::from(token));
-                    m.insert("autostart", Value::from(opts.autostart));
-                    m.insert("dbus-activatable", Value::from(opts.dbus_activatable));
-                    if let Some(ref reason) = opts.reason {
-                        m.insert("reason", Value::from(reason.as_str()));
-                    }
-                    if !opts.commandline.is_empty() {
-                        m.insert("commandline", Value::from(opts.commandline));
-                    }
-                    (opts.parent_window.as_str(), m)
-                },
-            )
-            .await?
-            else {
-                return Ok(None);
-            };
-            Ok(Some(PortalBackgroundResult {
-                background: super::zvariant_helpers::dict_bool(&results, "background")
-                    .unwrap_or(false),
-                autostart: super::zvariant_helpers::dict_bool(&results, "autostart")
-                    .unwrap_or(false),
-            }))
-        })
+        self.0.block_on_with_timeout(
+            DBUS_PORTAL_INTERACTIVE_TIMEOUT,
+            "portal.Background.RequestBackground",
+            async move {
+                let Some(results) = call_portal_request(
+                    &conn,
+                    PORTAL_BACKGROUND_IFACE,
+                    "RequestBackground",
+                    |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        m.insert("autostart", Value::from(opts.autostart));
+                        m.insert("dbus-activatable", Value::from(opts.dbus_activatable));
+                        if let Some(ref reason) = opts.reason {
+                            m.insert("reason", Value::from(reason.as_str()));
+                        }
+                        if !opts.commandline.is_empty() {
+                            m.insert("commandline", Value::from(opts.commandline));
+                        }
+                        (opts.parent_window.as_str(), m)
+                    },
+                )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(PortalBackgroundResult {
+                    background: super::zvariant_helpers::dict_bool(&results, "background")
+                        .unwrap_or(false),
+                    autostart: super::zvariant_helpers::dict_bool(&results, "autostart")
+                        .unwrap_or(false),
+                }))
+            },
+        )
     }
 
     /// Runs the full `org.freedesktop.portal.ScreenCast` handshake (`CreateSession` ->
@@ -855,76 +883,80 @@ impl PortalClient<'_> {
     ) -> Result<Option<PortalScreenCastResult>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
         let opts = options.clone();
-        futures_lite::future::block_on(async move {
-            let session_tok = next_portal_token("sc_sess");
-            let Some(create_res) =
-                call_portal_request(&conn, PORTAL_SCREENCAST_IFACE, "CreateSession", |token| {
-                    let mut m: HashMap<&str, Value<'_>> = HashMap::new();
-                    m.insert("handle_token", Value::from(token));
-                    m.insert("session_handle_token", Value::from(session_tok.as_str()));
-                    (m,)
-                })
-                .await?
-            else {
-                return Ok(None);
-            };
-            let Some(session_handle) = dict_str(&create_res, "session_handle") else {
-                return Err(WaywiError::DbusError(
-                    "portal ScreenCast.CreateSession omitted session_handle".into(),
-                ));
-            };
-            let sess_obj = OwnedObjectPath::try_from(session_handle.clone())
-                .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+        self.0.block_on_with_timeout(
+            DBUS_PORTAL_INTERACTIVE_TIMEOUT,
+            "portal.ScreenCast",
+            async move {
+                let session_tok = next_portal_token("sc_sess");
+                let Some(create_res) =
+                    call_portal_request(&conn, PORTAL_SCREENCAST_IFACE, "CreateSession", |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        m.insert("session_handle_token", Value::from(session_tok.as_str()));
+                        (m,)
+                    })
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                let Some(session_handle) = dict_str(&create_res, "session_handle") else {
+                    return Err(WaywiError::DbusError(
+                        "portal ScreenCast.CreateSession omitted session_handle".into(),
+                    ));
+                };
+                let sess_obj = OwnedObjectPath::try_from(session_handle.clone())
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))?;
 
-            let sel =
-                call_portal_request(&conn, PORTAL_SCREENCAST_IFACE, "SelectSources", |token| {
-                    let mut m: HashMap<&str, Value<'_>> = HashMap::new();
-                    m.insert("handle_token", Value::from(token));
-                    m.insert("types", Value::from(opts.types.bits()));
-                    m.insert("multiple", Value::from(opts.multiple));
-                    m.insert("cursor_mode", Value::from(opts.cursor_mode as u32));
-                    (&sess_obj, m)
-                })
-                .await?;
-            if sel.is_none() {
-                let _ = conn
-                    .call_method(
-                        Some(PORTAL_DEST),
-                        session_handle.as_str(),
-                        Some(PORTAL_SESSION_IFACE),
-                        "Close",
-                        &(),
-                    )
-                    .await;
-                return Ok(None);
-            }
+                let sel =
+                    call_portal_request(&conn, PORTAL_SCREENCAST_IFACE, "SelectSources", |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        m.insert("types", Value::from(opts.types.bits()));
+                        m.insert("multiple", Value::from(opts.multiple));
+                        m.insert("cursor_mode", Value::from(opts.cursor_mode as u32));
+                        (&sess_obj, m)
+                    })
+                    .await?;
+                if sel.is_none() {
+                    let _ = conn
+                        .call_method(
+                            Some(PORTAL_DEST),
+                            session_handle.as_str(),
+                            Some(PORTAL_SESSION_IFACE),
+                            "Close",
+                            &(),
+                        )
+                        .await;
+                    return Ok(None);
+                }
 
-            let Some(start_res) =
-                call_portal_request(&conn, PORTAL_SCREENCAST_IFACE, "Start", |token| {
-                    let mut m: HashMap<&str, Value<'_>> = HashMap::new();
-                    m.insert("handle_token", Value::from(token));
-                    (&sess_obj, opts.parent_window.as_str(), m)
-                })
-                .await?
-            else {
-                let _ = conn
-                    .call_method(
-                        Some(PORTAL_DEST),
-                        session_handle.as_str(),
-                        Some(PORTAL_SESSION_IFACE),
-                        "Close",
-                        &(),
-                    )
-                    .await;
-                return Ok(None);
-            };
+                let Some(start_res) =
+                    call_portal_request(&conn, PORTAL_SCREENCAST_IFACE, "Start", |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        (&sess_obj, opts.parent_window.as_str(), m)
+                    })
+                    .await?
+                else {
+                    let _ = conn
+                        .call_method(
+                            Some(PORTAL_DEST),
+                            session_handle.as_str(),
+                            Some(PORTAL_SESSION_IFACE),
+                            "Close",
+                            &(),
+                        )
+                        .await;
+                    return Ok(None);
+                };
 
-            let streams = parse_screencast_streams(start_res.get("streams"));
-            Ok(Some(PortalScreenCastResult {
-                session_handle,
-                streams,
-            }))
-        })
+                let streams = parse_screencast_streams(start_res.get("streams"));
+                Ok(Some(PortalScreenCastResult {
+                    session_handle,
+                    streams,
+                }))
+            },
+        )
     }
 }
 

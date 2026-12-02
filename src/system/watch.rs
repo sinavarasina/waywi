@@ -22,7 +22,6 @@ use rustix::io::Errno;
 use crate::arena::FrameSharedFn;
 use crate::error::{Result, WaywiError};
 use crate::subscription::{IntoSubscriptionKey, Subscription, SubscriptionSpec};
-use crate::wayland::WaylandState;
 
 /// Kind of filesystem change reported by [`FileWatch`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -110,9 +109,11 @@ pub(crate) fn event_matches_watched_paths(
     if event.kind == FileWatchKind::Overflow {
         return true;
     }
+    // `Path::starts_with` matches whole path components, so any strict descendant of `target`
+    // matches without issuing a per-event `stat()` syscall.
     watched_paths
         .iter()
-        .any(|target| event.path == *target || (event.path.starts_with(target) && target.is_dir()))
+        .any(|target| event.path == *target || event.path.starts_with(target))
 }
 
 const WATCH_MASK: WatchFlags = WatchFlags::from_bits_truncate(
@@ -220,7 +221,7 @@ impl InotifyWatcher {
     }
 
     /// Drains all currently queued kernel `inotify` events without blocking.
-    pub(crate) fn drain_events(&self) -> Vec<FileWatchEvent> {
+    pub(crate) fn drain_events(&mut self) -> Vec<FileWatchEvent> {
         let mut out = Vec::new();
         let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
         let mut reader = inotify::Reader::new(&*self.fd, &mut buf);
@@ -240,6 +241,9 @@ impl InotifyWatcher {
                         continue;
                     }
                     if flags.contains(ReadFlags::IGNORED) {
+                        if let Some(removed) = self.wd_to_entry.remove(&ev.wd()) {
+                            self.dir_to_wd.remove(&removed.dir);
+                        }
                         continue;
                     }
                     let Some(kind) = classify_flags(flags) else {
@@ -314,8 +318,8 @@ pub(crate) struct InotifyRegistration {
 }
 
 impl InotifyRegistration {
-    pub(crate) fn register(
-        loop_handle: &LoopHandle<'static, WaylandState>,
+    pub(crate) fn register<D: 'static>(
+        loop_handle: &LoopHandle<'static, D>,
         on_events: impl Fn(Vec<FileWatchEvent>) + 'static,
     ) -> Result<Self> {
         let watcher = Rc::new(RefCell::new(InotifyWatcher::new()?));
@@ -324,7 +328,7 @@ impl InotifyRegistration {
         let source = Generic::new(fd, Interest::READ, Mode::Level);
         let token = loop_handle
             .insert_source(source, move |_, _, _| {
-                let events = watcher_cb.borrow().drain_events();
+                let events = watcher_cb.borrow_mut().drain_events();
                 if !events.is_empty() {
                     on_events(events);
                 }
@@ -340,7 +344,7 @@ impl InotifyRegistration {
         self.watcher.borrow_mut().sync_paths(desired_paths);
     }
 
-    pub(crate) fn remove(self, loop_handle: &LoopHandle<'static, WaylandState>) {
+    pub(crate) fn remove<D: 'static>(self, loop_handle: &LoopHandle<'static, D>) {
         loop_handle.remove(self.token);
     }
 }

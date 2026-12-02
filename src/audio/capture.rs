@@ -350,6 +350,8 @@ pub(crate) struct AudioCaptureWorker {
     stop: Arc<AtomicBool>,
     #[cfg(feature = "pipewire")]
     pw_stop_tx: Option<pipewire::channel::Sender<()>>,
+    #[cfg(feature = "pulseaudio")]
+    pa_wake: Option<Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -359,6 +361,13 @@ impl Drop for AudioCaptureWorker {
         #[cfg(feature = "pipewire")]
         if let Some(ref tx) = self.pw_stop_tx {
             let _ = tx.send(());
+        }
+        #[cfg(feature = "pulseaudio")]
+        if let Some(ref wake) = self.pa_wake {
+            if let Ok(mut g) = wake.0.lock() {
+                *g = true;
+            }
+            wake.1.notify_all();
         }
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
@@ -400,6 +409,8 @@ impl AudioCaptureWorker {
             stop,
             #[cfg(feature = "pipewire")]
             pw_stop_tx: None,
+            #[cfg(feature = "pulseaudio")]
+            pa_wake: None,
             join: None,
         }
     }
@@ -432,6 +443,8 @@ impl AudioCaptureWorker {
         Some(Self {
             stop: Arc::clone(stop),
             pw_stop_tx: Some(pw_tx),
+            #[cfg(feature = "pulseaudio")]
+            pa_wake: None,
             join: Some(join),
         })
     }
@@ -447,11 +460,13 @@ impl AudioCaptureWorker {
         let target_cl = target.clone();
         let tx_cl = tx.clone();
         let stop_cl = Arc::clone(stop);
+        let pa_wake = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let wake_cl = Arc::clone(&pa_wake);
 
         let join = thread::Builder::new()
             .name("waywi-capture-pa".to_owned())
             .spawn(move || {
-                run_pulse_capture(target_cl, cfg, tx_cl, stop_cl, init_tx);
+                run_pulse_capture(target_cl, cfg, tx_cl, stop_cl, wake_cl, init_tx);
             })
             .ok()?;
 
@@ -464,6 +479,7 @@ impl AudioCaptureWorker {
             stop: Arc::clone(stop),
             #[cfg(feature = "pipewire")]
             pw_stop_tx: None,
+            pa_wake: Some(pa_wake),
             join: Some(join),
         })
     }
@@ -503,6 +519,8 @@ impl AudioCaptureWorker {
             stop: Arc::clone(stop),
             #[cfg(feature = "pipewire")]
             pw_stop_tx: None,
+            #[cfg(feature = "pulseaudio")]
+            pa_wake: None,
             join: Some(join),
         })
     }
@@ -662,11 +680,42 @@ fn run_pipewire_capture(
 }
 
 #[cfg(feature = "pulseaudio")]
+fn notify_pa_wake(wake: &(std::sync::Mutex<bool>, std::sync::Condvar)) {
+    if let Ok(mut g) = wake.0.lock() {
+        *g = true;
+    }
+    wake.1.notify_all();
+}
+
+#[cfg(feature = "pulseaudio")]
+fn wait_pa_wake(
+    wake: &(std::sync::Mutex<bool>, std::sync::Condvar),
+    stop: &AtomicBool,
+    timeout: Option<Duration>,
+) {
+    let mut guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard || stop.load(Ordering::Acquire) {
+        *guard = false;
+        return;
+    }
+    guard = match timeout {
+        Some(dur) => wake
+            .1
+            .wait_timeout(guard, dur)
+            .unwrap_or_else(|e| e.into_inner())
+            .0,
+        None => wake.1.wait(guard).unwrap_or_else(|e| e.into_inner()),
+    };
+    *guard = false;
+}
+
+#[cfg(feature = "pulseaudio")]
 fn run_pulse_capture(
     target: AudioCaptureTarget,
     cfg: AudioCaptureConfig,
     tx: calloop_channel::Sender<AudioCaptureFrame>,
     stop: Arc<AtomicBool>,
+    wake: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     init_tx: std::sync::mpsc::SyncSender<bool>,
 ) {
     use libpulse_binding as pa;
@@ -685,33 +734,58 @@ fn run_pulse_capture(
         let _ = init_tx.send(false);
         return;
     };
+    let wake_state = Arc::clone(&wake);
+    ctx.set_state_callback(Some(Box::new(move || {
+        notify_pa_wake(&wake_state);
+    })));
     if ctx
         .connect(None, pa::context::FlagSet::NOFLAGS, None)
         .is_err()
         || ml.start().is_err()
     {
+        ctx.set_state_callback(None);
         let _ = init_tx.send(false);
         return;
     }
 
-    ml.lock();
-    while !stop.load(Ordering::Acquire) {
-        match ctx.get_state() {
+    let connect_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            ml.lock();
+            ctx.set_state_callback(None);
+            ctx.disconnect();
+            ml.unlock();
+            ml.stop();
+            let _ = init_tx.send(false);
+            return;
+        }
+        ml.lock();
+        let st = ctx.get_state();
+        ml.unlock();
+        match st {
             pa::context::State::Ready => break,
             pa::context::State::Failed | pa::context::State::Terminated => {
+                ml.lock();
+                ctx.set_state_callback(None);
+                ctx.disconnect();
                 ml.unlock();
                 ml.stop();
                 let _ = init_tx.send(false);
                 return;
             }
-            _ => ml.wait(),
+            _ => {
+                let Some(rem) = connect_deadline.checked_duration_since(Instant::now()) else {
+                    ml.lock();
+                    ctx.set_state_callback(None);
+                    ctx.disconnect();
+                    ml.unlock();
+                    ml.stop();
+                    let _ = init_tx.send(false);
+                    return;
+                };
+                wait_pa_wake(&wake, &stop, Some(rem));
+            }
         }
-    }
-    if stop.load(Ordering::Acquire) {
-        ml.unlock();
-        ml.stop();
-        let _ = init_tx.send(false);
-        return;
     }
 
     // Resolve target source/monitor device name cleanly.
@@ -725,6 +799,8 @@ fn run_pulse_capture(
             let found_cb = Arc::clone(&found);
             let done = Arc::new(AtomicBool::new(false));
             let done_cb = Arc::clone(&done);
+            let wake_cb = Arc::clone(&wake);
+            ml.lock();
             let op = ctx
                 .introspect()
                 .get_sink_info_by_index(id, move |res| match res {
@@ -737,15 +813,22 @@ fn run_pulse_capture(
                     }
                     ListResult::End | ListResult::Error => {
                         done_cb.store(true, Ordering::Release);
+                        notify_pa_wake(&wake_cb);
                     }
                 });
-            while !done.load(Ordering::Acquire)
-                && op.get_state() == pa::operation::State::Running
-                && !stop.load(Ordering::Acquire)
-            {
-                ml.unlock();
-                thread::sleep(Duration::from_millis(5));
+            ml.unlock();
+            let op_deadline = Instant::now() + Duration::from_secs(5);
+            while !done.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
                 ml.lock();
+                let running = op.get_state() == pa::operation::State::Running;
+                ml.unlock();
+                if !running {
+                    break;
+                }
+                let Some(rem) = op_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                wait_pa_wake(&wake, &stop, Some(rem));
             }
             found.lock().ok().and_then(|g| g.clone())
         }
@@ -754,6 +837,8 @@ fn run_pulse_capture(
             let found_cb = Arc::clone(&found);
             let done = Arc::new(AtomicBool::new(false));
             let done_cb = Arc::clone(&done);
+            let wake_cb = Arc::clone(&wake);
+            ml.lock();
             let op = ctx
                 .introspect()
                 .get_source_info_by_index(id, move |res| match res {
@@ -766,15 +851,22 @@ fn run_pulse_capture(
                     }
                     ListResult::End | ListResult::Error => {
                         done_cb.store(true, Ordering::Release);
+                        notify_pa_wake(&wake_cb);
                     }
                 });
-            while !done.load(Ordering::Acquire)
-                && op.get_state() == pa::operation::State::Running
-                && !stop.load(Ordering::Acquire)
-            {
-                ml.unlock();
-                thread::sleep(Duration::from_millis(5));
+            ml.unlock();
+            let op_deadline = Instant::now() + Duration::from_secs(5);
+            while !done.load(Ordering::Acquire) && !stop.load(Ordering::Acquire) {
                 ml.lock();
+                let running = op.get_state() == pa::operation::State::Running;
+                ml.unlock();
+                if !running {
+                    break;
+                }
+                let Some(rem) = op_deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                wait_pa_wake(&wake, &stop, Some(rem));
             }
             found.lock().ok().and_then(|g| g.clone())
         }
@@ -785,7 +877,10 @@ fn run_pulse_capture(
         channels: cfg.channels as u8,
         rate: cfg.sample_rate,
     };
+    ml.lock();
     let Some(mut proplist) = Proplist::new() else {
+        ctx.set_state_callback(None);
+        ctx.disconnect();
         ml.unlock();
         ml.stop();
         let _ = init_tx.send(false);
@@ -795,11 +890,22 @@ fn run_pulse_capture(
     let Some(mut stream) =
         Stream::new_with_proplist(&mut ctx, "waywi-capture", &spec, None, &mut proplist)
     else {
+        ctx.set_state_callback(None);
+        ctx.disconnect();
         ml.unlock();
         ml.stop();
         let _ = init_tx.send(false);
         return;
     };
+
+    let wake_stream_state = Arc::clone(&wake);
+    stream.set_state_callback(Some(Box::new(move || {
+        notify_pa_wake(&wake_stream_state);
+    })));
+    let wake_read = Arc::clone(&wake);
+    stream.set_read_callback(Some(Box::new(move |_| {
+        notify_pa_wake(&wake_read);
+    })));
 
     let frag_bytes = (cfg.frame_size * usize::from(cfg.channels) * 4) as u32;
     let attr = BufferAttr {
@@ -817,6 +923,10 @@ fn run_pulse_capture(
         )
         .is_err()
     {
+        stream.set_read_callback(None);
+        stream.set_state_callback(None);
+        ctx.set_state_callback(None);
+        ctx.disconnect();
         ml.unlock();
         ml.stop();
         let _ = init_tx.send(false);
@@ -867,14 +977,14 @@ fn run_pulse_capture(
         }
         ml.unlock();
         if !read_any {
-            let sleep_dur = cfg
-                .update_interval
-                .clamp(Duration::from_millis(5), Duration::from_millis(20));
-            thread::sleep(sleep_dur);
+            wait_pa_wake(&wake, &stop, None);
         }
     }
 
     ml.lock();
+    stream.set_read_callback(None);
+    stream.set_state_callback(None);
+    ctx.set_state_callback(None);
     if stream.get_state() != StreamState::Unconnected {
         let _ = stream.disconnect();
     }

@@ -173,6 +173,11 @@ impl CompositorEvent {
             SwayEvent::Workspace { .. } => Some(Self::WorkspaceChanged),
             SwayEvent::Output { .. } => Some(Self::MonitorChanged),
             SwayEvent::Window { .. } => Some(Self::WindowChanged),
+            SwayEvent::Input {
+                change,
+                xkb_active_layout_name: Some(layout),
+                ..
+            } if change == "xkb_layout" => Some(Self::KeyboardLayoutChanged(layout.clone())),
             SwayEvent::Disconnected => Some(Self::Disconnected),
             SwayEvent::Reconnected => Some(Self::Reconnected),
             _ => None,

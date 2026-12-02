@@ -1,5 +1,6 @@
 //! Freedesktop `.desktop` application entry parser, scanner, and process launcher.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs;
@@ -462,16 +463,43 @@ pub fn scan_desktop_entries() -> Vec<DesktopEntry> {
     scan_desktop_entries_in(&default_application_dirs())
 }
 
+struct LocalePreference {
+    short_locale: String,
+    lang_only: String,
+}
+
+impl LocalePreference {
+    fn from_env() -> Self {
+        let locale = env::var("LC_MESSAGES")
+            .or_else(|_| env::var("LANG"))
+            .unwrap_or_default();
+        let short_locale = locale
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        let lang_only = short_locale.split('_').next().unwrap_or("").to_owned();
+        Self {
+            short_locale,
+            lang_only,
+        }
+    }
+}
+
 /// Scans explicit application directories (highest priority first) and returns sorted entries.
 #[must_use]
 pub fn scan_desktop_entries_in(dirs: &[PathBuf]) -> Vec<DesktopEntry> {
+    let locale = LocalePreference::from_env();
     let mut seen_ids = HashSet::new();
     let mut entries = Vec::new();
     for base in dirs {
         if !base.is_dir() {
             continue;
         }
-        collect_dir_entries(base, base, &mut seen_ids, &mut entries);
+        collect_dir_entries(base, base, &locale, &mut seen_ids, &mut entries);
     }
     let mut keyed: Vec<(String, DesktopEntry)> = entries
         .into_iter()
@@ -488,6 +516,7 @@ pub fn find_desktop_entry(id_or_wm_class: &str) -> Option<DesktopEntry> {
     if needle.is_empty() {
         return None;
     }
+    let locale = LocalePreference::from_env();
     let needle_with_ext = if needle.ends_with(".desktop") {
         needle.to_owned()
     } else {
@@ -498,7 +527,8 @@ pub fn find_desktop_entry(id_or_wm_class: &str) -> Option<DesktopEntry> {
     for base in &dirs {
         let direct = base.join(&needle_with_ext);
         if let Ok(text) = fs::read_to_string(&direct)
-            && let Some(entry) = parse_desktop_entry(&text, &needle_with_ext, &direct)
+            && let Some(entry) =
+                parse_desktop_entry_with_locale(&text, &needle_with_ext, &direct, &locale)
         {
             return Some(entry);
         }
@@ -514,6 +544,7 @@ pub fn find_desktop_entry(id_or_wm_class: &str) -> Option<DesktopEntry> {
             base,
             needle,
             &needle_with_ext,
+            &locale,
             &mut seen_ids,
             &mut wm_fallback,
         ) {
@@ -528,6 +559,7 @@ fn find_in_dir(
     dir: &Path,
     needle: &str,
     needle_with_ext: &str,
+    locale: &LocalePreference,
     seen_ids: &mut HashSet<String>,
     wm_fallback: &mut Option<DesktopEntry>,
 ) -> Option<DesktopEntry> {
@@ -537,9 +569,15 @@ fn find_in_dir(
     for item in rd.flatten() {
         let path = item.path();
         if path.is_dir() {
-            if let Some(found) =
-                find_in_dir(root, &path, needle, needle_with_ext, seen_ids, wm_fallback)
-            {
+            if let Some(found) = find_in_dir(
+                root,
+                &path,
+                needle,
+                needle_with_ext,
+                locale,
+                seen_ids,
+                wm_fallback,
+            ) {
                 return Some(found);
             }
             continue;
@@ -557,7 +595,7 @@ fn find_in_dir(
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        let Some(entry) = parse_desktop_entry(&text, &id, &path) else {
+        let Some(entry) = parse_desktop_entry_with_locale(&text, &id, &path, locale) else {
             continue;
         };
         if entry.id.eq_ignore_ascii_case(needle) || entry.id.eq_ignore_ascii_case(needle_with_ext) {
@@ -578,6 +616,7 @@ fn find_in_dir(
 fn collect_dir_entries(
     root: &Path,
     dir: &Path,
+    locale: &LocalePreference,
     seen_ids: &mut HashSet<String>,
     out: &mut Vec<DesktopEntry>,
 ) {
@@ -587,7 +626,7 @@ fn collect_dir_entries(
     for item in rd.flatten() {
         let path = item.path();
         if path.is_dir() {
-            collect_dir_entries(root, &path, seen_ids, out);
+            collect_dir_entries(root, &path, locale, seen_ids, out);
             continue;
         }
         if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
@@ -603,7 +642,7 @@ fn collect_dir_entries(
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        if let Some(entry) = parse_desktop_entry(&text, &id, &path) {
+        if let Some(entry) = parse_desktop_entry_with_locale(&text, &id, &path, locale) {
             out.push(entry);
         }
     }
@@ -613,6 +652,16 @@ fn collect_dir_entries(
 /// returning `None` unless `Type=Application` and a non-empty `Name` are present.
 #[must_use]
 pub fn parse_desktop_entry(contents: &str, id: &str, path: &Path) -> Option<DesktopEntry> {
+    let locale = LocalePreference::from_env();
+    parse_desktop_entry_with_locale(contents, id, path, &locale)
+}
+
+fn parse_desktop_entry_with_locale(
+    contents: &str,
+    id: &str,
+    path: &Path,
+    locale: &LocalePreference,
+) -> Option<DesktopEntry> {
     enum Section {
         Other,
         Main,
@@ -622,17 +671,8 @@ pub fn parse_desktop_entry(contents: &str, id: &str, path: &Path) -> Option<Desk
     let mut section = Section::Other;
     let mut fields: HashMap<String, String> = HashMap::new();
     let mut action_fields: HashMap<String, HashMap<String, String>> = HashMap::new();
-    let locale = env::var("LC_MESSAGES")
-        .or_else(|_| env::var("LANG"))
-        .unwrap_or_default();
-    let short_locale = locale
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .split('@')
-        .next()
-        .unwrap_or("");
-    let lang_only = short_locale.split('_').next().unwrap_or("");
+    let short_locale = locale.short_locale.as_str();
+    let lang_only = locale.lang_only.as_str();
 
     for raw_line in contents.lines() {
         let line = raw_line.trim();
@@ -972,71 +1012,101 @@ fn wrap_terminal_argv(term_spec: &str, app_argv: Vec<String>) -> Option<Vec<Stri
     Some(term_tokens)
 }
 
+fn first_exec_token(raw: &str) -> Option<Cow<'_, str>> {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let first_word = trimmed.split_whitespace().next()?;
+    if !first_word.contains('"') && !first_word.contains('\\') {
+        return Some(Cow::Borrowed(first_word));
+    }
+    split_exec_tokens(trimmed).into_iter().next().map(Cow::Owned)
+}
+
+#[inline]
+fn find_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        if n.is_empty() {
+            return Some(0);
+        }
+        if n.len() > h.len() {
+            return None;
+        }
+        h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+    } else {
+        haystack.to_lowercase().find(needle_lower)
+    }
+}
+
+#[inline]
+fn starts_with_ci(haystack: &str, needle_lower: &str) -> bool {
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let h = haystack.as_bytes();
+        let n = needle_lower.as_bytes();
+        h.len() >= n.len() && h[..n.len()].eq_ignore_ascii_case(n)
+    } else {
+        haystack.to_lowercase().starts_with(needle_lower)
+    }
+}
+
 fn score_entry_terms(entry: &DesktopEntry, name_lower: &str, terms: &[String]) -> Option<u32> {
-    let exec_bin = entry
-        .exec
-        .as_deref()
-        .and_then(|raw| split_exec_tokens(raw).into_iter().next())
-        .and_then(|bin| {
-            Path::new(&bin)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(str::to_lowercase)
-        });
-    let id_lower = entry.id.to_lowercase();
-    let generic_lower = entry.generic_name.as_deref().map(str::to_lowercase);
-    let comment_lower = entry.comment.as_deref().map(str::to_lowercase);
+    let mut exec_bin_cache: Option<Option<Cow<'_, str>>> = None;
 
     let mut total = 0u32;
     for term in terms {
-        let mut best = score_name(name_lower, term).unwrap_or(0);
+        let t = term.as_str();
+        let mut best = score_name(name_lower, t).unwrap_or(0);
 
         if best < 260
-            && let Some(ref g) = generic_lower
-            && let Some(idx) = g.find(term.as_str())
+            && let Some(ref g) = entry.generic_name
+            && let Some(idx) = find_ci(g, t)
         {
             best = best.max(if idx == 0 { 280 } else { 250 });
         }
         if best < 240 {
             for kw in &entry.keywords {
-                let kw_l = kw.to_lowercase();
-                if kw_l.starts_with(term.as_str()) {
+                if starts_with_ci(kw, t) {
                     best = best.max(240);
                     break;
-                } else if kw_l.contains(term.as_str()) {
+                } else if find_ci(kw, t).is_some() {
                     best = best.max(210);
                 }
             }
         }
-        if best < 200
-            && (exec_bin
-                .as_deref()
-                .is_some_and(|e| e.contains(term.as_str()))
-                || id_lower.contains(term.as_str()))
-        {
-            best = best.max(
-                if exec_bin
-                    .as_deref()
-                    .is_some_and(|e| e.starts_with(term.as_str()))
-                {
-                    200
-                } else {
-                    175
-                },
-            );
+        if best < 200 {
+            let exec_bin = exec_bin_cache.get_or_insert_with(|| {
+                let tok = first_exec_token(entry.exec.as_deref()?)?;
+                match tok {
+                    Cow::Borrowed(s) => Path::new(s)
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        .map(Cow::Borrowed),
+                    Cow::Owned(s) => Path::new(&s)
+                        .file_name()
+                        .and_then(|f| f.to_str())
+                        .map(|f| Cow::Owned(f.to_owned())),
+                }
+            });
+            let exec_ref = exec_bin.as_deref();
+            if exec_ref.is_some_and(|e| starts_with_ci(e, t)) {
+                best = best.max(200);
+            } else if exec_ref.is_some_and(|e| find_ci(e, t).is_some())
+                || find_ci(&entry.id, t).is_some()
+            {
+                best = best.max(175);
+            }
         }
-        if best < 140
-            && entry
-                .categories
-                .iter()
-                .any(|c| c.to_lowercase().contains(term.as_str()))
-        {
+        if best < 140 && entry.categories.iter().any(|c| find_ci(c, t).is_some()) {
             best = best.max(140);
         }
         if best < 110
-            && comment_lower
+            && entry
+                .comment
                 .as_deref()
-                .is_some_and(|c| c.contains(term.as_str()))
+                .is_some_and(|c| find_ci(c, t).is_some())
         {
             best = best.max(110);
         }

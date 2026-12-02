@@ -17,14 +17,14 @@ use super::accounts::{AccountsClient, AccountsSnapshot};
 use super::bluetooth::{BluetoothClient, BluetoothSnapshot};
 use super::fprint::FprintClient;
 use super::gamemode::{GameModeClient, GameModeSnapshot};
-use super::idle_privacy::{GeoClueClient, ScreenSaverClient};
+use super::idle_privacy::{GeoClueClient, GeoClueSnapshot, ScreenSaverClient, ScreenSaverSnapshot};
 use super::logind::{LogindClient, LogindSnapshot};
 use super::modem::{ModemClient, ModemSnapshot};
 use super::mpris::{MprisClient, MprisSnapshot};
 use super::network_manager::{NetworkManagerClient, NetworkManagerSnapshot};
 use super::notifications::NotificationsClient;
 use super::polkit::PolkitClient;
-use super::portal_settings::PortalClient;
+use super::portal_settings::{PortalClient, PortalSettingsSnapshot};
 use super::power_profiles::{PowerProfileSnapshot, PowerProfilesClient};
 use super::secrets::SecretsClient;
 use super::sensors::{SensorProxySnapshot, SensorsClient};
@@ -46,17 +46,25 @@ use super::worker::AsyncStopSignal;
 pub(crate) type DbusSharedBus = Arc<Mutex<Option<zbus::Connection>>>;
 
 pub(crate) fn connect_shared_bus(bus: DbusBus, shared: &DbusSharedBus) -> Result<zbus::Connection> {
-    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(ref conn) = *guard {
-        return Ok(conn.clone());
+    futures_lite::future::block_on(connect_shared_bus_async(bus, shared))
+}
+
+pub(crate) async fn connect_shared_bus_async(
+    bus: DbusBus,
+    shared: &DbusSharedBus,
+) -> Result<zbus::Connection> {
+    if let Some(conn) = shared.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Ok(conn);
     }
-    let conn = futures_lite::future::block_on(async move {
-        match bus {
-            DbusBus::Session => zbus::Connection::session().await,
-            DbusBus::System => zbus::Connection::system().await,
-        }
-    })
+    let conn = match bus {
+        DbusBus::Session => zbus::Connection::session().await,
+        DbusBus::System => zbus::Connection::system().await,
+    }
     .map_err(|e| WaywiError::DbusError(format!("D-Bus connect failed: {e}")))?;
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref existing) = *guard {
+        return Ok(existing.clone());
+    }
     *guard = Some(conn.clone());
     Ok(conn)
 }
@@ -80,6 +88,7 @@ pub(crate) fn validate_object_path(path: &str, label: &str) -> Result<String> {
 const LANE_CAPACITY: usize = 64;
 pub(crate) const DBUS_FAST_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const DBUS_SLOW_TIMEOUT: Duration = Duration::from_secs(25);
+pub(crate) const DBUS_PORTAL_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Isolated execution lanes preventing slow radio paging or a hung service from blocking
 /// unrelated desktop subsystems while preserving strict FIFO ordering within each subsystem.
@@ -317,6 +326,7 @@ struct LaneWorker {
     stop: AsyncStopSignal,
     timer: Arc<SharedDbusTimer>,
     outbox: Arc<DbusActionOutbox>,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl LaneWorker {
@@ -339,6 +349,7 @@ impl LaneWorker {
             stop: AsyncStopSignal::new(),
             timer,
             outbox,
+            join: Mutex::new(None),
         }
     }
 
@@ -372,18 +383,6 @@ impl LaneWorker {
             )));
         }
         let need_spawn = !st.started;
-        st.started = true;
-        st.queue.push_back(LaneJob {
-            bus: spec.bus,
-            operation: spec.operation,
-            target: spec.target,
-            dedup_key: spec.dedup_key,
-            timeout: spec.timeout,
-            job,
-        });
-        cvar.notify_one();
-        drop(st);
-
         if need_spawn {
             let lane = self.lane;
             let state_cl = Arc::clone(&self.state);
@@ -393,7 +392,7 @@ impl LaneWorker {
             let sess_cl = Arc::clone(shared_session);
             let sys_cl = Arc::clone(shared_system);
             let tname = self.lane.thread_name();
-            std::thread::Builder::new()
+            let handle = std::thread::Builder::new()
                 .name(tname.to_owned())
                 .spawn(move || {
                     run_lane_thread(
@@ -401,7 +400,20 @@ impl LaneWorker {
                     )
                 })
                 .map_err(|e| WaywiError::DbusError(format!("failed to spawn `{tname}`: {e}")))?;
+            st.started = true;
+            if let Ok(mut j) = self.join.lock() {
+                *j = Some(handle);
+            }
         }
+        st.queue.push_back(LaneJob {
+            bus: spec.bus,
+            operation: spec.operation,
+            target: spec.target,
+            dedup_key: spec.dedup_key,
+            timeout: spec.timeout,
+            job,
+        });
+        cvar.notify_one();
         Ok(())
     }
 
@@ -412,6 +424,11 @@ impl LaneWorker {
             st.stopped = true;
             st.queue.clear();
             cvar.notify_all();
+        }
+        if let Ok(mut j) = self.join.lock()
+            && let Some(handle) = j.take()
+        {
+            let _ = handle.join();
         }
     }
 }
@@ -510,6 +527,7 @@ struct SharedTimerState {
 /// never spawn temporary timer threads.
 struct SharedDbusTimer {
     shared: Arc<(Mutex<SharedTimerState>, Condvar)>,
+    join: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl SharedDbusTimer {
@@ -524,6 +542,7 @@ impl SharedDbusTimer {
                 }),
                 Condvar::new(),
             )),
+            join: Mutex::new(None),
         }
     }
 
@@ -534,9 +553,17 @@ impl SharedDbusTimer {
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
         let id = st.next_id;
         st.next_id = st.next_id.wrapping_add(1);
-        let need_spawn = !st.started && !st.stopped;
-        if need_spawn {
-            st.started = true;
+        if !st.started && !st.stopped {
+            let shared_cl = Arc::clone(&self.shared);
+            if let Ok(handle) = std::thread::Builder::new()
+                .name("waywi-dbus-timer".to_owned())
+                .spawn(move || run_shared_timer_thread(shared_cl))
+            {
+                st.started = true;
+                if let Ok(mut j) = self.join.lock() {
+                    *j = Some(handle);
+                }
+            }
         }
         st.entries.push(TimerEntry {
             deadline,
@@ -544,14 +571,6 @@ impl SharedDbusTimer {
             signal: sig.clone(),
         });
         cvar.notify_one();
-        drop(st);
-
-        if need_spawn {
-            let shared_cl = Arc::clone(&self.shared);
-            let _ = std::thread::Builder::new()
-                .name("waywi-dbus-timer".to_owned())
-                .spawn(move || run_shared_timer_thread(shared_cl));
-        }
         (id, sig)
     }
 
@@ -572,6 +591,11 @@ impl SharedDbusTimer {
             st.stopped = true;
             st.entries.clear();
             cvar.notify_all();
+        }
+        if let Ok(mut j) = self.join.lock()
+            && let Some(handle) = j.take()
+        {
+            let _ = handle.join();
         }
     }
 }
@@ -701,10 +725,11 @@ impl DbusActionPool {
 
 impl Drop for DbusActionPool {
     fn drop(&mut self) {
-        self.timer.shutdown();
+        // Shut down lane workers first so no lane can register new timeouts after timer shutdown.
         for lane in &self.lanes {
             lane.shutdown();
         }
+        self.timer.shutdown();
     }
 }
 
@@ -729,6 +754,9 @@ pub(crate) struct DbusSnapshotCache {
     pub(crate) fwupd: RwLock<Option<FwupdSnapshot>>,
     pub(crate) kdeconnect: RwLock<Option<KdeConnectSnapshot>>,
     pub(crate) colord: RwLock<Option<ColordSnapshot>>,
+    pub(crate) portal_settings: RwLock<Option<PortalSettingsSnapshot>>,
+    pub(crate) screensaver: RwLock<Option<ScreenSaverSnapshot>>,
+    pub(crate) geoclue: RwLock<Option<GeoClueSnapshot>>,
 }
 
 impl DbusSnapshotCache {
@@ -756,6 +784,9 @@ impl DbusSnapshotCache {
         clear_slot(&self.fwupd);
         clear_slot(&self.kdeconnect);
         clear_slot(&self.colord);
+        clear_slot(&self.portal_settings);
+        clear_slot(&self.screensaver);
+        clear_slot(&self.geoclue);
     }
 
     pub(crate) fn apply_tray_event(&self, event: &TrayEvent) {
@@ -1094,8 +1125,34 @@ impl DbusClient {
 
     // ---- Core raw D-Bus operations ----
 
+    /// Executes an async D-Bus operation synchronously with an enforced deadline backed by the
+    /// shared [`SharedDbusTimer`].
+    pub(crate) fn block_on_with_timeout<T, Fut>(
+        &self,
+        timeout: Duration,
+        label: &str,
+        fut: Fut,
+    ) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        let (timer_id, timeout_sig) = self.action_pool.timer.register(timeout);
+        let outcome = futures_lite::future::block_on(async {
+            futures_lite::future::or(fut, async {
+                timeout_sig.wait_stopped().await;
+                Err(WaywiError::DbusError(format!(
+                    "{label} timed out after {}s",
+                    timeout.as_secs()
+                )))
+            })
+            .await
+        });
+        self.action_pool.timer.cancel(timer_id);
+        outcome
+    }
+
     /// Reads a D-Bus property synchronously via `org.freedesktop.DBus.Properties.Get`.
-    pub fn get_property(
+    pub fn get_property_blocking(
         &self,
         bus: DbusBus,
         destination: &str,

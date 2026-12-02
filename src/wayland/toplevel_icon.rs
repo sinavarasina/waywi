@@ -28,7 +28,6 @@ pub(crate) struct ToplevelIconBufferData;
 struct RetainedIconBuffer {
     buffer: wl_buffer::WlBuffer,
     pool: wl_shm_pool::WlShmPool,
-    _fd: OwnedFd,
 }
 
 impl Drop for RetainedIconBuffer {
@@ -210,11 +209,7 @@ fn create_square_icon_buffer(
         qh,
         ToplevelIconBufferData,
     );
-    Some(RetainedIconBuffer {
-        buffer,
-        pool,
-        _fd: owned_fd,
-    })
+    Some(RetainedIconBuffer { buffer, pool })
 }
 
 impl Dispatch<XdgToplevelIconManagerV1, ()> for WaylandState {

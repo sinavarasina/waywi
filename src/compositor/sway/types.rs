@@ -70,6 +70,11 @@ pub enum SwayEvent {
     Mode {
         change: String,
     },
+    Input {
+        change: String,
+        identifier: Option<String>,
+        xkb_active_layout_name: Option<String>,
+    },
     Shutdown {
         reason: String,
     },

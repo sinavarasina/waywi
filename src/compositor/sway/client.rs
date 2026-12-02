@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::compositor::WorkspaceTarget;
@@ -23,10 +24,14 @@ const MSG_GET_TREE: u32 = 4;
 const MSG_GET_VERSION: u32 = 7;
 
 /// Synchronous Sway IPC client implementing documented `i3-ipc` binary framing over `$SWAYSOCK`.
+///
+/// Reuses a persistent `UnixStream` connection across queries and automatically reconnects once if
+/// the peer closes or resets the socket.
 #[derive(Debug, Clone)]
 pub struct SwayClient {
     socket_path: PathBuf,
     timeout: Duration,
+    conn: Arc<Mutex<Option<UnixStream>>>,
 }
 
 impl SwayClient {
@@ -44,6 +49,7 @@ impl SwayClient {
         Ok(Self {
             socket_path: path,
             timeout: DEFAULT_TIMEOUT,
+            conn: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -52,12 +58,14 @@ impl SwayClient {
         Self {
             socket_path: socket_path.as_ref().to_path_buf(),
             timeout: DEFAULT_TIMEOUT,
+            conn: Arc::new(Mutex::new(None)),
         }
     }
 
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout.max(Duration::from_millis(50));
+        self.conn = Arc::new(Mutex::new(None));
         self
     }
 
@@ -137,21 +145,26 @@ impl SwayClient {
             }
             WorkspaceTarget::Previous => "workspace back_and_forth".to_owned(),
         };
-        self.raw_command(&cmd)
+        self.raw_command(&cmd).map(|_| ())
     }
 
     /// Switches all keyboards to the next XKB layout (`input type:keyboard xkb_switch_layout next`).
     pub fn next_keyboard_layout(&self) -> Result<()> {
         self.raw_command("input type:keyboard xkb_switch_layout next")
+            .map(|_| ())
     }
 
     /// Switches all keyboards to a specific zero-based XKB layout index.
     pub fn switch_keyboard_layout(&self, index: u32) -> Result<()> {
         self.raw_command(&format!("input type:keyboard xkb_switch_layout {index}"))
+            .map(|_| ())
     }
 
     /// Low-level raw Sway `RUN_COMMAND` IPC invocation without shell execution.
-    pub fn raw_command(&self, command: &str) -> Result<()> {
+    ///
+    /// Returns the raw JSON reply string from Sway after validating that all command outcomes
+    /// reported `success: true`.
+    pub fn raw_command(&self, command: &str) -> Result<String> {
         let (_, json) = self.request(MSG_RUN_COMMAND, command.as_bytes())?;
         let outcomes: Vec<CommandOutcome> = serde_json::from_slice(&json).map_err(|e| {
             WaywiError::IpcError(format!("failed to parse Sway command reply: {e}"))
@@ -164,11 +177,11 @@ impl SwayClient {
                 ));
             }
         }
-        Ok(())
+        Ok(String::from_utf8_lossy(&json).into_owned())
     }
 
-    fn request(&self, msg_type: u32, payload: &[u8]) -> Result<(u32, Vec<u8>)> {
-        let mut stream = UnixStream::connect(&self.socket_path).map_err(|e| {
+    fn open_stream(&self) -> Result<UnixStream> {
+        let stream = UnixStream::connect(&self.socket_path).map_err(|e| {
             WaywiError::IpcError(format!(
                 "failed to connect to Sway socket {}: {e}",
                 self.socket_path.display()
@@ -176,9 +189,40 @@ impl SwayClient {
         })?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
+        Ok(stream)
+    }
 
-        write_frame(&mut stream, msg_type, payload)?;
-        read_frame(&mut stream)
+    fn request(&self, msg_type: u32, payload: &[u8]) -> Result<(u32, Vec<u8>)> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let was_reused = guard.is_some();
+        if guard.is_none() {
+            *guard = Some(self.open_stream()?);
+        }
+
+        let res = {
+            let stream = guard.as_mut().expect("stream initialized");
+            write_frame(stream, msg_type, payload).and_then(|()| read_frame(stream))
+        };
+
+        match res {
+            Ok(reply) => Ok(reply),
+            Err(first_err) => {
+                *guard = None;
+                if !was_reused {
+                    return Err(first_err);
+                }
+                let mut fresh = self.open_stream()?;
+                let retry = write_frame(&mut fresh, msg_type, payload)
+                    .and_then(|()| read_frame(&mut fresh));
+                match retry {
+                    Ok(reply) => {
+                        *guard = Some(fresh);
+                        Ok(reply)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+        }
     }
 }
 

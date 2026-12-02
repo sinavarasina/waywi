@@ -163,70 +163,74 @@ impl PackageKitClient<'_> {
     }
 
     /// Creates a `PackageKit` transaction, executes `GetUpdates(filter=0)`, and collects pending
-    /// updates until `Finished`.
+    /// updates until `Finished` (bounded by `DBUS_SLOW_TIMEOUT`).
     pub fn check_updates_blocking(&self) -> Result<Vec<PackageKitUpdate>> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
-            let tx_reply = conn
-                .call_method(
+        self.0.block_on_with_timeout(
+            DBUS_SLOW_TIMEOUT,
+            "PackageKit.GetUpdates",
+            async move {
+                let tx_reply = conn
+                    .call_method(
+                        Some(PK_DEST),
+                        PK_PATH,
+                        Some(PK_IFACE),
+                        "CreateTransaction",
+                        &(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        WaywiError::DbusError(format!("PackageKit.CreateTransaction failed: {e}"))
+                    })?;
+                let tx_path: OwnedObjectPath = tx_reply
+                    .body()
+                    .deserialize()
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+
+                let rule = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .sender(PK_DEST)
+                    .and_then(|b| b.interface(PK_TX_IFACE))
+                    .and_then(|b| b.path(tx_path.as_str()))
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))?
+                    .build();
+                let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, Some(128))
+                    .await
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+
+                conn.call_method(
                     Some(PK_DEST),
-                    PK_PATH,
-                    Some(PK_IFACE),
-                    "CreateTransaction",
-                    &(),
+                    tx_path.as_str(),
+                    Some(PK_TX_IFACE),
+                    "GetUpdates",
+                    &(0u64,),
                 )
                 .await
                 .map_err(|e| {
-                    WaywiError::DbusError(format!("PackageKit.CreateTransaction failed: {e}"))
+                    WaywiError::DbusError(format!("PackageKit.Transaction.GetUpdates failed: {e}"))
                 })?;
-            let tx_path: OwnedObjectPath = tx_reply
-                .body()
-                .deserialize()
-                .map_err(|e| WaywiError::DbusError(e.to_string()))?;
 
-            let rule = zbus::MatchRule::builder()
-                .msg_type(zbus::message::Type::Signal)
-                .sender(PK_DEST)
-                .and_then(|b| b.interface(PK_TX_IFACE))
-                .and_then(|b| b.path(tx_path.as_str()))
-                .map_err(|e| WaywiError::DbusError(e.to_string()))?
-                .build();
-            let mut stream = zbus::MessageStream::for_match_rule(rule, &conn, Some(128))
-                .await
-                .map_err(|e| WaywiError::DbusError(e.to_string()))?;
-
-            conn.call_method(
-                Some(PK_DEST),
-                tx_path.as_str(),
-                Some(PK_TX_IFACE),
-                "GetUpdates",
-                &(0u64,),
-            )
-            .await
-            .map_err(|e| {
-                WaywiError::DbusError(format!("PackageKit.Transaction.GetUpdates failed: {e}"))
-            })?;
-
-            let mut updates = Vec::new();
-            while let Some(Ok(msg)) = stream.next().await {
-                match msg.header().member().map(|m| m.as_str()) {
-                    Some("Package") => {
-                        if let Ok((info_code, package_id, summary)) =
-                            msg.body().deserialize::<(u32, String, String)>()
-                        {
-                            updates.push(PackageKitUpdate {
-                                info_code,
-                                package_id,
-                                summary,
-                            });
+                let mut updates = Vec::new();
+                while let Some(Ok(msg)) = stream.next().await {
+                    match msg.header().member().map(|m| m.as_str()) {
+                        Some("Package") => {
+                            if let Ok((info_code, package_id, summary)) =
+                                msg.body().deserialize::<(u32, String, String)>()
+                            {
+                                updates.push(PackageKitUpdate {
+                                    info_code,
+                                    package_id,
+                                    summary,
+                                });
+                            }
                         }
+                        Some("Finished") | Some("Destroy") => break,
+                        _ => {}
                     }
-                    Some("Finished") | Some("Destroy") => break,
-                    _ => {}
                 }
-            }
-            Ok(updates)
-        })
+                Ok(updates)
+            },
+        )
     }
 }
 
@@ -251,35 +255,47 @@ async fn read_fwupd_snapshot(conn: &zbus::Connection) -> Result<FwupdSnapshot> {
         .deserialize()
         .map_err(|e| WaywiError::DbusError(e.to_string()))?;
 
-    let mut devices = Vec::with_capacity(raw_devs.len());
-    let mut pending_updates = Vec::new();
-    for map in &raw_devs {
-        let dev = parse_fwupd_device(map);
-        if !dev.device_id.is_empty()
-            && let Ok(up_reply) = conn
+    let devices: Vec<FwupdDevice> = raw_devs.iter().map(parse_fwupd_device).collect();
+    let upgrade_targets: Vec<(String, String)> = devices
+        .iter()
+        .filter(|d| !d.device_id.is_empty())
+        .map(|d| (d.device_id.clone(), d.name.clone()))
+        .collect();
+    let upgrade_batches = super::worker::map_bounded_concurrent(
+        upgrade_targets,
+        8,
+        |(device_id, device_name)| async move {
+            let Ok(up_reply) = conn
                 .call_method(
                     Some(FWUPD_DEST),
                     FWUPD_PATH,
                     Some(FWUPD_IFACE),
                     "GetUpgrades",
-                    &(dev.device_id.as_str(),),
+                    &(device_id.as_str(),),
                 )
                 .await
-            && let Ok(releases) = up_reply
+            else {
+                return Vec::new();
+            };
+            let Ok(releases) = up_reply
                 .body()
                 .deserialize::<Vec<HashMap<String, OwnedValue>>>()
-        {
-            for rel in &releases {
-                pending_updates.push(FwupdUpdate {
-                    device_id: dev.device_id.clone(),
-                    device_name: dev.name.clone(),
+            else {
+                return Vec::new();
+            };
+            releases
+                .iter()
+                .map(|rel| FwupdUpdate {
+                    device_id: device_id.clone(),
+                    device_name: device_name.clone(),
                     version: dict_str(rel, "Version").unwrap_or_default(),
                     summary: dict_str(rel, "Summary").unwrap_or_default(),
-                });
-            }
-        }
-        devices.push(dev);
-    }
+                })
+                .collect()
+        },
+    )
+    .await;
+    let pending_updates: Vec<FwupdUpdate> = upgrade_batches.into_iter().flatten().collect();
 
     Ok(FwupdSnapshot {
         daemon_version,

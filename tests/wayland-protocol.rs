@@ -2167,7 +2167,7 @@ fn socketpair_wl_touch_multitouch_shape_orientation_cancel_and_drag_fallback() {
                                     .key("touch-canvas")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::BLUE)
-                                    .on_touch(TouchWireMsg::CanvasTouch),
+                                    .on_touch(|ev| Some(TouchWireMsg::CanvasTouch(ev))),
                             )
                             .child(
                                 Rect::new()
@@ -2175,7 +2175,7 @@ fn socketpair_wl_touch_multitouch_shape_orientation_cancel_and_drag_fallback() {
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::GREEN)
                                     .on_click(TouchWireMsg::BtnClick)
-                                    .on_pointer_down(|_| TouchWireMsg::BtnDown),
+                                    .on_pointer_down(|_| Some(TouchWireMsg::BtnDown)),
                             ),
                     ),
             );
@@ -2248,11 +2248,11 @@ fn socketpair_touchpad_axis_metadata_and_pointer_gestures_v1() {
         ) -> Result<()> {
             match msg {
                 GestureWireMsg::Scroll(e) => {
-                    state.scrolls.push((e.source, e.delta_y, e.stop_y));
+                    state.scrolls.push((e.source, e.delta_y.0, e.stop_y));
                     SCROLL_RES
                         .lock()
                         .unwrap()
-                        .push((e.source, e.delta_y, e.stop_y));
+                        .push((e.source, e.delta_y.0, e.stop_y));
                 }
                 GestureWireMsg::Gesture(g) => {
                     state.gestures.push((g.phase, g.fingers));
@@ -2279,8 +2279,8 @@ fn socketpair_touchpad_axis_metadata_and_pointer_gestures_v1() {
                             .key("touchpad-area")
                             .size((200.logical_px(), 120.logical_px()))
                             .fill(Color::GRAY)
-                            .on_scroll(GestureWireMsg::Scroll)
-                            .on_gesture(GestureWireMsg::Gesture),
+                            .on_scroll(|ev| Some(GestureWireMsg::Scroll(ev)))
+                            .on_gesture(|ev| Some(GestureWireMsg::Gesture(ev))),
                     ),
             );
             s
@@ -2312,13 +2312,19 @@ fn socketpair_touchpad_axis_metadata_and_pointer_gestures_v1() {
     let gestures = GESTURE_RES.lock().unwrap();
     assert_eq!(gestures.len(), 8, "gestures={gestures:?}");
     assert_eq!(gestures[0].0, GesturePhase::Begin);
-    assert_eq!(gestures[1].1, GestureKind::Swipe { dx: 10.0, dy: -5.0 });
+    assert_eq!(
+        gestures[1].1,
+        GestureKind::Swipe {
+            dx: LogicalPx(10.0),
+            dy: LogicalPx(-5.0),
+        }
+    );
     assert_eq!(gestures[2].0, GesturePhase::End);
     assert_eq!(
         gestures[4].1,
         GestureKind::Pinch {
-            dx: 1.0,
-            dy: 2.0,
+            dx: LogicalPx(1.0),
+            dy: LogicalPx(2.0),
             scale: 1.5,
             rotation: 15.0
         }
@@ -2405,7 +2411,7 @@ fn socketpair_tablet_v2_stylus_frame_axes_fallback_and_pad() {
                                     .key("tab-canvas")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::WHITE)
-                                    .on_tablet(TabWireMsg::Canvas),
+                                    .on_tablet(|ev| Some(TabWireMsg::Canvas(ev))),
                             )
                             .child(
                                 Rect::new()

@@ -1,60 +1,15 @@
 use std::time::Instant;
 
-use crate::accessibility::AccessibleProps;
 use crate::arena::FrameSharedFn;
-use crate::display::OutputId;
-use crate::geometry::{Bounds, BufferRect, Edges, LogicalPx, LogicalSize, Point, ScaleFactor};
+use crate::geometry::{Bounds, BufferRect, LogicalPx, LogicalSize, Point, ScaleFactor};
 use crate::input::{
-    CursorShape, DndEvent, GestureEvent, HitTestNode, ImeConfig, ImeEvent, KeyEvent, Modifiers,
-    MouseButton, NodeId, PointerConstraintMode, PointerEvent, RelativePointerEvent, ScrollEvent,
-    TabletEvent, TabletToolEventKind, TabletToolId, TouchEvent, TouchPhase, hit_test,
-    hit_test_cursor, hit_test_gesture, hit_test_pointer_and_cursor, hit_test_scroll,
-    hit_test_tablet, hit_test_touch,
+    CursorShape, DndEvent, GestureEvent, HitTestNode, ImeEvent, KeyEvent, Modifiers, MouseButton,
+    NodeId, PointerEvent, RelativePointerEvent, ScrollEvent, TabletEvent, TabletToolEventKind,
+    TabletToolId, TouchEvent, TouchPhase, hit_test, hit_test_cursor, hit_test_gesture,
+    hit_test_pointer_and_cursor, hit_test_scroll, hit_test_tablet, hit_test_touch,
 };
-use crate::render::{Color, DrawCommand, RetainedNode};
-use crate::surface::types::PopupSpec;
-use crate::surface::{
-    Anchor, BackgroundBlur, BufferRetention, ColorSpace, InputMode, KeyboardInteractivity, Layer,
-    SurfaceKey, SurfaceKind, WindowDecoration, WindowIcon,
-};
-use crate::text::SharedStr;
-
-/// Identity of a live retained Wayland surface instance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct RetainedSurfaceKey {
-    pub(crate) surface_key: SurfaceKey,
-    pub(crate) output_id: Option<OutputId>,
-}
-
-/// Desired compositor surface configuration derived from `Surface<M>`.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct SurfaceSpec {
-    pub(crate) kind: SurfaceKind,
-    pub(crate) output_id: Option<OutputId>,
-    pub(crate) layer: Layer,
-    pub(crate) anchor: Anchor,
-    pub(crate) margin: Edges,
-    pub(crate) logical_size: LogicalSize,
-    pub(crate) exclusive_zone: i32,
-    pub(crate) keyboard_interactivity: KeyboardInteractivity,
-    pub(crate) input_mode: InputMode,
-    pub(crate) buffer_retention: BufferRetention,
-    pub(crate) popup: Option<PopupSpec>,
-    pub(crate) background: Color,
-    pub(crate) title: SharedStr,
-    pub(crate) namespace: SharedStr,
-    pub(crate) cursor: CursorShape,
-    pub(crate) decoration: WindowDecoration,
-    pub(crate) background_blur: BackgroundBlur,
-    pub(crate) window_icon: Option<WindowIcon>,
-    pub(crate) color_space: ColorSpace,
-    pub(crate) inhibit_idle: bool,
-    pub(crate) pointer_constraint: PointerConstraintMode,
-    pub(crate) accepts_dnd: bool,
-    pub(crate) dnd_mime_types: Vec<String>,
-    pub(crate) a11y: AccessibleProps,
-    pub(crate) ime: ImeConfig,
-}
+use crate::render::{DrawCommand, RetainedNode};
+pub(crate) use crate::surface::{RetainedSurfaceKey, SurfaceSpec};
 
 /// Retained state for one live visible surface.
 pub(crate) struct RetainedSurface<M> {
@@ -140,7 +95,7 @@ impl<M: 'static> RetainedSurface<M> {
         let Some((node, local)) = hit_test(&self.hit_nodes, pos) else {
             return PointerDispatch::default();
         };
-        let on_pointer = node.handlers.on_pointer_down.as_ref().map(|h| {
+        let on_pointer = node.handlers.on_pointer_down.as_ref().and_then(|h| {
             h.call(PointerEvent {
                 position: pos,
                 local_position: local,
@@ -170,7 +125,7 @@ impl<M: 'static> RetainedSurface<M> {
         modifiers: Modifiers,
     ) -> PointerDispatch<M> {
         let on_pointer = hit_test(&self.hit_nodes, pos).and_then(|(node, local)| {
-            node.handlers.on_pointer_up.as_ref().map(|h| {
+            node.handlers.on_pointer_up.as_ref().and_then(|h| {
                 h.call(PointerEvent {
                     position: pos,
                     local_position: local,
@@ -206,7 +161,7 @@ impl<M: 'static> RetainedSurface<M> {
         let (node, local) = hit_test_scroll(&self.hit_nodes, event.position)?;
         let on_scroll = node.handlers.on_scroll.as_ref()?;
         event.local_position = local;
-        Some(on_scroll.call(event))
+        on_scroll.call(event)
     }
 
     /// Dispatches a multi-touch contact event with per-contact capture to matching element and
@@ -243,7 +198,7 @@ impl<M: 'static> RetainedSurface<M> {
             if event.phase != TouchPhase::Down {
                 node_ev.local_position = node.surface_point_to_local(event.position);
             }
-            Some(handler.call(node_ev))
+            handler.call(node_ev)
         });
 
         let on_surface = self.on_touch.as_ref().and_then(|h| {
@@ -267,7 +222,7 @@ impl<M: 'static> RetainedSurface<M> {
                 let handler = node.handlers.on_gesture.as_ref()?;
                 let mut node_ev = event;
                 node_ev.local_position = local;
-                Some(handler.call(node_ev))
+                handler.call(node_ev)
             });
         let on_surface = self.on_gesture.as_ref().and_then(|h| {
             let mut surf_ev = event;
@@ -331,7 +286,7 @@ impl<M: 'static> RetainedSurface<M> {
                     let handler = node.handlers.on_tablet.as_ref()?;
                     let mut node_ev = tool_ev;
                     node_ev.local_position = local;
-                    Some(handler.call(TabletEvent::Tool(node_ev)))
+                    handler.call(TabletEvent::Tool(node_ev))
                 });
 
                 let on_surface = self.on_tablet.as_ref().and_then(|h| {
@@ -369,7 +324,7 @@ impl<M: 'static> RetainedSurface<M> {
         let hovered_id = hit.map(|(n, _)| n.node_id);
         let on_node_move = if emit_move {
             hit.and_then(|(node, local)| {
-                node.handlers.on_pointer_move.as_ref().map(|h| {
+                node.handlers.on_pointer_move.as_ref().and_then(|h| {
                     h.call(PointerEvent {
                         position: pos,
                         local_position: local,

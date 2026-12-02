@@ -76,36 +76,38 @@ impl SecretsClient<'_> {
                 .deserialize()
                 .map_err(|e| WaywiError::DbusError(e.to_string()))?;
 
-            let mut out = Vec::new();
-            for path in unlocked.into_iter().chain(locked).take(128) {
-                if let Ok(props) =
-                    get_all(&conn, SECRETS_DEST, path.as_str(), SECRETS_ITEM_IFACE).await
+            let paths: Vec<OwnedObjectPath> =
+                unlocked.into_iter().chain(locked).take(128).collect();
+            let conn_ref = &conn;
+            let fetched = super::worker::map_bounded_concurrent(paths, 8, |path| async move {
+                let props = get_all(conn_ref, SECRETS_DEST, path.as_str(), SECRETS_ITEM_IFACE)
+                    .await
+                    .ok()?;
+                let mut item_attrs = HashMap::new();
+                if let Some(Value::Dict(d)) = props
+                    .get("Attributes")
+                    .map(|v| super::zvariant_helpers::unwrap_value(v))
                 {
-                    let mut item_attrs = HashMap::new();
-                    if let Some(Value::Dict(d)) = props
-                        .get("Attributes")
-                        .map(|v| super::zvariant_helpers::unwrap_value(v))
-                    {
-                        for (k, v) in d.iter() {
-                            if let (Value::Str(ks), Value::Str(vs)) = (
-                                super::zvariant_helpers::unwrap_value(k),
-                                super::zvariant_helpers::unwrap_value(v),
-                            ) {
-                                item_attrs.insert(ks.to_string(), vs.to_string());
-                            }
+                    for (k, v) in d.iter() {
+                        if let (Value::Str(ks), Value::Str(vs)) = (
+                            super::zvariant_helpers::unwrap_value(k),
+                            super::zvariant_helpers::unwrap_value(v),
+                        ) {
+                            item_attrs.insert(ks.to_string(), vs.to_string());
                         }
                     }
-                    out.push(SecretItemInfo {
-                        object_path: path.to_string(),
-                        label: dict_str(&props, "Label").unwrap_or_default(),
-                        attributes: item_attrs,
-                        locked: dict_bool(&props, "Locked").unwrap_or(false),
-                        created: dict_u64(&props, "Created").unwrap_or(0),
-                        modified: dict_u64(&props, "Modified").unwrap_or(0),
-                    });
                 }
-            }
-            Ok(out)
+                Some(SecretItemInfo {
+                    object_path: path.to_string(),
+                    label: dict_str(&props, "Label").unwrap_or_default(),
+                    attributes: item_attrs,
+                    locked: dict_bool(&props, "Locked").unwrap_or(false),
+                    created: dict_u64(&props, "Created").unwrap_or(0),
+                    modified: dict_u64(&props, "Modified").unwrap_or(0),
+                })
+            })
+            .await;
+            Ok(fetched.into_iter().flatten().collect())
         })
     }
 

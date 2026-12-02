@@ -120,9 +120,10 @@ impl WaylandForeignToplevelState {
         id
     }
 
+    #[allow(clippy::mutable_key_type)]
     pub(crate) fn snapshot(
         &self,
-        output_handles: &HashMap<OutputId, wl_output::WlOutput>,
+        output_by_obj: &HashMap<ObjectId, OutputId>,
     ) -> ForeignToplevelSnapshot {
         let can_control = self.can_control();
         let mut toplevels = Vec::with_capacity(self.records.len());
@@ -133,12 +134,7 @@ impl WaylandForeignToplevelState {
             let outputs: Vec<OutputId> = rec
                 .outputs
                 .iter()
-                .filter_map(|oid| {
-                    output_handles
-                        .iter()
-                        .find(|(_, o)| o.id() == *oid)
-                        .map(|(&id, _)| id)
-                })
+                .filter_map(|oid| output_by_obj.get(oid).copied())
                 .collect();
             let parent = rec
                 .parent_obj

@@ -25,6 +25,7 @@ use crate::error::{Result, WaywiError};
 const MAX_CONTROL_CMD_BYTES: usize = 4096;
 const MAX_CONTROL_REPLY_BYTES: usize = 64 * 1024;
 pub(crate) const MAX_PENDING_CONTROL_CLIENTS: usize = 16;
+pub(crate) const MAX_REPLY_WRITERS: usize = 16;
 pub(crate) const CONTROL_CLIENT_DEADLINE: Duration = Duration::from_secs(2);
 
 /// Resolves a socket name (e.g. `"my-launcher"`) into `$XDG_RUNTIME_DIR/my-launcher.sock`,
@@ -36,8 +37,8 @@ pub fn resolve_socket_path(name_or_path: &Path) -> PathBuf {
         return name_or_path.to_path_buf();
     }
     let runtime_dir = match std::env::var_os("XDG_RUNTIME_DIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => PathBuf::from(format!("/run/user/{}", geteuid().as_raw())),
+        Some(dir) if Path::new(&dir).is_absolute() => PathBuf::from(dir),
+        _ => PathBuf::from(format!("/run/user/{}", geteuid().as_raw())),
     };
     let mut name = name_or_path.as_os_str().to_os_string();
     if name_or_path.extension().is_none() {
@@ -447,14 +448,34 @@ struct PendingControlClient {
     deadline: Instant,
 }
 
+struct PendingReplyWriter {
+    token: RegistrationToken,
+    deadline: Instant,
+}
+
 #[derive(Default)]
 struct PendingControlPool {
     next_id: u64,
     next_req_id: u64,
     next_writer_id: u64,
     clients: HashMap<u64, PendingControlClient>,
-    reply_writers: HashMap<u64, RegistrationToken>,
+    reply_writers: HashMap<u64, PendingReplyWriter>,
     timer_token: Option<RegistrationToken>,
+}
+
+impl PendingControlPool {
+    fn earliest_deadline(&self) -> Option<Instant> {
+        let client_min = self.clients.values().map(|c| c.deadline).min();
+        let writer_min = self.reply_writers.values().map(|w| w.deadline).min();
+        match (client_min, writer_min) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    fn is_idle(&self) -> bool {
+        self.clients.is_empty() && self.reply_writers.is_empty()
+    }
 }
 
 /// Active `calloop` registration managing the control `UnixListener`, bounded non-blocking
@@ -593,8 +614,8 @@ impl ControlSocketRegistration {
         for (_, client) in pool.clients.drain() {
             loop_handle.remove(client.token);
         }
-        for (_, writer_tok) in pool.reply_writers.drain() {
-            loop_handle.remove(writer_tok);
+        for (_, writer) in pool.reply_writers.drain() {
+            loop_handle.remove(writer.token);
         }
         if let Some(timer_tok) = pool.timer_token.take() {
             loop_handle.remove(timer_tok);
@@ -609,6 +630,25 @@ fn insert_reply_writer<D: 'static>(
     remaining: Vec<u8>,
     deadline_dur: Duration,
 ) {
+    let now = Instant::now();
+    if pool.borrow().reply_writers.len() >= MAX_REPLY_WRITERS {
+        evict_expired_clients(loop_handle, pool, now, false);
+    }
+    if pool.borrow().reply_writers.len() >= MAX_REPLY_WRITERS {
+        let oldest_tok = {
+            let mut p = pool.borrow_mut();
+            p.reply_writers
+                .keys()
+                .copied()
+                .min()
+                .and_then(|id| p.reply_writers.remove(&id))
+                .map(|w| w.token)
+        };
+        if let Some(tok) = oldest_tok {
+            loop_handle.remove(tok);
+        }
+    }
+
     let writer_id = {
         let mut p = pool.borrow_mut();
         let id = p.next_writer_id;
@@ -616,35 +656,59 @@ fn insert_reply_writer<D: 'static>(
         id
     };
     let mut pos = 0usize;
-    let deadline = Instant::now() + deadline_dur;
+    let deadline = now + deadline_dur;
     let pool_cb = Rc::clone(pool);
+    let lh_cb = loop_handle.clone();
     let writer_src = Generic::new(stream, Interest::WRITE, Mode::Level);
     if let Ok(token) = loop_handle.insert_source(writer_src, move |_, fd, _| {
+        let finish = |pool_cb: &Rc<RefCell<PendingControlPool>>,
+                      lh_cb: &LoopHandle<'static, D>| {
+            let timer_to_remove = {
+                let mut p = pool_cb.borrow_mut();
+                p.reply_writers.remove(&writer_id);
+                if p.is_idle() {
+                    p.timer_token.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(t) = timer_to_remove {
+                lh_cb.remove(t);
+            }
+        };
         if Instant::now() >= deadline {
-            pool_cb.borrow_mut().reply_writers.remove(&writer_id);
+            finish(&pool_cb, &lh_cb);
             return Ok(PostAction::Remove);
         }
         let mut s_ref: &UnixStream = fd;
         while pos < remaining.len() {
             match s_ref.write(&remaining[pos..]) {
                 Ok(0) => {
-                    pool_cb.borrow_mut().reply_writers.remove(&writer_id);
+                    finish(&pool_cb, &lh_cb);
                     return Ok(PostAction::Remove);
                 }
                 Ok(n) => pos += n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(PostAction::Continue),
                 Err(_) => {
-                    pool_cb.borrow_mut().reply_writers.remove(&writer_id);
+                    finish(&pool_cb, &lh_cb);
                     return Ok(PostAction::Remove);
                 }
             }
         }
         let _ = fd.shutdown(Shutdown::Write);
-        pool_cb.borrow_mut().reply_writers.remove(&writer_id);
+        finish(&pool_cb, &lh_cb);
         Ok(PostAction::Remove)
     }) {
-        pool.borrow_mut().reply_writers.insert(writer_id, token);
+        let need_timer = {
+            let mut p = pool.borrow_mut();
+            p.reply_writers
+                .insert(writer_id, PendingReplyWriter { token, deadline });
+            p.timer_token.is_none()
+        };
+        if need_timer {
+            arm_deadline_timer(loop_handle, pool, deadline);
+        }
     }
 }
 
@@ -790,7 +854,7 @@ fn handle_client_readable<D: 'static>(
             let timer_to_remove = {
                 let mut p = pool.borrow_mut();
                 p.clients.remove(&client_id);
-                if p.clients.is_empty() {
+                if p.is_idle() {
                     p.timer_token.take()
                 } else {
                     None
@@ -835,13 +899,23 @@ fn evict_expired_clients<D>(
             .iter()
             .filter_map(|(&id, c)| (c.deadline <= now).then_some(id))
             .collect();
-        let mut tokens = Vec::with_capacity(expired_ids.len());
+        let expired_writers: Vec<u64> = p
+            .reply_writers
+            .iter()
+            .filter_map(|(&id, w)| (w.deadline <= now).then_some(id))
+            .collect();
+        let mut tokens = Vec::with_capacity(expired_ids.len() + expired_writers.len());
         for id in expired_ids {
             if let Some(c) = p.clients.remove(&id) {
                 tokens.push(c.token);
             }
         }
-        let next = p.clients.values().map(|c| c.deadline).min();
+        for id in expired_writers {
+            if let Some(w) = p.reply_writers.remove(&id) {
+                tokens.push(w.token);
+            }
+        }
+        let next = p.earliest_deadline();
         let timer_to_remove = if next.is_none() {
             let tok = p.timer_token.take();
             if from_timer { None } else { tok }

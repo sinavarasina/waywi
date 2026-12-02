@@ -60,8 +60,7 @@ impl<M: 'static> Surfaces<M> {
         let mapper = FrameSharedFn::new(f);
         let mut out = FrameVec::with_capacity(self.items.len());
         for s in self.items {
-            let m = mapper.clone();
-            out.push(s.map(move |msg| m.call(msg)));
+            out.push(s.map_with(&mapper));
         }
         Surfaces { items: out }
     }
@@ -77,9 +76,9 @@ impl<M: 'static> Deref for Surfaces<M> {
 
 impl<M: 'static> FromIterator<Surface<M>> for Surfaces<M> {
     fn from_iter<T: IntoIterator<Item = Surface<M>>>(iter: T) -> Self {
-        let mut s = Self::new();
-        s.extend(iter);
-        s
+        Self {
+            items: iter.into_iter().collect(),
+        }
     }
 }
 

@@ -635,6 +635,8 @@ pub(crate) struct SoundAssetStore {
     max_cache_bytes: usize,
     cached_bytes: usize,
     by_key: HashMap<SoundCacheKey, SoundId>,
+    by_path: HashMap<PathBuf, SoundId>,
+    theme_paths: HashMap<String, Option<PathBuf>>,
     entries: HashMap<SoundId, CachedSoundEntry>,
 }
 
@@ -652,6 +654,8 @@ impl SoundAssetStore {
             max_cache_bytes,
             cached_bytes: 0,
             by_key: HashMap::new(),
+            by_path: HashMap::new(),
+            theme_paths: HashMap::new(),
             entries: HashMap::new(),
         }
     }
@@ -715,6 +719,30 @@ impl SoundAssetStore {
         Some(entry.asset)
     }
 
+    pub(crate) fn get_by_path(&mut self, path: &Path) -> Option<SoundAsset> {
+        let id = *self.by_path.get(path)?;
+        let entry = self.entries.get_mut(&id)?;
+        self.access_clock += 1;
+        entry.last_used = self.access_clock;
+        Some(entry.asset)
+    }
+
+    pub(crate) fn register_path(&mut self, path: PathBuf, id: SoundId) {
+        self.by_path.insert(path, id);
+    }
+
+    pub(crate) fn resolve_theme_cached(&mut self, name: &str) -> Option<PathBuf> {
+        if let Some(hit) = self.theme_paths.get(name) {
+            return hit.clone();
+        }
+        let resolved = resolve_sound_theme_path(name, None);
+        if self.theme_paths.len() >= 256 {
+            self.theme_paths.clear();
+        }
+        self.theme_paths.insert(name.to_owned(), resolved.clone());
+        resolved
+    }
+
     pub(crate) fn get_stereo(&mut self, id: SoundId) -> Option<Arc<[f32]>> {
         let entry = self.entries.get_mut(&id)?;
         self.access_clock += 1;
@@ -761,6 +789,7 @@ impl SoundAssetStore {
             return false;
         };
         self.by_key.remove(&entry.key);
+        self.by_path.retain(|_, &mut cached| cached != id);
         self.cached_bytes = self.cached_bytes.saturating_sub(entry.byte_len);
         true
     }
@@ -768,6 +797,8 @@ impl SoundAssetStore {
     pub(crate) fn clear(&mut self) {
         self.entries.clear();
         self.by_key.clear();
+        self.by_path.clear();
+        self.theme_paths.clear();
         self.cached_bytes = 0;
     }
 

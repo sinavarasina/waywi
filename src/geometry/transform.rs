@@ -177,7 +177,7 @@ impl Affine2D {
             && (self.d - 1.0).abs() < 1e-6
     }
 
-    /// Composes `self * rhs` (apply `rhs` first, then `self`).
+    /// Composes `outer * self` (applies `self` first, then `outer`).
     #[must_use]
     pub fn then(&self, outer: &Self) -> Self {
         Self {

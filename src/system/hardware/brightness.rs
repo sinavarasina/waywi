@@ -6,18 +6,19 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::error::{Result, WaywiError};
-use crate::system::sysfs::read_sysfs_u64;
+use crate::system::sysfs::{read_sysfs_string, read_sysfs_u64};
 
 /// VESA MCCS VCP code for display Luminance / Brightness.
 pub const VCP_LUMINANCE: u8 = 0x10;
 const DDC_I2C_ADDR: usize = 0x37;
 const I2C_SLAVE_IOCTL: rustix::ioctl::Opcode = 0x0703;
 const DDC_SETTLE_WAIT: Duration = Duration::from_millis(45);
+const DDC_FULL_RESCAN_INTERVAL: u64 = 60;
 
 /// Internal panel backlight exposed via `/sys/class/backlight/*`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,10 +95,7 @@ pub fn read_backlights_from(base: &Path) -> Result<Vec<BacklightDevice>> {
         let brightness = read_sysfs_u64(&dir.join("brightness")).unwrap_or(0);
         let actual_brightness =
             read_sysfs_u64(&dir.join("actual_brightness")).unwrap_or(brightness);
-        let device_type = fs::read_to_string(dir.join("type"))
-            .ok()
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let device_type = read_sysfs_string(&dir.join("type"));
 
         out.push(BacklightDevice {
             name: entry.file_name().to_string_lossy().into_owned(),
@@ -220,11 +218,33 @@ fn open_ddc_slave(dev_path: &Path) -> Result<std::fs::File> {
     Ok(file)
 }
 
-fn ddc_read_vcp(dev_path: &Path, vcp: u8) -> Result<(u16, u16)> {
+fn is_stop_requested(stop: &(Mutex<bool>, Condvar)) -> bool {
+    *stop.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn wait_interruptible(stop: &(Mutex<bool>, Condvar), dur: Duration) -> bool {
+    let guard = stop.0.lock().unwrap_or_else(|e| e.into_inner());
+    if *guard {
+        return true;
+    }
+    let (guard, _) = stop
+        .1
+        .wait_timeout_while(guard, dur, |stopped| !*stopped)
+        .unwrap_or_else(|e| e.into_inner());
+    *guard
+}
+
+fn ddc_read_vcp(
+    dev_path: &Path,
+    vcp: u8,
+    stop: &(Mutex<bool>, Condvar),
+) -> Result<(u16, u16)> {
     let mut file = open_ddc_slave(dev_path)?;
     let req = encode_ddc_get_vcp(vcp);
     file.write_all(&req)?;
-    thread::sleep(DDC_SETTLE_WAIT);
+    if wait_interruptible(stop, DDC_SETTLE_WAIT) {
+        return Err(WaywiError::InvalidState("DDC worker stopping".into()));
+    }
     let mut reply = [0u8; 16];
     let n = file.read(&mut reply)?;
     decode_ddc_vcp_reply(&reply[..n], vcp).ok_or_else(|| {
@@ -232,15 +252,20 @@ fn ddc_read_vcp(dev_path: &Path, vcp: u8) -> Result<(u16, u16)> {
     })
 }
 
-fn ddc_write_vcp(dev_path: &Path, vcp: u8, value: u16) -> Result<()> {
+fn ddc_write_vcp(
+    dev_path: &Path,
+    vcp: u8,
+    value: u16,
+    stop: &(Mutex<bool>, Condvar),
+) -> Result<()> {
     let mut file = open_ddc_slave(dev_path)?;
     let pkt = encode_ddc_set_vcp(vcp, value);
     file.write_all(&pkt)?;
-    thread::sleep(DDC_SETTLE_WAIT);
+    let _ = wait_interruptible(stop, DDC_SETTLE_WAIT);
     Ok(())
 }
 
-fn scan_ddc_monitors(stop_flag: &AtomicBool) -> Vec<DdcMonitorInfo> {
+fn scan_ddc_monitors(stop: &(Mutex<bool>, Condvar)) -> Vec<DdcMonitorInfo> {
     let Ok(rd) = fs::read_dir("/dev") else {
         return Vec::new();
     };
@@ -257,10 +282,10 @@ fn scan_ddc_monitors(stop_flag: &AtomicBool) -> Vec<DdcMonitorInfo> {
 
     let mut monitors = Vec::new();
     for (bus, path) in candidates.into_iter().take(16) {
-        if stop_flag.load(Ordering::Acquire) {
+        if is_stop_requested(stop) {
             break;
         }
-        if let Ok((cur, max)) = ddc_read_vcp(&path, VCP_LUMINANCE)
+        if let Ok((cur, max)) = ddc_read_vcp(&path, VCP_LUMINANCE, stop)
             && max > 0
         {
             monitors.push(DdcMonitorInfo {
@@ -274,6 +299,31 @@ fn scan_ddc_monitors(stop_flag: &AtomicBool) -> Vec<DdcMonitorInfo> {
     monitors
 }
 
+fn poll_known_ddc_buses(
+    buses: &[(u32, PathBuf)],
+    stop: &(Mutex<bool>, Condvar),
+) -> Option<Vec<DdcMonitorInfo>> {
+    let mut monitors = Vec::with_capacity(buses.len());
+    for (bus, path) in buses {
+        if is_stop_requested(stop) {
+            return Some(monitors);
+        }
+        let Ok((cur, max)) = ddc_read_vcp(path, VCP_LUMINANCE, stop) else {
+            return None;
+        };
+        if max == 0 {
+            return None;
+        }
+        monitors.push(DdcMonitorInfo {
+            i2c_bus: *bus,
+            device_path: path.clone(),
+            current_luminance: cur,
+            max_luminance: max,
+        });
+    }
+    Some(monitors)
+}
+
 enum DdcCmd {
     Refresh,
     SetLuminance { i2c_bus: u32, percent: f32 },
@@ -284,7 +334,7 @@ enum DdcCmd {
 pub(crate) struct DdcWorker {
     latest: Arc<Mutex<Vec<DdcMonitorInfo>>>,
     refresh_pending: Arc<AtomicBool>,
-    stop_flag: Option<Arc<AtomicBool>>,
+    stop_signal: Option<Arc<(Mutex<bool>, Condvar)>>,
     tx: Option<mpsc::Sender<DdcCmd>>,
     join: Option<JoinHandle<()>>,
 }
@@ -306,7 +356,7 @@ impl DdcWorker {
         Self {
             latest: Arc::new(Mutex::new(Vec::new())),
             refresh_pending: Arc::new(AtomicBool::new(false)),
-            stop_flag: None,
+            stop_signal: None,
             tx: None,
             join: None,
         }
@@ -318,8 +368,10 @@ impl DdcWorker {
     }
 
     pub(crate) fn stop(&mut self) {
-        if let Some(flag) = self.stop_flag.take() {
-            flag.store(true, Ordering::Release);
+        if let Some(sig) = self.stop_signal.take() {
+            let mut stopped = sig.0.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            sig.1.notify_all();
         }
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(DdcCmd::Shutdown);
@@ -340,13 +392,18 @@ impl DdcWorker {
         let (tx, rx) = mpsc::channel::<DdcCmd>();
         let shared = Arc::clone(&self.latest);
         let refresh_pending = Arc::clone(&self.refresh_pending);
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop_flag);
+        let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_stop = Arc::clone(&stop_signal);
         if let Ok(join) = thread::Builder::new()
             .name("waywi-ddc-ci".to_owned())
             .spawn(move || {
                 let initial = scan_ddc_monitors(&worker_stop);
-                if !worker_stop.load(Ordering::Acquire)
+                let mut known_buses: Vec<(u32, PathBuf)> = initial
+                    .iter()
+                    .map(|m| (m.i2c_bus, m.device_path.clone()))
+                    .collect();
+                let mut refreshes_since_full = 0u64;
+                if !is_stop_requested(&worker_stop)
                     && let Ok(mut g) = shared.lock()
                 {
                     *g = initial;
@@ -355,11 +412,35 @@ impl DdcWorker {
                     match cmd {
                         DdcCmd::Refresh => {
                             refresh_pending.store(false, Ordering::Release);
-                            if worker_stop.load(Ordering::Acquire) {
+                            if is_stop_requested(&worker_stop) {
                                 break;
                             }
-                            let mons = scan_ddc_monitors(&worker_stop);
-                            if !worker_stop.load(Ordering::Acquire)
+                            refreshes_since_full += 1;
+                            let do_full = known_buses.is_empty()
+                                || refreshes_since_full >= DDC_FULL_RESCAN_INTERVAL;
+                            let mons = if !do_full {
+                                match poll_known_ddc_buses(&known_buses, &worker_stop) {
+                                    Some(m) => m,
+                                    None => {
+                                        refreshes_since_full = 0;
+                                        let full = scan_ddc_monitors(&worker_stop);
+                                        known_buses = full
+                                            .iter()
+                                            .map(|m| (m.i2c_bus, m.device_path.clone()))
+                                            .collect();
+                                        full
+                                    }
+                                }
+                            } else {
+                                refreshes_since_full = 0;
+                                let full = scan_ddc_monitors(&worker_stop);
+                                known_buses = full
+                                    .iter()
+                                    .map(|m| (m.i2c_bus, m.device_path.clone()))
+                                    .collect();
+                                full
+                            };
+                            if !is_stop_requested(&worker_stop)
                                 && let Ok(mut g) = shared.lock()
                             {
                                 *g = mons;
@@ -381,7 +462,8 @@ impl DdcWorker {
                             let target = ((f64::from(percent.clamp(0.0, 100.0)) / 100.0)
                                 * f64::from(max_lum))
                             .round() as u16;
-                            if ddc_write_vcp(&path, VCP_LUMINANCE, target.min(max_lum)).is_ok()
+                            if ddc_write_vcp(&path, VCP_LUMINANCE, target.min(max_lum), &worker_stop)
+                                .is_ok()
                                 && let Ok(mut g) = shared.lock()
                                 && let Some(m) = g.iter_mut().find(|m| m.i2c_bus == i2c_bus)
                             {
@@ -393,7 +475,7 @@ impl DdcWorker {
                 }
             })
         {
-            self.stop_flag = Some(stop_flag);
+            self.stop_signal = Some(stop_signal);
             self.tx = Some(tx);
             self.join = Some(join);
         }

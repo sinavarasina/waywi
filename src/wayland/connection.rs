@@ -24,7 +24,7 @@ use crate::display::OutputInfo;
 use crate::error::{Result, WaywiError};
 use crate::geometry::{Bounds, BufferRect, LogicalSize, ScaleFactor};
 use crate::input::Modifiers;
-use crate::reconcile::{RetainedSurfaceKey, SurfaceSpec};
+use crate::surface::{RetainedSurfaceKey, SurfaceSpec};
 use crate::surface::{InputMode, SurfaceKey, SurfaceKind};
 use crate::wayland::layer_shell::{apply_layer_spec, create_layer_surface};
 use crate::wayland::output::collect_outputs;
@@ -91,17 +91,20 @@ pub(crate) struct WaylandState {
 
     pub(crate) outputs: Vec<OutputInfo>,
     pub(crate) output_handles: HashMap<crate::display::OutputId, wl_output::WlOutput>,
+    pub(crate) output_by_obj: HashMap<ObjectId, crate::display::OutputId>,
     pub(crate) surfaces: HashMap<RetainedSurfaceKey, LiveWaylandSurface>,
     pub(crate) surface_by_obj: HashMap<ObjectId, RetainedSurfaceKey>,
 
-    pub(crate) keyboards: Vec<wl_keyboard::WlKeyboard>,
-    pub(crate) pointers: Vec<wl_pointer::WlPointer>,
-    pub(crate) touches: Vec<wl_touch::WlTouch>,
+    pub(crate) keyboards: Vec<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
+    pub(crate) pointers: Vec<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
+    pub(crate) touches: Vec<(wl_seat::WlSeat, wl_touch::WlTouch)>,
     pub(crate) has_keyboard: bool,
     pub(crate) has_pointer: bool,
     pub(crate) has_touch: bool,
     pub(crate) focused_keyboard_surface: Option<RetainedSurfaceKey>,
+    pub(crate) focused_keyboard_seat: Option<ObjectId>,
     pub(crate) pointer_focus_surface: Option<RetainedSurfaceKey>,
+    pub(crate) pointer_focus_seat: Option<ObjectId>,
     pub(crate) last_pointer_enter: Option<(wl_pointer::WlPointer, u32)>,
     pub(crate) last_applied_cursor: Option<(ObjectId, u32, crate::input::CursorShape)>,
     pub(crate) last_input_serial: Option<(wl_seat::WlSeat, u32, wl_surface::WlSurface)>,
@@ -133,11 +136,29 @@ impl Drop for WaylandState {
         #[cfg(feature = "color-management")]
         self.color_management.clear_all();
         // 2. Drop all live surfaces (including ext_session_lock_surface_v1 + wl_surface)
-        //    BEFORE unlocking/destroying ext_session_lock_v1.
+        //    BEFORE unlocking/destroying ext_session_lock_v1 or manager globals.
         self.surfaces.clear();
         self.surface_by_obj.clear();
         #[cfg(feature = "session-lock")]
         self.session_lock.maybe_unlock(false);
+        // 3. Release seat input devices and destroy manager globals explicitly.
+        for (_, kb) in self.keyboards.drain(..) {
+            kb.release();
+        }
+        for (_, ptr) in self.pointers.drain(..) {
+            ptr.release();
+        }
+        for (_, touch) in self.touches.drain(..) {
+            touch.release();
+        }
+        #[cfg(feature = "fractional-scale")]
+        if let Some(vp) = self.viewporter.take() {
+            vp.destroy();
+        }
+        #[cfg(feature = "fractional-scale")]
+        if let Some(fs) = self.fractional_scale_mgr.take() {
+            fs.destroy();
+        }
     }
 }
 
@@ -278,6 +299,7 @@ impl WaylandState {
             color_management,
             outputs: Vec::new(),
             output_handles: HashMap::new(),
+            output_by_obj: HashMap::new(),
             surfaces: HashMap::new(),
             surface_by_obj: HashMap::new(),
             keyboards: Vec::new(),
@@ -287,7 +309,9 @@ impl WaylandState {
             has_pointer: false,
             has_touch: false,
             focused_keyboard_surface: None,
+            focused_keyboard_seat: None,
             pointer_focus_surface: None,
+            pointer_focus_seat: None,
             last_pointer_enter: None,
             last_applied_cursor: None,
             last_input_serial: None,
@@ -323,8 +347,15 @@ impl WaylandState {
 
     pub(crate) fn refresh_outputs(&mut self) {
         let (infos, map) = collect_outputs(&self.output_state);
+        self.output_by_obj.clear();
+        self.output_by_obj.reserve(map.len());
+        for (&id, out) in &map {
+            self.output_by_obj.insert(out.id(), id);
+        }
         self.outputs = infos;
         self.output_handles = map;
+        #[cfg(feature = "gamma-control")]
+        self.gamma_control.prune_outputs(&self.output_handles);
     }
 
     /// Clears `frame_pending` across all live surfaces (used on `OutputsChanged` so output mode,
@@ -358,8 +389,7 @@ impl WaylandState {
         self.clipboard.set_watching(watching, seat.as_ref(), qh);
     }
 
-    pub(crate) fn capabilities(&self) -> Capabilities {
-        let mut caps = Capabilities::from_compile_features();
+    fn populate_wayland_capabilities(&self, caps: &mut Capabilities) {
         caps.set(Capability::Wayland, true);
         caps.set(Capability::LayerShell, self.layer_shell.is_some());
         caps.set(Capability::XdgShell, self.xdg_shell.is_some());
@@ -488,6 +518,11 @@ impl WaylandState {
         );
         #[cfg(not(feature = "color-management"))]
         caps.set(Capability::ColorManagement, false);
+    }
+
+    pub(crate) fn capabilities(&self) -> Capabilities {
+        let mut caps = Capabilities::from_compile_features();
+        self.populate_wayland_capabilities(&mut caps);
         #[cfg(feature = "pipewire")]
         caps.set(
             Capability::PipeWire,
@@ -538,10 +573,11 @@ impl WaylandState {
         caps
     }
 
-    /// Returns only the Wayland-protocol/seat capability bits for live `OutputsChanged` refresh
-    /// without clobbering runtime-probed IPC, GPU, audio, or accessibility flags.
+    /// Refreshes ONLY the Wayland-protocol/seat capability bits without running PipeWire,
+    /// PulseAudio, ALSA, or D-Bus filesystem probes on `OutputsChanged`.
     pub(crate) fn refresh_wayland_capabilities(&self, target: &mut Capabilities) {
-        let live = self.capabilities();
+        let mut live = Capabilities::default();
+        self.populate_wayland_capabilities(&mut live);
         target.refresh_wayland_from(&live);
     }
 
@@ -636,6 +672,38 @@ impl WaylandState {
             .map(|o| o.scale_factor)
             .unwrap_or(ScaleFactor::ONE);
 
+        // Attach per-surface protocol extensions before the role's initial `wl_surface.commit()`
+        // so blur, color space, idle-inhibit, and pointer constraints take effect atomically.
+        #[cfg(feature = "idle-inhibit")]
+        if spec.inhibit_idle {
+            self.idle_inhibit.sync_surface(&wl_surface, true, qh);
+        }
+        #[cfg(feature = "pointer-constraints")]
+        if spec.pointer_constraint != crate::input::PointerConstraintMode::None {
+            let ptr = self.pointers.first().map(|(_, p)| p);
+            self.pointer_constraints.sync_surface(
+                &wl_surface,
+                spec.pointer_constraint,
+                ptr,
+                qh,
+            );
+        }
+        #[cfg(feature = "background-effect")]
+        if spec.background_blur != crate::surface::BackgroundBlur::None {
+            self.background_effect.sync_surface(
+                &self.compositor,
+                &wl_surface,
+                spec.background_blur,
+                spec.logical_size,
+                qh,
+            );
+        }
+        #[cfg(feature = "color-management")]
+        if spec.color_space != crate::surface::ColorSpace::Default {
+            self.color_management
+                .sync_surface(&wl_surface, spec.color_space, qh);
+        }
+
         let role = match spec.kind {
             SurfaceKind::Window => {
                 let xdg = self
@@ -716,36 +784,6 @@ impl WaylandState {
             }
         };
 
-        #[cfg(feature = "idle-inhibit")]
-        if spec.inhibit_idle {
-            self.idle_inhibit.sync_surface(role.wl_surface(), true, qh);
-        }
-        #[cfg(feature = "pointer-constraints")]
-        if spec.pointer_constraint != crate::input::PointerConstraintMode::None {
-            let ptr = self.pointers.first();
-            self.pointer_constraints.sync_surface(
-                role.wl_surface(),
-                spec.pointer_constraint,
-                ptr,
-                qh,
-            );
-        }
-        #[cfg(feature = "background-effect")]
-        if spec.background_blur != crate::surface::BackgroundBlur::None {
-            self.background_effect.sync_surface(
-                &self.compositor,
-                role.wl_surface(),
-                spec.background_blur,
-                spec.logical_size,
-                qh,
-            );
-        }
-        #[cfg(feature = "color-management")]
-        if spec.color_space != crate::surface::ColorSpace::Default {
-            self.color_management
-                .sync_surface(role.wl_surface(), spec.color_space, qh);
-        }
-
         self.surface_by_obj.insert(wl_surface_id.clone(), key);
         self.surfaces.insert(
             key,
@@ -760,6 +798,7 @@ impl WaylandState {
                 configured: false,
                 configured_size: None,
                 scale: initial_scale,
+                applied_scale_state: None,
                 frame_pending: false,
                 pending_redraw: true,
                 gpu_bound: false,
@@ -779,9 +818,8 @@ impl WaylandState {
         let Some(wl_id) = self.surfaces.get(&key).map(|s| s.wl_surface_id.clone()) else {
             return;
         };
-        if self.ime.sync_surface(&wl_id, cfg) {
-            self.commit_if_configured(key);
-        }
+        // `zwp_text_input_v3.commit()` commits IME state directly; no `wl_surface.commit()` needed.
+        let _ = self.ime.sync_surface(&wl_id, cfg);
     }
 
     pub(crate) fn update_surface_spec(
@@ -794,21 +832,41 @@ impl WaylandState {
             return Ok(());
         };
         if surf.spec != *spec {
+            let role_dirty = surf.spec.layer != spec.layer
+                || surf.spec.anchor != spec.anchor
+                || surf.spec.margin != spec.margin
+                || surf.spec.logical_size != spec.logical_size
+                || surf.spec.exclusive_zone != spec.exclusive_zone
+                || surf.spec.keyboard_interactivity != spec.keyboard_interactivity
+                || surf.spec.title != spec.title
+                || surf.spec.namespace != spec.namespace
+                || surf.spec.decoration != spec.decoration
+                || surf.spec.popup != spec.popup;
             let deco_changed = surf.spec.decoration != spec.decoration;
-            match &surf.role {
-                SurfaceRole::Layer(layer) => apply_layer_spec(layer, spec),
-                SurfaceRole::Xdg(window) => apply_xdg_spec(window, spec, deco_changed),
-                SurfaceRole::Popup(popup) => {
-                    if (surf.spec.popup != spec.popup
-                        || surf.spec.logical_size != spec.logical_size)
-                        && let Some(ref xdg) = self.xdg_shell
-                    {
-                        surf.reposition_token = surf.reposition_token.wrapping_add(1);
-                        reposition_xdg_popup(xdg, popup, spec, surf.reposition_token)?;
+            let blur_dirty = surf.spec.background_blur != spec.background_blur
+                || (spec.background_blur != crate::surface::BackgroundBlur::None
+                    && surf.spec.logical_size != spec.logical_size);
+            let color_dirty = surf.spec.color_space != spec.color_space;
+            let idle_dirty = surf.spec.inhibit_idle != spec.inhibit_idle;
+            let constraint_dirty = surf.spec.pointer_constraint != spec.pointer_constraint;
+            let ime_dirty = surf.spec.ime != spec.ime;
+
+            if role_dirty {
+                match &surf.role {
+                    SurfaceRole::Layer(layer) => apply_layer_spec(layer, spec),
+                    SurfaceRole::Xdg(window) => apply_xdg_spec(window, spec, deco_changed),
+                    SurfaceRole::Popup(popup) => {
+                        if (surf.spec.popup != spec.popup
+                            || surf.spec.logical_size != spec.logical_size)
+                            && let Some(ref xdg) = self.xdg_shell
+                        {
+                            surf.reposition_token = surf.reposition_token.wrapping_add(1);
+                            reposition_xdg_popup(xdg, popup, spec, surf.reposition_token)?;
+                        }
                     }
+                    #[cfg(feature = "session-lock")]
+                    SurfaceRole::SessionLock(_) => {}
                 }
-                #[cfg(feature = "session-lock")]
-                SurfaceRole::SessionLock(_) => {}
             }
             let wl_surface = surf.role.wl_surface().clone();
             let wl_id = surf.wl_surface_id.clone();
@@ -825,11 +883,15 @@ impl WaylandState {
                 surf.pool.shrink_and_unmap();
             }
             #[cfg(feature = "idle-inhibit")]
-            self.idle_inhibit
-                .sync_surface(&wl_surface, spec.inhibit_idle, qh);
+            if idle_dirty {
+                self.idle_inhibit
+                    .sync_surface(&wl_surface, spec.inhibit_idle, qh);
+            }
+            #[cfg(not(feature = "idle-inhibit"))]
+            let _ = idle_dirty;
             #[cfg(feature = "pointer-constraints")]
-            {
-                let ptr = self.pointers.first();
+            if constraint_dirty {
+                let ptr = self.pointers.first().map(|(_, p)| p);
                 self.pointer_constraints.sync_surface(
                     &wl_surface,
                     spec.pointer_constraint,
@@ -837,26 +899,33 @@ impl WaylandState {
                     qh,
                 );
             }
+            #[cfg(not(feature = "pointer-constraints"))]
+            let _ = constraint_dirty;
             #[cfg(feature = "background-effect")]
-            self.background_effect.sync_surface(
-                &self.compositor,
-                &wl_surface,
-                spec.background_blur,
-                spec.logical_size,
-                qh,
-            );
+            if blur_dirty {
+                self.background_effect.sync_surface(
+                    &self.compositor,
+                    &wl_surface,
+                    spec.background_blur,
+                    spec.logical_size,
+                    qh,
+                );
+            }
             #[cfg(feature = "color-management")]
-            self.color_management
-                .sync_surface(&wl_surface, spec.color_space, qh);
-            if !is_unconfigured_lock {
+            if color_dirty {
+                self.color_management
+                    .sync_surface(&wl_surface, spec.color_space, qh);
+            }
+            // Only commit `wl_surface` when double-buffered surface/role state actually changed.
+            if (role_dirty || blur_dirty || color_dirty) && !is_unconfigured_lock {
                 wl_surface.commit();
             }
             #[cfg(feature = "ime")]
-            if self.ime.sync_surface(&wl_id, &spec.ime) && !is_unconfigured_lock {
-                self.commit_if_configured(key);
+            if ime_dirty {
+                let _ = self.ime.sync_surface(&wl_id, &spec.ime);
             }
             #[cfg(not(feature = "ime"))]
-            let _ = wl_id;
+            let _ = (wl_id, ime_dirty);
             #[cfg(not(any(
                 feature = "idle-inhibit",
                 feature = "pointer-constraints",
@@ -893,9 +962,11 @@ impl WaylandState {
             self.color_management.clear_surface(&surf.wl_surface_id);
             if self.focused_keyboard_surface == Some(key) {
                 self.focused_keyboard_surface = None;
+                self.focused_keyboard_seat = None;
             }
             if self.pointer_focus_surface == Some(key) {
                 self.pointer_focus_surface = None;
+                self.pointer_focus_seat = None;
                 self.last_pointer_enter = None;
                 self.last_applied_cursor = None;
             }
@@ -1170,26 +1241,28 @@ impl WaylandState {
         true
     }
 
-    pub(crate) fn configure_surface_scale(
-        &self,
-        key: RetainedSurfaceKey,
-        logical_size: LogicalSize,
-    ) {
+    fn apply_surface_scale(surf: &mut LiveWaylandSurface, logical_size: LogicalSize) {
         #[cfg(not(feature = "fractional-scale"))]
         let _ = logical_size;
-        let Some(surf) = self.surfaces.get(&key) else {
-            return;
-        };
         let wl = surf.role.wl_surface();
         #[cfg(feature = "fractional-scale")]
         if let Some(vp) = &surf.viewport {
-            wl.set_buffer_scale(1);
             let dw = logical_size.width.0.max(1.0).round() as i32;
             let dh = logical_size.height.0.max(1.0).round() as i32;
-            vp.set_destination(dw, dh);
+            let desired = (1, Some((dw, dh)));
+            if surf.applied_scale_state != Some(desired) {
+                wl.set_buffer_scale(1);
+                vp.set_destination(dw, dh);
+                surf.applied_scale_state = Some(desired);
+            }
             return;
         }
-        wl.set_buffer_scale(surf.scale.integer_ceil());
+        let scale_int = surf.scale.integer_ceil();
+        let desired = (scale_int, None);
+        if surf.applied_scale_state != Some(desired) {
+            wl.set_buffer_scale(scale_int);
+            surf.applied_scale_state = Some(desired);
+        }
     }
 
     pub(crate) fn notify_surface_damage(
@@ -1233,7 +1306,6 @@ impl WaylandState {
                 "wl_shm global not bound".into(),
             ));
         };
-        self.configure_surface_scale(key, logical_size);
 
         let (buf_w, buf_h) = logical_size.to_buffer_ceil(scale);
         let Some(surf) = self.surfaces.get_mut(&key) else {
@@ -1262,6 +1334,8 @@ impl WaylandState {
                 damage,
             } => {
                 render_fn(pixels, buf_w.as_u32(), buf_h.as_u32(), stride, &damage)?;
+
+                Self::apply_surface_scale(surf, logical_size);
 
                 for rect in &damage {
                     wl_surface.damage_buffer(rect.x, rect.y, rect.width.max(1), rect.height.max(1));
@@ -1302,7 +1376,6 @@ impl WaylandState {
     {
         use crate::render::WaylandPresentOutcome;
 
-        self.configure_surface_scale(key, logical_size);
         let Some(surf) = self.surfaces.get_mut(&key) else {
             return Ok(WaylandPresentOutcome::Deferred);
         };
@@ -1310,6 +1383,7 @@ impl WaylandState {
             surf.pending_redraw = true;
             return Ok(WaylandPresentOutcome::Deferred);
         }
+        Self::apply_surface_scale(surf, logical_size);
         let wl_surface = surf.role.wl_surface().clone();
         let was_gpu_bound = surf.gpu_bound;
         let mut armed_frame = false;

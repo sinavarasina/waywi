@@ -761,11 +761,14 @@ impl StatusNotifierWatcherIface {
 pub(crate) struct TrayWorker(#[allow(dead_code)] DbusWorkerHandle);
 
 impl TrayWorker {
-    pub(crate) fn spawn(sender: calloop::channel::Sender<TrayEvent>) -> Self {
+    pub(crate) fn spawn(
+        sender: calloop::channel::Sender<TrayEvent>,
+        shared_session: super::client::DbusSharedBus,
+    ) -> Self {
         Self(DbusWorkerHandle::spawn(
             "waywi-dbus-tray",
             move |stop_sig| {
-                futures_lite::future::block_on(run_tray_worker(sender, stop_sig));
+                futures_lite::future::block_on(run_tray_worker(sender, shared_session, stop_sig));
             },
         ))
     }
@@ -777,7 +780,11 @@ enum TrayWake {
     Stopped,
 }
 
-async fn run_tray_worker(sender: calloop::channel::Sender<TrayEvent>, stop_sig: AsyncStopSignal) {
+async fn run_tray_worker(
+    sender: calloop::channel::Sender<TrayEvent>,
+    shared_session: super::client::DbusSharedBus,
+    stop_sig: AsyncStopSignal,
+) {
     let registry = Arc::new(Mutex::new(WatcherRegistry {
         items: Vec::new(),
         hosts: Vec::new(),
@@ -801,7 +808,9 @@ async fn run_tray_worker(sender: calloop::channel::Sender<TrayEvent>, stop_sig: 
 
     let (conn, is_watcher_owner) = match watcher_attempt {
         Ok(c) => (c, true),
-        Err(_) => match zbus::Connection::session().await {
+        Err(_) => match super::client::connect_shared_bus_async(DbusBus::Session, &shared_session)
+            .await
+        {
             Ok(c) => (c, false),
             Err(e) => {
                 let _ = sender.send(TrayEvent::Error(format!(

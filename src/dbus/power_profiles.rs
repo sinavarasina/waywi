@@ -311,52 +311,50 @@ impl PowerProfilesWorker {
                 return;
             };
             futures_lite::future::block_on(async move {
-                if let Ok((dest, path, snap)) = fetch_power_profile_snapshot(&conn).await {
-                    let _ = sender.send(snap);
-                    let Ok(rule) = zbus::MatchRule::builder()
-                        .msg_type(zbus::message::Type::Signal)
-                        .interface("org.freedesktop.DBus.Properties")
-                        .and_then(|b| b.member("PropertiesChanged"))
-                        .and_then(|b| b.path(path))
-                    else {
-                        return;
+                let Ok((dest, path, initial)) = fetch_power_profile_snapshot(&conn).await else {
+                    return;
+                };
+                let mut last = initial.clone();
+                let _ = sender.send(initial);
+                let Ok(rule) = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface("org.freedesktop.DBus.Properties")
+                    .and_then(|b| b.member("PropertiesChanged"))
+                    .and_then(|b| b.path(path))
+                else {
+                    return;
+                };
+                let Ok(mut stream) =
+                    zbus::MessageStream::for_match_rule(rule.build(), &conn, Some(32)).await
+                else {
+                    return;
+                };
+                use futures_lite::StreamExt;
+                while !stop_sig.is_stopped() {
+                    let next_msg =
+                        futures_lite::future::or(async { Some(stream.next().await) }, async {
+                            stop_sig.wait_stopped().await;
+                            None
+                        })
+                        .await;
+                    let Some(Some(Ok(_))) = next_msg else {
+                        break;
                     };
-                    let Ok(mut stream) =
-                        zbus::MessageStream::for_match_rule(rule.build(), &conn, Some(32)).await
-                    else {
-                        return;
-                    };
-                    use futures_lite::StreamExt;
-                    while !stop_sig.is_stopped() {
-                        let next_msg =
-                            futures_lite::future::or(async { Some(stream.next().await) }, async {
-                                stop_sig.wait_stopped().await;
-                                None
-                            })
-                            .await;
-                        let Some(Some(Ok(_))) = next_msg else {
-                            break;
-                        };
-                        let mut stream_closed = false;
-                        while let Some(item) = futures_lite::future::poll_once(stream.next()).await
-                        {
-                            match item {
-                                Some(Ok(_)) => {}
-                                Some(Err(_)) | None => {
-                                    stream_closed = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if let Ok(props) = get_all(&conn, dest, path, dest).await {
-                            let _ = sender.send(parse_power_profile_props(dest, &props));
-                        }
-                        if stream_closed {
-                            break;
+                    let stream_closed =
+                        super::worker::drain_ready_signals(&mut stream).await;
+                    if stop_sig.is_stopped() {
+                        break;
+                    }
+                    if let Ok(props) = get_all(&conn, dest, path, dest).await {
+                        let snap = parse_power_profile_props(dest, &props);
+                        if snap != last {
+                            last = snap.clone();
+                            let _ = sender.send(snap);
                         }
                     }
-                } else {
-                    stop_sig.wait_stopped().await;
+                    if stream_closed {
+                        break;
+                    }
                 }
             });
         }))

@@ -1,12 +1,11 @@
-use crate::accessibility::{AccessibleProps, AccessibleRole};
 use crate::arena::{FrameSharedFn, FrameVec};
 use crate::display::Output;
 use crate::geometry::{Bounds, Edges, Length, LogicalPx, Size};
 use crate::input::{
-    CursorShape, DndEvent, ElementKey, GestureEvent, ImeConfig, ImeEvent, KeyEvent,
-    PointerConstraintMode, PointerEvent, RelativePointerEvent, TabletEvent, TouchEvent,
+    AccessibleProps, AccessibleRole, CursorShape, DndEvent, GestureEvent, ImeConfig, ImeEvent,
+    KeyEvent, PointerConstraintMode, PointerEvent, RelativePointerEvent, TabletEvent, TouchEvent,
 };
-use crate::render::{Color, Element, begin_memo_check, set_memo_surface_hash};
+use crate::render::{Color, Element, begin_surface_memo_check, set_memo_surface_hash};
 use crate::text::SharedStr;
 
 use super::types::{
@@ -234,8 +233,7 @@ impl<M: 'static> Surface<M> {
     {
         let surf_key = key.into_surface_key();
         set_memo_surface_hash(surf_key.0);
-        // Reserve ElementKey(0) under `surf_key.0` for surface-level memoization.
-        if let Some(_build_guard) = begin_memo_check(ElementKey(0), dep) {
+        if let Some(_build_guard) = begin_surface_memo_check(surf_key.0, dep) {
             let mut built = build(dep);
             built.key = surf_key;
             built
@@ -256,8 +254,8 @@ impl<M: 'static> Surface<M> {
         self
     }
 
-    pub fn margin(mut self, margin: Edges) -> Self {
-        self.margin = margin;
+    pub fn margin(mut self, margin: impl Into<Edges>) -> Self {
+        self.margin = margin.into();
         self
     }
 
@@ -415,6 +413,11 @@ impl<M: 'static> Surface<M> {
         self
     }
 
+    pub fn accessible_value(mut self, value: impl Into<SharedStr>) -> Self {
+        self.a11y.value = Some(value.into());
+        self
+    }
+
     pub fn accessible_hidden(mut self, hidden: bool) -> Self {
         self.a11y.hidden = hidden;
         self
@@ -532,6 +535,11 @@ impl<M: 'static> Surface<M> {
     where
         F: Fn(M) -> N + 'static,
     {
+        let mapper = FrameSharedFn::new(f);
+        self.map_with(&mapper)
+    }
+
+    pub(crate) fn map_with<N: 'static>(self, mapper: &FrameSharedFn<M, N>) -> Surface<N> {
         fn map_opt<E: 'static, M: 'static, N: 'static>(
             opt: Option<FrameSharedFn<E, Option<M>>>,
             mapper: &FrameSharedFn<M, N>,
@@ -542,20 +550,19 @@ impl<M: 'static> Surface<M> {
             })
         }
 
-        let mapper = FrameSharedFn::new(f);
         let mut mapped_children = FrameVec::with_capacity(self.children.len());
         for child in self.children {
-            mapped_children.push(child.map_with(&mapper));
+            mapped_children.push(child.map_with(mapper));
         }
-        let on_key = map_opt(self.on_key, &mapper);
-        let on_ime = map_opt(self.on_ime, &mapper);
-        let on_pointer_move = map_opt(self.on_pointer_move, &mapper);
-        let on_pointer_up = map_opt(self.on_pointer_up, &mapper);
-        let on_relative_pointer = map_opt(self.on_relative_pointer, &mapper);
-        let on_dnd = map_opt(self.on_dnd, &mapper);
-        let on_touch = map_opt(self.on_touch, &mapper);
-        let on_gesture = map_opt(self.on_gesture, &mapper);
-        let on_tablet = map_opt(self.on_tablet, &mapper);
+        let on_key = map_opt(self.on_key, mapper);
+        let on_ime = map_opt(self.on_ime, mapper);
+        let on_pointer_move = map_opt(self.on_pointer_move, mapper);
+        let on_pointer_up = map_opt(self.on_pointer_up, mapper);
+        let on_relative_pointer = map_opt(self.on_relative_pointer, mapper);
+        let on_dnd = map_opt(self.on_dnd, mapper);
+        let on_touch = map_opt(self.on_touch, mapper);
+        let on_gesture = map_opt(self.on_gesture, mapper);
+        let on_tablet = map_opt(self.on_tablet, mapper);
         Surface {
             key: self.key,
             kind: self.kind,

@@ -30,6 +30,17 @@ pub(crate) struct WaylandIdleState {
     notifications: HashMap<(Duration, bool), ExtIdleNotificationV1>,
 }
 
+impl Drop for WaylandIdleState {
+    fn drop(&mut self) {
+        for (_, notif) in self.notifications.drain() {
+            notif.destroy();
+        }
+        if let Some(notifier) = self.notifier.take() {
+            notifier.destroy();
+        }
+    }
+}
+
 impl WaylandIdleState {
     pub(crate) fn bind(globals: &GlobalList, qh: &QueueHandle<WaylandState>) -> Self {
         let notifier = globals.bind::<ExtIdleNotifierV1, _, _>(qh, 1..=2, ()).ok();

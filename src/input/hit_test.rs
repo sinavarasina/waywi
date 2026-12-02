@@ -5,6 +5,9 @@ use super::events::EventHandlers;
 use super::keys::NodeId;
 
 /// Hit-testable resolved node entry retained for one surface.
+///
+/// Only visible, input-enabled nodes are collected into `hit_nodes`, sorted descending by
+/// `(z_index, paint_order)` so hit-testing can short-circuit on the first match.
 pub(crate) struct HitTestNode<M> {
     pub(crate) node_id: NodeId,
     /// Un-transformed local layout bounds `[0..w, 0..h]` in element space (actually surface-space
@@ -17,8 +20,6 @@ pub(crate) struct HitTestNode<M> {
     pub(crate) clip_rect: Option<Bounds>,
     pub(crate) z_index: i32,
     pub(crate) paint_order: usize,
-    pub(crate) visible: bool,
-    pub(crate) input_enabled: bool,
     pub(crate) cursor: Option<CursorShape>,
     pub(crate) handlers: EventHandlers<M>,
 }
@@ -51,9 +52,6 @@ impl<M: 'static> HitTestNode<M> {
 
     #[must_use]
     pub(crate) fn contains_surface_point(&self, p: Point) -> Option<Point> {
-        if !self.visible || !self.input_enabled {
-            return None;
-        }
         if let Some(clip) = self.clip_rect
             && !clip.contains(p)
         {
@@ -73,7 +71,8 @@ impl<M: 'static> HitTestNode<M> {
 }
 
 /// Hit-tests surface-local `point` against retained nodes matching `predicate`, returning the
-/// topmost hit node and element-local coordinates.
+/// topmost hit node and element-local coordinates. `nodes` is pre-sorted descending by
+/// `(z_index, paint_order)` so the first hit wins immediately.
 pub(crate) fn hit_test_where<M: 'static, F>(
     nodes: &[HitTestNode<M>],
     point: Point,
@@ -82,19 +81,15 @@ pub(crate) fn hit_test_where<M: 'static, F>(
 where
     F: FnMut(&HitTestNode<M>) -> bool,
 {
-    let mut best: Option<((i32, usize), &HitTestNode<M>, Point)> = None;
     for node in nodes {
         if !predicate(node) {
             continue;
         }
         if let Some(local) = node.contains_surface_point(point) {
-            let rank = (node.z_index, node.paint_order);
-            if best.is_none_or(|(best_rank, _, _)| rank > best_rank) {
-                best = Some((rank, node, local));
-            }
+            return Some((node, local));
         }
     }
-    best.map(|(_, node, local)| (node, local))
+    None
 }
 
 /// Hit-tests surface-local `point` against retained interactive nodes, returning the topmost hit
@@ -116,36 +111,32 @@ pub(crate) fn hit_test_cursor<M: 'static>(
 }
 
 /// Single-pass hit-test returning both the topmost interactive pointer node (and local coords)
-/// and the topmost explicit [`CursorShape`] at `point`, avoiding scanning `hit_nodes` twice per
-/// pointer motion event.
+/// and the topmost explicit [`CursorShape`] at `point`, short-circuiting as soon as both are found.
 pub(crate) fn hit_test_pointer_and_cursor<M: 'static>(
     nodes: &[HitTestNode<M>],
     point: Point,
 ) -> (Option<(&HitTestNode<M>, Point)>, Option<CursorShape>) {
-    let mut best_ptr: Option<((i32, usize), &HitTestNode<M>, Point)> = None;
-    let mut best_cur: Option<((i32, usize), CursorShape)> = None;
+    let mut best_ptr: Option<(&HitTestNode<M>, Point)> = None;
+    let mut best_cur: Option<CursorShape> = None;
     for node in nodes {
-        let wants_ptr = node.handlers.has_pointer_handlers();
-        let cursor = node.cursor;
-        if !wants_ptr && cursor.is_none() {
+        let need_ptr = best_ptr.is_none() && node.handlers.has_pointer_handlers();
+        let need_cur = best_cur.is_none() && node.cursor.is_some();
+        if !need_ptr && !need_cur {
             continue;
         }
         if let Some(local) = node.contains_surface_point(point) {
-            let rank = (node.z_index, node.paint_order);
-            if wants_ptr && best_ptr.is_none_or(|(best_rank, _, _)| rank > best_rank) {
-                best_ptr = Some((rank, node, local));
+            if need_ptr {
+                best_ptr = Some((node, local));
             }
-            if let Some(shape) = cursor
-                && best_cur.is_none_or(|(best_rank, _)| rank > best_rank)
-            {
-                best_cur = Some((rank, shape));
+            if need_cur {
+                best_cur = node.cursor;
+            }
+            if best_ptr.is_some() && best_cur.is_some() {
+                break;
             }
         }
     }
-    (
-        best_ptr.map(|(_, node, local)| (node, local)),
-        best_cur.map(|(_, shape)| shape),
-    )
+    (best_ptr, best_cur)
 }
 
 /// Hit-tests surface-local `point` against retained nodes that bind `on_scroll`.

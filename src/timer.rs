@@ -147,8 +147,15 @@ impl<M: Clone + 'static> TimerScheduler<M> {
             if let Some(iv) = timer.interval {
                 if now >= timer.next_deadline {
                     due.push(timer.msg.clone());
-                    while timer.next_deadline <= now {
-                        timer.next_deadline += iv;
+                    let elapsed = now.saturating_duration_since(timer.next_deadline);
+                    let iv_ns = iv.as_nanos().max(1);
+                    let steps = elapsed.as_nanos() / iv_ns + 1;
+                    if let Ok(steps_u32) = u32::try_from(steps)
+                        && let Some(delta) = iv.checked_mul(steps_u32)
+                    {
+                        timer.next_deadline += delta;
+                    } else {
+                        timer.next_deadline = now + iv;
                     }
                 }
             } else if !timer.fired_once && now >= timer.next_deadline {
@@ -160,7 +167,7 @@ impl<M: Clone + 'static> TimerScheduler<M> {
         let mut i = 0;
         while i < self.imperative.len() {
             if now >= self.imperative[i].0 {
-                let (_, msg) = self.imperative.remove(i);
+                let (_, msg) = self.imperative.swap_remove(i);
                 due.push(msg);
             } else {
                 i += 1;
@@ -182,5 +189,35 @@ impl<M: Clone + 'static> TimerScheduler<M> {
             earliest = Some(earliest.map_or(*dl, |e| e.min(*dl)));
         }
         earliest
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subscription::SubscriptionSpec;
+
+    #[test]
+    fn repeating_timer_advances_in_o1_after_large_suspend_jump() {
+        let mut sched = TimerScheduler::<u32>::new();
+        let t0 = Instant::now();
+        let spec = SubscriptionSpec::TimerEvery {
+            key: SubscriptionKey(1),
+            interval: Duration::from_millis(1),
+            msg: 42,
+        };
+        sched.reconcile(std::iter::once(&spec), t0);
+
+        let after_suspend = t0 + Duration::from_secs(10 * 3600);
+        let wall_start = Instant::now();
+        let due = sched.collect_due(after_suspend);
+        assert_eq!(due, vec![42]);
+        assert!(
+            wall_start.elapsed() < Duration::from_millis(50),
+            "post-suspend timer advance must be O(1)"
+        );
+        let next = sched.next_deadline().expect("repeating timer stays scheduled");
+        assert!(next > after_suspend);
+        assert!(next <= after_suspend + Duration::from_millis(1));
     }
 }

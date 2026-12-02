@@ -19,8 +19,9 @@ const EVT_OUTPUT: u32 = 0x8000_0001;
 const EVT_MODE: u32 = 0x8000_0002;
 const EVT_WINDOW: u32 = 0x8000_0003;
 const EVT_SHUTDOWN: u32 = 0x8000_0006;
+const EVT_INPUT: u32 = 0x8000_0015;
 
-const SUBSCRIBE_PAYLOAD: &[u8] = br#"["workspace","output","window","mode","shutdown"]"#;
+const SUBSCRIBE_PAYLOAD: &[u8] = br#"["workspace","output","window","mode","shutdown","input"]"#;
 const MAX_ACCUM_BYTES: usize = MAX_PAYLOAD_BYTES + 64 * 1024;
 const COMPACT_THRESHOLD_BYTES: usize = 4096;
 const MAX_RETAINED_BUF_CAPACITY: usize = 64 * 1024;
@@ -71,6 +72,20 @@ pub(crate) fn parse_event_frame(event_type: u32, payload: &[u8]) -> Option<SwayE
             }
         }
         EVT_MODE => SwayEvent::Mode { change },
+        EVT_INPUT => {
+            let input = value.get("input");
+            SwayEvent::Input {
+                change,
+                identifier: input
+                    .and_then(|i| i.get("identifier"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+                xkb_active_layout_name: input
+                    .and_then(|i| i.get("xkb_active_layout_name"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned),
+            }
+        }
         EVT_SHUTDOWN => SwayEvent::Shutdown { reason: change },
         _ => SwayEvent::Unknown {
             event_type,
@@ -325,11 +340,24 @@ mod tests {
                 if change == "focus" && cur.num == 2 && cur.output == "DP-1"
         ));
 
-        let unknown_evt = SwayEvent::parse_frame(0x8000_0015, br#"{"change":"xkb_layout"}"#);
+        let input_evt = SwayEvent::parse_frame(
+            EVT_INPUT,
+            br#"{"change":"xkb_layout","input":{"identifier":"1:1:kbd","xkb_active_layout_name":"English (US)"}}"#,
+        );
+        assert!(matches!(
+            input_evt,
+            Some(SwayEvent::Input {
+                ref change,
+                identifier: Some(ref id),
+                xkb_active_layout_name: Some(ref layout),
+            }) if change == "xkb_layout" && id == "1:1:kbd" && layout == "English (US)"
+        ));
+
+        let unknown_evt = SwayEvent::parse_frame(0x8000_00ff, br#"{"change":"custom"}"#);
         assert!(matches!(
             unknown_evt,
             Some(SwayEvent::Unknown {
-                event_type: 0x8000_0015,
+                event_type: 0x8000_00ff,
                 ..
             })
         ));

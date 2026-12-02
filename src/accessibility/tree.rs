@@ -10,7 +10,7 @@ use crate::reconcile::{RetainedSurface, RetainedSurfaceKey};
 use crate::render::{RetainedNode, RetainedVisual};
 use crate::surface::SurfaceKind;
 
-use super::props::AccessibleRole;
+use crate::input::AccessibleRole;
 
 /// Fixed AccessKit identifier for the top-level WayWi application node.
 pub(crate) const ROOT_NODE_ID: AkNodeId = AkNodeId(1);
@@ -37,9 +37,10 @@ impl AccessibilityTreeState {
         if let Some(&id) = self.surface_ids.get(&key) {
             return AkNodeId(u64::from(id));
         }
-        let id = self.next_surface_id;
+        let mut id = self.next_surface_id;
         self.next_surface_id = self.next_surface_id.checked_add(1).unwrap_or(2);
         while self.surface_ids.values().any(|&v| v == id) {
+            id = self.next_surface_id;
             self.next_surface_id = self.next_surface_id.checked_add(1).unwrap_or(2);
         }
         self.surface_ids.insert(key, id);
@@ -156,19 +157,22 @@ fn push_retained_node<M>(
         });
     }
 
-    let clickable = node.handlers.on_click.is_some() || node.handlers.on_pointer_down.is_some();
+    let clickable =
+        node.input_enabled && (node.handlers.on_click.is_some() || node.handlers.on_pointer_down.is_some());
     if clickable {
         ak_node.add_action(Action::Click);
         ak_node.add_action(Action::Focus);
-    } else if matches!(
-        node.a11y.role,
-        Some(
-            AccessibleRole::Button
-                | AccessibleRole::Switch
-                | AccessibleRole::CheckBox
-                | AccessibleRole::Slider
+    } else if node.input_enabled
+        && matches!(
+            node.a11y.role,
+            Some(
+                AccessibleRole::Button
+                    | AccessibleRole::Switch
+                    | AccessibleRole::CheckBox
+                    | AccessibleRole::Slider
+            )
         )
-    ) {
+    {
         ak_node.add_action(Action::Focus);
     }
 
@@ -338,6 +342,9 @@ pub(crate) fn apply_accessibility_action<M: Clone + 'static>(
                     continue;
                 }
                 if let Some(node) = find_visible_node(&surf.roots, nid) {
+                    if !node.input_enabled {
+                        return false;
+                    }
                     if let Some(ref on_click) = node.handlers.on_click {
                         inbox.push_back(on_click.clone());
                         return true;
@@ -345,14 +352,16 @@ pub(crate) fn apply_accessibility_action<M: Clone + 'static>(
                     if let Some(ref on_down) = node.handlers.on_pointer_down {
                         let cx = node.world_bounds.x.0 + node.world_bounds.width.0 * 0.5;
                         let cy = node.world_bounds.y.0 + node.world_bounds.height.0 * 0.5;
-                        let lx = node.world_bounds.width.0 * 0.5;
-                        let ly = node.world_bounds.height.0 * 0.5;
-                        inbox.push_back(on_down.call(PointerEvent {
+                        let lx = node.bounds.width.0 * 0.5;
+                        let ly = node.bounds.height.0 * 0.5;
+                        if let Some(msg) = on_down.call(PointerEvent {
                             position: Point::new(LogicalPx(cx), LogicalPx(cy)),
                             local_position: Point::new(LogicalPx(lx), LogicalPx(ly)),
                             button: Some(MouseButton::Left),
                             modifiers: Modifiers::empty(),
-                        }));
+                        }) {
+                            inbox.push_back(msg);
+                        }
                         return true;
                     }
                     return false;
@@ -367,11 +376,11 @@ pub(crate) fn apply_accessibility_action<M: Clone + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accessibility::props::AccessibleProps;
+    use crate::input::AccessibleProps;
     use crate::display::OutputId;
     use crate::geometry::{Affine2D, Bounds, Edges, LogicalSize, ScaleFactor};
     use crate::input::EventHandlers;
-    use crate::reconcile::SurfaceSpec;
+    use crate::surface::SurfaceSpec;
     use crate::surface::{Anchor, InputMode, KeyboardInteractivity, Layer, SurfaceKey};
     use crate::text::{Font, SharedStr, TextAlign};
 
@@ -433,12 +442,14 @@ mod tests {
                 LogicalPx(80.0),
                 LogicalPx(28.0),
             ),
+            local_transform: crate::geometry::Transform::identity(),
             local_affine: Affine2D::IDENTITY,
             affine: Affine2D::IDENTITY,
             clip_rect: None,
             z_index: 0,
             visible: true,
             input_enabled: true,
+            is_flow_auto: true,
             opacity: 1.0,
             cursor: None,
             handlers: btn_handlers,
@@ -555,5 +566,22 @@ mod tests {
             tree_state.focused_node,
             Some(element_to_accesskit_id(btn_id))
         );
+    }
+
+    #[test]
+    fn surface_node_id_handles_wrap_collision_without_infinite_loop() {
+        let mut state = AccessibilityTreeState::default();
+        let k1 = RetainedSurfaceKey {
+            surface_key: SurfaceKey(1),
+            output_id: None,
+        };
+        let k2 = RetainedSurfaceKey {
+            surface_key: SurfaceKey(2),
+            output_id: None,
+        };
+        let id1 = state.surface_node_id(k1);
+        state.next_surface_id = id1.0 as u32;
+        let id2 = state.surface_node_id(k2);
+        assert_ne!(id1, id2);
     }
 }

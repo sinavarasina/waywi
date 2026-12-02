@@ -21,6 +21,7 @@ pub struct Sprite<M = ()> {
     pub(crate) common: CommonProps<M>,
     pub(crate) sheet: SpriteSheet,
     pub(crate) mode: SpriteSourceState,
+    pub(crate) playback_override: Option<PlaybackMode>,
     pub(crate) filter: ImageFilter,
     pub(crate) flip_x: bool,
     pub(crate) flip_y: bool,
@@ -33,6 +34,7 @@ impl<M: 'static> Sprite<M> {
             common: CommonProps::default(),
             sheet: sheet.into(),
             mode: SpriteSourceState::FixedFrame(0),
+            playback_override: None,
             filter: ImageFilter::Bilinear,
             flip_x: false,
             flip_y: false,
@@ -53,12 +55,14 @@ impl<M: 'static> Sprite<M> {
     pub fn playing(mut self, animation_name: impl Into<SharedStr>) -> Self {
         self.mode = SpriteSourceState::Playing {
             animation: animation_name.into(),
-            playback_override: None,
+            playback_override: self.playback_override,
         };
         self
     }
 
+    /// Overrides the playback mode for the active animation (orthogonal to [`Self::playing`]).
     pub fn playback(mut self, mode: PlaybackMode) -> Self {
+        self.playback_override = Some(mode);
         if let SpriteSourceState::Playing {
             ref mut playback_override,
             ..
@@ -105,6 +109,7 @@ impl<M: 'static> Sprite<M> {
             common: self.common.map(f),
             sheet: self.sheet,
             mode: self.mode,
+            playback_override: self.playback_override,
             filter: self.filter,
             flip_x: self.flip_x,
             flip_y: self.flip_y,

@@ -1,5 +1,5 @@
 use crate::arena::FrameSharedFn;
-use crate::geometry::Point;
+use crate::geometry::{LogicalPx, Point};
 
 use super::keys::Modifiers;
 use super::tablet::TabletEvent;
@@ -59,8 +59,8 @@ pub enum ScrollSource {
 pub struct ScrollEvent {
     pub position: Point,
     pub local_position: Point,
-    pub delta_x: f32,
-    pub delta_y: f32,
+    pub delta_x: LogicalPx,
+    pub delta_y: LogicalPx,
     pub discrete_x: i32,
     pub discrete_y: i32,
     pub source: ScrollSource,
@@ -108,12 +108,12 @@ pub enum GesturePhase {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum GestureKind {
     /// Multi-finger swipe (`dx`, `dy` delta in surface-local logical coordinates on `Update`).
-    Swipe { dx: f32, dy: f32 },
+    Swipe { dx: LogicalPx, dy: LogicalPx },
     /// Multi-finger pinch/rotate (`dx`, `dy` center delta, `scale` relative to `Begin`,
     /// `rotation` delta in degrees clockwise since the previous event).
     Pinch {
-        dx: f32,
-        dy: f32,
+        dx: LogicalPx,
+        dy: LogicalPx,
         scale: f32,
         rotation: f32,
     },
@@ -138,15 +138,15 @@ pub struct GestureEvent {
 #[derive(Clone)]
 pub(crate) struct EventHandlers<M> {
     pub(crate) on_click: Option<M>,
-    pub(crate) on_pointer_down: Option<FrameSharedFn<PointerEvent, M>>,
-    pub(crate) on_pointer_up: Option<FrameSharedFn<PointerEvent, M>>,
-    pub(crate) on_pointer_move: Option<FrameSharedFn<PointerEvent, M>>,
+    pub(crate) on_pointer_down: Option<FrameSharedFn<PointerEvent, Option<M>>>,
+    pub(crate) on_pointer_up: Option<FrameSharedFn<PointerEvent, Option<M>>>,
+    pub(crate) on_pointer_move: Option<FrameSharedFn<PointerEvent, Option<M>>>,
     pub(crate) on_hover: Option<M>,
     pub(crate) on_leave: Option<M>,
-    pub(crate) on_scroll: Option<FrameSharedFn<ScrollEvent, M>>,
-    pub(crate) on_touch: Option<FrameSharedFn<TouchEvent, M>>,
-    pub(crate) on_gesture: Option<FrameSharedFn<GestureEvent, M>>,
-    pub(crate) on_tablet: Option<FrameSharedFn<TabletEvent, M>>,
+    pub(crate) on_scroll: Option<FrameSharedFn<ScrollEvent, Option<M>>>,
+    pub(crate) on_touch: Option<FrameSharedFn<TouchEvent, Option<M>>>,
+    pub(crate) on_gesture: Option<FrameSharedFn<GestureEvent, Option<M>>>,
+    pub(crate) on_tablet: Option<FrameSharedFn<TabletEvent, Option<M>>>,
     #[cfg(any(
         feature = "pipewire",
         feature = "pulseaudio",
@@ -220,61 +220,61 @@ impl<M: 'static> EventHandlers<M> {
 
     pub(crate) fn set_on_pointer_down<F>(&mut self, handler: F)
     where
-        F: Fn(PointerEvent) -> M + 'static,
+        F: Fn(PointerEvent) -> Option<M> + 'static,
     {
         self.on_pointer_down = Some(FrameSharedFn::new(handler));
     }
 
     pub(crate) fn set_on_pointer_up<F>(&mut self, handler: F)
     where
-        F: Fn(PointerEvent) -> M + 'static,
+        F: Fn(PointerEvent) -> Option<M> + 'static,
     {
         self.on_pointer_up = Some(FrameSharedFn::new(handler));
     }
 
     pub(crate) fn set_on_pointer_move<F>(&mut self, handler: F)
     where
-        F: Fn(PointerEvent) -> M + 'static,
+        F: Fn(PointerEvent) -> Option<M> + 'static,
     {
         self.on_pointer_move = Some(FrameSharedFn::new(handler));
     }
 
     pub(crate) fn set_on_scroll<F>(&mut self, handler: F)
     where
-        F: Fn(ScrollEvent) -> M + 'static,
+        F: Fn(ScrollEvent) -> Option<M> + 'static,
     {
         self.on_scroll = Some(FrameSharedFn::new(handler));
     }
 
     pub(crate) fn set_on_touch<F>(&mut self, handler: F)
     where
-        F: Fn(TouchEvent) -> M + 'static,
+        F: Fn(TouchEvent) -> Option<M> + 'static,
     {
         self.on_touch = Some(FrameSharedFn::new(handler));
     }
 
     pub(crate) fn set_on_gesture<F>(&mut self, handler: F)
     where
-        F: Fn(GestureEvent) -> M + 'static,
+        F: Fn(GestureEvent) -> Option<M> + 'static,
     {
         self.on_gesture = Some(FrameSharedFn::new(handler));
     }
 
     pub(crate) fn set_on_tablet<F>(&mut self, handler: F)
     where
-        F: Fn(TabletEvent) -> M + 'static,
+        F: Fn(TabletEvent) -> Option<M> + 'static,
     {
         self.on_tablet = Some(FrameSharedFn::new(handler));
     }
 
     pub(crate) fn map<N: 'static>(self, mapper: &FrameSharedFn<M, N>) -> EventHandlers<N> {
         fn map_fn<A: 'static, M: 'static, N: 'static>(
-            opt: Option<FrameSharedFn<A, M>>,
+            opt: Option<FrameSharedFn<A, Option<M>>>,
             mapper: &FrameSharedFn<M, N>,
-        ) -> Option<FrameSharedFn<A, N>> {
+        ) -> Option<FrameSharedFn<A, Option<N>>> {
             opt.map(|prev| {
                 let m = mapper.clone();
-                FrameSharedFn::new(move |ev| m.call(prev.call(ev)))
+                FrameSharedFn::new(move |ev| prev.call(ev).map(|msg| m.call(msg)))
             })
         }
 

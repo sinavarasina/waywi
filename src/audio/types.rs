@@ -775,12 +775,14 @@ impl Audio {
         map: impl Fn(AudioCaptureFrame) -> M + 'static,
     ) -> Subscription<M> {
         Subscription {
-            spec: SubscriptionSpec::AudioCapture {
-                key: key.into_subscription_key(),
-                target,
-                config: config.normalized(),
-                map: FrameSharedFn::new(map),
-            },
+            spec: SubscriptionSpec::AudioCapture(Box::new(
+                crate::subscription::spec::AudioCaptureSpec {
+                    key: key.into_subscription_key(),
+                    target,
+                    config: config.normalized(),
+                    map: FrameSharedFn::new(map),
+                },
+            )),
         }
     }
 }

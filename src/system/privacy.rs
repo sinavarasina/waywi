@@ -7,14 +7,11 @@ use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-#[cfg(any(feature = "pipewire", feature = "dbus"))]
-use std::sync::Arc;
-#[cfg(feature = "pipewire")]
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 #[cfg(feature = "dbus")]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(any(feature = "pipewire", feature = "dbus"))]
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 /// Category of sensitive desktop hardware or session capability currently accessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -528,7 +525,7 @@ mod pw_monitor {
         shared: Arc<Mutex<Vec<PrivacyAccessEntry>>>,
         stop_rx: pw::channel::Receiver<()>,
     ) {
-        crate::audio::pipewire::ensure_pw_init();
+        crate::sync::ensure_pipewire_init();
         let Ok(mainloop) = pw::main_loop::MainLoopRc::new(None) else {
             return;
         };
@@ -741,69 +738,14 @@ mod pw_monitor {
 #[cfg(feature = "dbus")]
 mod geoclue_monitor {
     use std::future::Future;
-    use std::pin::Pin;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::task::{Context, Poll, Waker};
 
     use futures_lite::StreamExt;
 
-    #[derive(Clone, Default)]
-    pub(super) struct GeoClueStopSignal {
-        stopped: Arc<AtomicBool>,
-        waker: Arc<Mutex<Option<Waker>>>,
-    }
+    use crate::sync::AsyncStopSignal;
 
-    impl GeoClueStopSignal {
-        pub(super) fn new() -> Self {
-            Self::default()
-        }
-
-        pub(super) fn is_stopped(&self) -> bool {
-            self.stopped.load(Ordering::Acquire)
-        }
-
-        pub(super) fn trigger(&self) {
-            self.stopped.store(true, Ordering::Release);
-            if let Ok(mut guard) = self.waker.lock()
-                && let Some(w) = guard.take()
-            {
-                w.wake();
-            }
-        }
-
-        fn wait_stopped(&self) -> StopFuture {
-            StopFuture {
-                stopped: Arc::clone(&self.stopped),
-                waker: Arc::clone(&self.waker),
-            }
-        }
-    }
-
-    struct StopFuture {
-        stopped: Arc<AtomicBool>,
-        waker: Arc<Mutex<Option<Waker>>>,
-    }
-
-    impl Future for StopFuture {
-        type Output = ();
-
-        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            if self.stopped.load(Ordering::Acquire) {
-                return Poll::Ready(());
-            }
-            if let Ok(mut guard) = self.waker.lock() {
-                *guard = Some(cx.waker().clone());
-            }
-            if self.stopped.load(Ordering::Acquire) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        }
-    }
-
-    async fn cancellable<T>(stop: &GeoClueStopSignal, fut: impl Future<Output = T>) -> Option<T> {
+    async fn cancellable<T>(stop: &AsyncStopSignal, fut: impl Future<Output = T>) -> Option<T> {
         futures_lite::future::or(async { Some(fut.await) }, async {
             stop.wait_stopped().await;
             None
@@ -826,7 +768,7 @@ mod geoclue_monitor {
         Some(matches!(&*val, zbus::zvariant::Value::Bool(true)))
     }
 
-    pub(super) fn run_geoclue_privacy_thread(in_use: Arc<AtomicBool>, stop: GeoClueStopSignal) {
+    pub(super) fn run_geoclue_privacy_thread(in_use: Arc<AtomicBool>, stop: AsyncStopSignal) {
         futures_lite::future::block_on(async move {
             let Some(Ok(conn)) = cancellable(&stop, zbus::Connection::system()).await else {
                 return;
@@ -868,8 +810,13 @@ mod geoclue_monitor {
 /// Background PipeWire and GeoClue2 threads are only started while subscribed via
 /// [`Self::set_subscribed`]. For stateless one-shot scanning without threads, call
 /// [`sample_privacy_oneshot`].
+const PROC_FD_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
 pub struct PrivacyMonitor {
     subscribed: bool,
+    proc_entries: Arc<Mutex<Vec<PrivacyAccessEntry>>>,
+    proc_stop: Option<Arc<(Mutex<bool>, Condvar)>>,
+    proc_join: Option<JoinHandle<()>>,
     #[cfg(feature = "pipewire")]
     pw_entries: Arc<Mutex<Vec<PrivacyAccessEntry>>>,
     #[cfg(feature = "pipewire")]
@@ -879,7 +826,7 @@ pub struct PrivacyMonitor {
     #[cfg(feature = "dbus")]
     geoclue_in_use: Arc<AtomicBool>,
     #[cfg(feature = "dbus")]
-    geoclue_stop: Option<geoclue_monitor::GeoClueStopSignal>,
+    geoclue_stop: Option<crate::sync::AsyncStopSignal>,
     #[cfg(feature = "dbus")]
     geoclue_join: Option<JoinHandle<()>>,
 }
@@ -901,6 +848,9 @@ impl PrivacyMonitor {
     pub fn new() -> Self {
         Self {
             subscribed: false,
+            proc_entries: Arc::new(Mutex::new(Vec::new())),
+            proc_stop: None,
+            proc_join: None,
             #[cfg(feature = "pipewire")]
             pw_entries: Arc::new(Mutex::new(Vec::new())),
             #[cfg(feature = "pipewire")]
@@ -939,6 +889,38 @@ impl PrivacyMonitor {
 
     pub fn ensure_started(&mut self) {
         self.subscribed = true;
+        if self.proc_join.is_none() {
+            let shared = Arc::clone(&self.proc_entries);
+            let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
+            let worker_stop = Arc::clone(&stop_signal);
+            if let Ok(join) = std::thread::Builder::new()
+                .name("waywi-privacy-proc".to_owned())
+                .spawn(move || {
+                    loop {
+                        let entries = scan_proc_fd();
+                        if let Ok(mut g) = shared.lock()
+                            && *g != entries
+                        {
+                            *g = entries;
+                        }
+                        let guard = worker_stop.0.lock().unwrap_or_else(|e| e.into_inner());
+                        if *guard {
+                            break;
+                        }
+                        let (guard, _) = worker_stop
+                            .1
+                            .wait_timeout_while(guard, PROC_FD_POLL_INTERVAL, |stopped| !*stopped)
+                            .unwrap_or_else(|e| e.into_inner());
+                        if *guard {
+                            break;
+                        }
+                    }
+                })
+            {
+                self.proc_stop = Some(stop_signal);
+                self.proc_join = Some(join);
+            }
+        }
         #[cfg(feature = "pipewire")]
         if self.pw_join.is_none() {
             let shared = Arc::clone(&self.pw_entries);
@@ -954,7 +936,7 @@ impl PrivacyMonitor {
         #[cfg(feature = "dbus")]
         if self.geoclue_join.is_none() {
             let active_flag = Arc::clone(&self.geoclue_in_use);
-            let stop_flag = geoclue_monitor::GeoClueStopSignal::new();
+            let stop_flag = crate::sync::AsyncStopSignal::new();
             let stop_cl = stop_flag.clone();
             if let Ok(join) = std::thread::Builder::new()
                 .name("waywi-privacy-geo".to_owned())
@@ -968,6 +950,17 @@ impl PrivacyMonitor {
 
     pub fn stop_background(&mut self) {
         self.subscribed = false;
+        if let Some(sig) = self.proc_stop.take() {
+            let mut stopped = sig.0.lock().unwrap_or_else(|e| e.into_inner());
+            *stopped = true;
+            sig.1.notify_all();
+        }
+        if let Some(j) = self.proc_join.take() {
+            let _ = j.join();
+        }
+        if let Ok(mut g) = self.proc_entries.lock() {
+            g.clear();
+        }
         #[cfg(feature = "pipewire")]
         {
             if let Some(tx) = self.pw_stop.take() {
@@ -994,8 +987,9 @@ impl PrivacyMonitor {
 
     /// Collects the latest aggregated [`PrivacySnapshot`].
     ///
-    /// Includes PipeWire and GeoClue2 state when subscribed via [`Self::set_subscribed`], or
-    /// performs a stateless `/proc/<pid>/fd` scan without spawning threads when unsubscribed.
+    /// Includes PipeWire, background `/proc/<pid>/fd`, and GeoClue2 state when subscribed via
+    /// [`Self::set_subscribed`], or performs a stateless `/proc/<pid>/fd` scan without spawning
+    /// threads when unsubscribed.
     #[must_use]
     pub fn sample(&self) -> PrivacySnapshot {
         if !self.subscribed {
@@ -1012,13 +1006,15 @@ impl PrivacyMonitor {
                 combined.insert(entry.clone());
             }
         }
-        for entry in scan_proc_fd() {
-            // Avoid duplicating the exact same PID+kind already reported by PipeWire.
-            #[cfg(feature = "pipewire")]
-            if entry.pid.is_some() && seen_pw.contains(&(entry.kind, entry.pid)) {
-                continue;
+        if let Ok(g) = self.proc_entries.lock() {
+            for entry in g.iter() {
+                // Avoid duplicating the exact same PID+kind already reported by PipeWire.
+                #[cfg(feature = "pipewire")]
+                if entry.pid.is_some() && seen_pw.contains(&(entry.kind, entry.pid)) {
+                    continue;
+                }
+                combined.insert(entry.clone());
             }
-            combined.insert(entry);
         }
 
         #[cfg(feature = "dbus")]

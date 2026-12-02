@@ -8,6 +8,38 @@ use crate::arena::{FrameSharedFn, FrameVec};
 
 use super::key::SubscriptionKey;
 
+/// Boxed payload for [`SubscriptionSpec::AudioCapture`] so the enum stays compact.
+#[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
+#[derive(Clone)]
+pub(crate) struct AudioCaptureSpec<M> {
+    pub(crate) key: SubscriptionKey,
+    pub(crate) target: crate::audio::AudioCaptureTarget,
+    pub(crate) config: crate::audio::AudioCaptureConfig,
+    pub(crate) map: FrameSharedFn<crate::audio::AudioCaptureFrame, M>,
+}
+
+/// Boxed payload for [`SubscriptionSpec::DbusSignal`] so the enum stays compact.
+#[cfg(feature = "dbus")]
+#[derive(Clone)]
+pub(crate) struct DbusSignalSpec<M> {
+    pub(crate) key: SubscriptionKey,
+    pub(crate) bus: crate::dbus::DbusBus,
+    pub(crate) interface: String,
+    pub(crate) member: String,
+    pub(crate) path: Option<String>,
+    pub(crate) map: FrameSharedFn<crate::dbus::DbusSignalEvent, M>,
+}
+
+/// Boxed payload for [`SubscriptionSpec::GlobalShortcuts`] so the enum stays compact.
+#[cfg(feature = "global-shortcuts")]
+#[derive(Clone)]
+pub(crate) struct GlobalShortcutsSpec<M> {
+    pub(crate) key: SubscriptionKey,
+    pub(crate) app_id: String,
+    pub(crate) shortcuts: Vec<crate::dbus::GlobalShortcutDescriptor>,
+    pub(crate) map: FrameSharedFn<crate::dbus::GlobalShortcutEvent, M>,
+}
+
 /// Internal subscription descriptor kinds reconciled by the runtime.
 #[derive(Clone)]
 pub(crate) enum SubscriptionSpec<M> {
@@ -90,12 +122,15 @@ pub(crate) enum SubscriptionSpec<M> {
     KeyboardLayout {
         map: FrameSharedFn<crate::input::KeyboardLayoutInfo, M>,
     },
+    #[cfg(feature = "session-lock")]
     SessionLock {
         map: FrameSharedFn<crate::wayland_ext::SessionLockEvent, M>,
     },
+    #[cfg(feature = "foreign-toplevel")]
     ForeignToplevel {
         map: FrameSharedFn<crate::wayland_ext::ForeignToplevelSnapshot, M>,
     },
+    #[cfg(feature = "ext-workspace")]
     ExtWorkspace {
         map: FrameSharedFn<crate::wayland_ext::ExtWorkspaceSnapshot, M>,
     },
@@ -121,12 +156,7 @@ pub(crate) enum SubscriptionSpec<M> {
         map: FrameSharedFn<crate::audio::AudioEvent, M>,
     },
     #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
-    AudioCapture {
-        key: SubscriptionKey,
-        target: crate::audio::AudioCaptureTarget,
-        config: crate::audio::AudioCaptureConfig,
-        map: FrameSharedFn<crate::audio::AudioCaptureFrame, M>,
-    },
+    AudioCapture(Box<AudioCaptureSpec<M>>),
     #[cfg(feature = "hyprland-ipc")]
     HyprlandEvent {
         map: FrameSharedFn<crate::compositor::hyprland::HyprlandEvent, M>,
@@ -140,14 +170,7 @@ pub(crate) enum SubscriptionSpec<M> {
         map: FrameSharedFn<crate::compositor::CompositorEvent, M>,
     },
     #[cfg(feature = "dbus")]
-    DbusSignal {
-        key: SubscriptionKey,
-        bus: crate::dbus::DbusBus,
-        interface: String,
-        member: String,
-        path: Option<String>,
-        map: FrameSharedFn<crate::dbus::DbusSignalEvent, M>,
-    },
+    DbusSignal(Box<DbusSignalSpec<M>>),
     #[cfg(feature = "dbus")]
     DbusNotifications {
         capabilities: Option<crate::dbus::NotificationCapabilities>,
@@ -260,12 +283,7 @@ pub(crate) enum SubscriptionSpec<M> {
         map: FrameSharedFn<crate::dbus::ColordSnapshot, M>,
     },
     #[cfg(feature = "global-shortcuts")]
-    GlobalShortcuts {
-        key: SubscriptionKey,
-        app_id: String,
-        shortcuts: Vec<crate::dbus::GlobalShortcutDescriptor>,
-        map: FrameSharedFn<crate::dbus::GlobalShortcutEvent, M>,
-    },
+    GlobalShortcuts(Box<GlobalShortcutsSpec<M>>),
     #[cfg(feature = "control-ipc")]
     ControlSignal {
         key: SubscriptionKey,
@@ -300,12 +318,8 @@ impl<M: 'static> Subscription<M> {
     where
         I: IntoIterator<Item = Subscription<M>>,
     {
-        let mut items = FrameVec::new();
-        for sub in subs {
-            items.push(sub);
-        }
         Self {
-            spec: SubscriptionSpec::Batch(items),
+            spec: SubscriptionSpec::Batch(subs.into_iter().collect()),
         }
     }
 
@@ -360,6 +374,55 @@ impl<M: 'static> Subscription<M> {
                             msg: mapper.call(msg),
                         }
                     }
+                    #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
+                    SubscriptionSpec::AudioCapture(spec) => {
+                        let AudioCaptureSpec {
+                            key,
+                            target,
+                            config,
+                            map,
+                        } = *spec;
+                        SubscriptionSpec::AudioCapture(Box::new(AudioCaptureSpec {
+                            key,
+                            target,
+                            config,
+                            map: compose(mapper, map),
+                        }))
+                    }
+                    #[cfg(feature = "dbus")]
+                    SubscriptionSpec::DbusSignal(spec) => {
+                        let DbusSignalSpec {
+                            key,
+                            bus,
+                            interface,
+                            member,
+                            path,
+                            map,
+                        } = *spec;
+                        SubscriptionSpec::DbusSignal(Box::new(DbusSignalSpec {
+                            key,
+                            bus,
+                            interface,
+                            member,
+                            path,
+                            map: compose(mapper, map),
+                        }))
+                    }
+                    #[cfg(feature = "global-shortcuts")]
+                    SubscriptionSpec::GlobalShortcuts(spec) => {
+                        let GlobalShortcutsSpec {
+                            key,
+                            app_id,
+                            shortcuts,
+                            map,
+                        } = *spec;
+                        SubscriptionSpec::GlobalShortcuts(Box::new(GlobalShortcutsSpec {
+                            key,
+                            app_id,
+                            shortcuts,
+                            map: compose(mapper, map),
+                        }))
+                    }
                     $(
                         $(#[$meta])*
                         SubscriptionSpec::$variant { $($field,)* map } => SubscriptionSpec::$variant {
@@ -386,23 +449,22 @@ impl<M: 'static> Subscription<M> {
             SystemPrivacy { key, interval },
             FileWatch { key, paths },
             KeyboardLayout {},
+            #[cfg(feature = "session-lock")]
             SessionLock {},
+            #[cfg(feature = "foreign-toplevel")]
             ForeignToplevel {},
+            #[cfg(feature = "ext-workspace")]
             ExtWorkspace {},
             #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
             AudioSnapshot {},
             #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
             AudioEvent {},
-            #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
-            AudioCapture { key, target, config },
             #[cfg(feature = "hyprland-ipc")]
             HyprlandEvent {},
             #[cfg(feature = "sway-ipc")]
             SwayEvent {},
             #[cfg(any(feature = "hyprland-ipc", feature = "sway-ipc"))]
             CompositorEvent {},
-            #[cfg(feature = "dbus")]
-            DbusSignal { key, bus, interface, member, path },
             #[cfg(feature = "dbus")]
             DbusNotifications { capabilities },
             #[cfg(feature = "dbus")]
@@ -461,8 +523,6 @@ impl<M: 'static> Subscription<M> {
             IdleNotify { key, timeout, input_only },
             #[cfg(feature = "clipboard")]
             Clipboard { key, selection },
-            #[cfg(feature = "global-shortcuts")]
-            GlobalShortcuts { key, app_id, shortcuts },
             #[cfg(feature = "control-ipc")]
             ControlSocket { key, path },
         };
@@ -542,9 +602,9 @@ impl<M: 'static> Deref for Subscriptions<M> {
 
 impl<M: 'static> FromIterator<Subscription<M>> for Subscriptions<M> {
     fn from_iter<T: IntoIterator<Item = Subscription<M>>>(iter: T) -> Self {
-        let mut s = Self::new();
-        s.extend(iter);
-        s
+        Self {
+            items: iter.into_iter().collect(),
+        }
     }
 }
 

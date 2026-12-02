@@ -104,6 +104,7 @@ pub(crate) fn teardown_surface_with_popups<M: Clone + 'static>(
             false
         };
         teardown_surface(rt, wl, target_rk, detach);
+        rt.core.memo_store.invalidate_surface(target_rk.surface_key.0);
         if let Some((on_close, retired)) = rt.core.reconciler.remove_surface(target_rk) {
             rt.core.renderer.drop_canvas_cache_for(&retired);
             if target_rk == rk {
@@ -175,7 +176,7 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
                 && !rt.sub_mgr.foreign_toplevel_subs.is_empty()
                 && wl.foreign_toplevel.is_supported()
             {
-                let snap = wl.foreign_toplevel.snapshot(&wl.output_handles);
+                let snap = wl.foreign_toplevel.snapshot(&wl.output_by_obj);
                 fanout_event(
                     snap,
                     &rt.sub_mgr.foreign_toplevel_subs,
@@ -187,7 +188,7 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
                 && !rt.sub_mgr.ext_workspace_subs.is_empty()
                 && wl.ext_workspace.is_supported()
             {
-                let snap = wl.ext_workspace.snapshot(&wl.output_handles);
+                let snap = wl.ext_workspace.snapshot(&wl.output_by_obj);
                 fanout_event(
                     snap,
                     &rt.sub_mgr.ext_workspace_subs,

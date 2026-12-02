@@ -49,6 +49,13 @@ impl LogicalSize {
     }
 }
 
+impl From<(LogicalPx, LogicalPx)> for LogicalSize {
+    #[inline]
+    fn from((width, height): (LogicalPx, LogicalPx)) -> Self {
+        Self::new(width, height)
+    }
+}
+
 /// Layout dimension specification.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum Length {

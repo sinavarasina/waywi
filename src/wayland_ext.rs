@@ -1,22 +1,38 @@
 //! Cross-compositor Wayland desktop extension types and subscription factories:
-//! - `ext_session_lock_v1` ([`SessionLock`], [`SessionLockEvent`])
-//! - `ext_image_copy_capture_v1` / `zwlr_screencopy_manager_v1` ([`ScreencopyTarget`], [`ScreencopyFrame`])
-//! - `zwlr_foreign_toplevel_management_v1` / `ext_foreign_toplevel_list_v1` ([`ForeignToplevel`], [`ForeignToplevelSnapshot`])
-//! - `ext_workspace_v1` ([`ExtWorkspace`], [`ExtWorkspaceSnapshot`])
-//! - `zwlr_gamma_control_manager_v1` ([`GammaRamp`])
-//! - `wp_color_management_v1` ([`OutputColorInfo`])
+//! - `ext_session_lock_v1` (`session-lock`)
+//! - `ext_image_copy_capture_v1` / `zwlr_screencopy_manager_v1` (`screencopy`)
+//! - `zwlr_foreign_toplevel_management_v1` / `ext_foreign_toplevel_list_v1` (`foreign-toplevel`)
+//! - `ext_workspace_v1` (`ext-workspace`)
+//! - `zwlr_gamma_control_manager_v1` (`gamma-control`)
 
+#[cfg(any(feature = "foreign-toplevel", feature = "ext-workspace"))]
 use bitflags::bitflags;
 
+#[cfg(any(
+    feature = "session-lock",
+    feature = "foreign-toplevel",
+    feature = "ext-workspace"
+))]
 use crate::arena::FrameSharedFn;
-use crate::display::{Output, OutputId};
+#[cfg(feature = "screencopy")]
+use crate::display::Output;
+#[cfg(any(feature = "foreign-toplevel", feature = "ext-workspace"))]
+use crate::display::OutputId;
+#[cfg(feature = "gamma-control")]
 use crate::error::{Result, WaywiError};
+#[cfg(feature = "screencopy")]
 use crate::geometry::Bounds;
+#[cfg(feature = "screencopy")]
 use crate::render::Color;
+#[cfg(any(
+    feature = "session-lock",
+    feature = "foreign-toplevel",
+    feature = "ext-workspace"
+))]
 use crate::subscription::{Subscription, SubscriptionSpec};
-use crate::surface::ColorSpace;
 
 /// Lifecycle events emitted by the Wayland `ext_session_lock_v1` session lock protocol.
+#[cfg(feature = "session-lock")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SessionLockEvent {
     /// The compositor has locked all outputs and is displaying WayWi's lock surfaces.
@@ -27,8 +43,10 @@ pub enum SessionLockEvent {
 }
 
 /// Subscription factory for `ext_session_lock_v1` lock lifecycle events.
+#[cfg(feature = "session-lock")]
 pub struct SessionLock;
 
+#[cfg(feature = "session-lock")]
 impl SessionLock {
     /// Subscribes to [`SessionLockEvent`] notifications (`Locked` / `Finished`).
     ///
@@ -45,6 +63,7 @@ impl SessionLock {
 }
 
 /// Target area requested via [`EffectCtx::capture_screen`](crate::effect::EffectCtx::capture_screen).
+#[cfg(feature = "screencopy")]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScreencopyTarget {
     /// Capture an entire Wayland output.
@@ -59,6 +78,7 @@ pub enum ScreencopyTarget {
 /// Pixels are always normalized to top-to-bottom straight RGBA8 (`4` bytes per pixel,
 /// `stride == width * 4`) regardless of compositor SHM format (`Xrgb8888`, `Argb8888`,
 /// `Xbgr8888`, `Abgr8888`) or `y_invert` flags.
+#[cfg(feature = "screencopy")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreencopyFrame {
     pub width: u32,
@@ -67,6 +87,7 @@ pub struct ScreencopyFrame {
     pub rgba: Vec<u8>,
 }
 
+#[cfg(feature = "screencopy")]
 impl ScreencopyFrame {
     /// Returns `[r, g, b, a]` at pixel coordinate `(x, y)`, or `None` if out of bounds.
     #[must_use]
@@ -96,9 +117,11 @@ impl ScreencopyFrame {
 }
 
 /// Stable runtime handle ID identifying a foreign toplevel window.
+#[cfg(feature = "foreign-toplevel")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ForeignToplevelId(pub u64);
 
+#[cfg(feature = "foreign-toplevel")]
 bitflags! {
     /// State flags reported for a foreign toplevel window (`zwlr_foreign_toplevel_management_v1`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -111,6 +134,7 @@ bitflags! {
 }
 
 /// Snapshot metadata for a single foreign toplevel window.
+#[cfg(feature = "foreign-toplevel")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignToplevelInfo {
     pub id: ForeignToplevelId,
@@ -126,6 +150,7 @@ pub struct ForeignToplevelInfo {
 }
 
 /// Atomic snapshot of all foreign toplevel windows reported by the compositor.
+#[cfg(feature = "foreign-toplevel")]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ForeignToplevelSnapshot {
     pub toplevels: Vec<ForeignToplevelInfo>,
@@ -135,8 +160,10 @@ pub struct ForeignToplevelSnapshot {
 
 /// Subscription factory for cross-compositor foreign toplevel window tracking
 /// (`zwlr_foreign_toplevel_management_v1` preferred, fallback to `ext_foreign_toplevel_list_v1`).
+#[cfg(feature = "foreign-toplevel")]
 pub struct ForeignToplevel;
 
+#[cfg(feature = "foreign-toplevel")]
 impl ForeignToplevel {
     /// Subscribes to atomic [`ForeignToplevelSnapshot`] updates whenever windows open, change
     /// title/app_id/state, or close.
@@ -152,13 +179,16 @@ impl ForeignToplevel {
 }
 
 /// Stable runtime handle ID identifying an `ext_workspace_v1` workspace.
+#[cfg(feature = "ext-workspace")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExtWorkspaceId(pub u64);
 
 /// Stable runtime handle ID identifying an `ext_workspace_v1` workspace group.
+#[cfg(feature = "ext-workspace")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ExtWorkspaceGroupId(pub u64);
 
+#[cfg(feature = "ext-workspace")]
 bitflags! {
     /// State flags for an `ext_workspace_v1` workspace.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -169,6 +199,7 @@ bitflags! {
     }
 }
 
+#[cfg(feature = "ext-workspace")]
 bitflags! {
     /// Allowed mutations advertised by the compositor for an `ext_workspace_v1` workspace.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -181,6 +212,7 @@ bitflags! {
 }
 
 /// Snapshot metadata for one workspace in `ext_workspace_v1`.
+#[cfg(feature = "ext-workspace")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtWorkspaceInfo {
     pub id: ExtWorkspaceId,
@@ -194,6 +226,7 @@ pub struct ExtWorkspaceInfo {
 }
 
 /// Snapshot metadata for one workspace group in `ext_workspace_v1`.
+#[cfg(feature = "ext-workspace")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtWorkspaceGroupInfo {
     pub id: ExtWorkspaceGroupId,
@@ -203,6 +236,7 @@ pub struct ExtWorkspaceGroupInfo {
 }
 
 /// Atomic snapshot of all groups and workspaces committed on `ext_workspace_manager_v1.done`.
+#[cfg(feature = "ext-workspace")]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExtWorkspaceSnapshot {
     pub groups: Vec<ExtWorkspaceGroupInfo>,
@@ -210,8 +244,10 @@ pub struct ExtWorkspaceSnapshot {
 }
 
 /// Subscription factory for the cross-compositor `ext_workspace_v1` protocol.
+#[cfg(feature = "ext-workspace")]
 pub struct ExtWorkspace;
 
+#[cfg(feature = "ext-workspace")]
 impl ExtWorkspace {
     /// Subscribes to atomic [`ExtWorkspaceSnapshot`] updates emitted on `done`.
     pub fn subscribe<M: 'static>(
@@ -226,6 +262,7 @@ impl ExtWorkspace {
 }
 
 /// Hardware RGB gamma lookup table uploaded via `zwlr_gamma_control_manager_v1`.
+#[cfg(feature = "gamma-control")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GammaRamp {
     pub red: Vec<u16>,
@@ -233,6 +270,7 @@ pub struct GammaRamp {
     pub blue: Vec<u16>,
 }
 
+#[cfg(feature = "gamma-control")]
 impl GammaRamp {
     /// Builds a neutral linear identity gamma ramp of `size` entries (`0..=65535`).
     #[must_use]
@@ -306,6 +344,7 @@ impl GammaRamp {
     }
 }
 
+#[cfg(feature = "gamma-control")]
 fn resample_channel(src: &[u16], target: usize) -> Vec<u16> {
     if src.is_empty() {
         return vec![0; target];
@@ -329,6 +368,7 @@ fn resample_channel(src: &[u16], target: usize) -> Vec<u16> {
 
 /// Converts a correlated color temperature in Kelvin (`1000..=25000`) into normalized RGB channel
 /// multipliers (`0.0..=1.0`), calibrated so `6500 K` is neutral `(1.0, 1.0, 1.0)`.
+#[cfg(feature = "gamma-control")]
 #[must_use]
 pub fn kelvin_to_rgb_multipliers(kelvin: u32) -> (f32, f32, f32) {
     let k = kelvin.clamp(1000, 25000);
@@ -357,15 +397,7 @@ pub fn kelvin_to_rgb_multipliers(kelvin: u32) -> (f32, f32, f32) {
     ((r / max_c) as f32, (g / max_c) as f32, (b / max_c) as f32)
 }
 
-/// Color-management metadata reported for a Wayland output (`wp_color_management_v1`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct OutputColorInfo {
-    pub output_id: OutputId,
-    pub hdr_supported: bool,
-    pub preferred_color_space: ColorSpace,
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "gamma-control"))]
 mod tests {
     use super::*;
 

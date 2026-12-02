@@ -1,15 +1,20 @@
 //! Tile-level command rasterizer for [`SoftwareRenderer`].
 
+use std::collections::HashMap;
+
 use crate::asset::AssetCache;
+#[cfg(any(feature = "renderer-software", feature = "text"))]
+use crate::geometry::{Bounds, LogicalPx};
 use crate::geometry::{LogicalSize, ScaleFactor};
 use crate::image::{ImageFilter, ImageFit};
+use crate::input::NodeId;
 use crate::render::canvas::Painter;
 use crate::render::retained::{DrawCommand, PaintPayload};
 use crate::render::software::bitmap::draw_bitmap_region;
 use crate::render::software::fast_path::{BlitSource, PixelTarget, fast_fill_rect_rgba};
 #[cfg(feature = "renderer-software")]
 use crate::render::software::path::{
-    build_clip_mask, build_rounded_rect_path, build_skia_fill_paint, draw_skia_box_shadow,
+    build_rounded_rect_path, build_skia_fill_paint, draw_skia_box_shadow,
 };
 use crate::render::software::{CachedCanvasPixmap, SoftwareRenderer};
 use crate::render::style::Fill;
@@ -21,9 +26,13 @@ pub(super) struct TileTarget<'a> {
     pub(super) pixels: PixelTarget<'a>,
     pub(super) origin_x: i32,
     pub(super) origin_y: i32,
+    #[cfg(feature = "renderer-software")]
+    pub(super) clip_mask: Option<&'a tiny_skia::Mask>,
+    pub(super) has_non_rect_clip: bool,
 }
 
 impl SoftwareRenderer {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_command_into_tile(
         &mut self,
         tile: &mut TileTarget<'_>,
@@ -32,6 +41,7 @@ impl SoftwareRenderer {
         cmd: &DrawCommand,
         assets: &AssetCache,
         frame_seq: u64,
+        frame_uncached_canvases: &HashMap<NodeId, (u32, u32, Vec<u8>)>,
     ) {
         let scale_f = scale.as_f32();
         let axis_aligned = cmd.affine.is_axis_aligned_unscaled();
@@ -45,6 +55,7 @@ impl SoftwareRenderer {
             } => {
                 if let Fill::Solid(solid) = fill
                     && axis_aligned
+                    && !tile.has_non_rect_clip
                     && corner_radius.is_zero()
                     && border.is_none()
                     && shadow.is_none()
@@ -70,12 +81,7 @@ impl SoftwareRenderer {
                             cmd.affine.tx * scale_f - tile.origin_x as f32,
                             cmd.affine.ty * scale_f - tile.origin_y as f32,
                         );
-                        let mask = build_clip_mask(
-                            tile.pixels.width,
-                            tile.pixels.height,
-                            tile.pixels.clip,
-                        );
-                        let mask_ref = mask.as_ref();
+                        let mask_ref = tile.clip_mask;
 
                         if let Some(sh) = shadow
                             && sh.is_visible()
@@ -101,20 +107,30 @@ impl SoftwareRenderer {
                         } else {
                             None
                         };
-                        if (fill_paint.is_some() || stroke_border.is_some())
+                        if let Some(paint) = fill_paint
                             && let Some(path) =
                                 build_rounded_rect_path(cmd.local_rect, *corner_radius, scale_f)
                         {
-                            if let Some(paint) = fill_paint {
-                                pixmap.fill_path(
-                                    &path,
-                                    &paint,
-                                    tiny_skia::FillRule::Winding,
-                                    skia_transform,
-                                    mask_ref,
-                                );
-                            }
-                            if let Some((bw, eff_b)) = stroke_border {
+                            pixmap.fill_path(
+                                &path,
+                                &paint,
+                                tiny_skia::FillRule::Winding,
+                                skia_transform,
+                                mask_ref,
+                            );
+                        }
+                        if let Some((bw, eff_b)) = stroke_border {
+                            // Inset stroke centerline by `bw * 0.5` to match GPU backend border bounds.
+                            let half = bw * 0.5;
+                            let inset = Bounds::new(
+                                LogicalPx(cmd.local_rect.x.0 + half),
+                                LogicalPx(cmd.local_rect.y.0 + half),
+                                LogicalPx((cmd.local_rect.width.0 - bw).max(0.0)),
+                                LogicalPx((cmd.local_rect.height.0 - bw).max(0.0)),
+                            );
+                            if let Some(border_path) =
+                                build_rounded_rect_path(inset, *corner_radius, scale_f)
+                            {
                                 let mut paint = tiny_skia::Paint::default();
                                 paint.set_color_rgba8(eff_b.r, eff_b.g, eff_b.b, eff_b.a);
                                 paint.anti_alias = true;
@@ -123,7 +139,7 @@ impl SoftwareRenderer {
                                     ..Default::default()
                                 };
                                 pixmap.stroke_path(
-                                    &path,
+                                    &border_path,
                                     &paint,
                                     &stroke,
                                     skia_transform,
@@ -236,6 +252,25 @@ impl SoftwareRenderer {
                 let needed = (px_w as usize) * (px_h as usize) * 4;
 
                 let Some(cache_key) = *cache_key else {
+                    if let Some((pre_w, pre_h, pre_pixels)) =
+                        frame_uncached_canvases.get(&cmd.node_id)
+                    {
+                        draw_bitmap_region(
+                            tile,
+                            scale_f,
+                            cmd,
+                            &BlitSource {
+                                pixels: pre_pixels,
+                                full_w: *pre_w,
+                                full_h: *pre_h,
+                                src_rect: (0, 0, *pre_w, *pre_h),
+                            },
+                            ImageFit::Fill,
+                            ImageFilter::Bilinear,
+                            &mut self.scratch_sprite_cell,
+                        );
+                        return;
+                    }
                     let mut scratch = std::mem::take(&mut self.scratch_canvas);
                     scratch.resize(needed, 0);
                     scratch[..needed].fill(0);

@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::error::Result;
-use crate::system::sysfs::read_sysfs_u64;
+use crate::system::sysfs::{read_sysfs_stack, read_sysfs_u64};
 
 /// Charging/discharging status reported by `/sys/class/power_supply`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -45,13 +45,12 @@ pub fn read_batteries_from(base: &Path) -> Result<Vec<BatteryInfo>> {
         if !dir.is_dir() {
             continue;
         }
-        let supply_type = std::fs::read_to_string(dir.join("type")).unwrap_or_default();
-        if supply_type.trim() != "Battery" {
+        let mut buf = [0u8; 64];
+        if read_sysfs_stack(&dir.join("type"), &mut buf) != Some("Battery") {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        let status_str = std::fs::read_to_string(dir.join("status")).unwrap_or_default();
-        let status = match status_str.trim() {
+        let status = match read_sysfs_stack(&dir.join("status"), &mut buf).unwrap_or("") {
             "Charging" => PowerStatus::Charging,
             "Discharging" => PowerStatus::Discharging,
             "Full" => PowerStatus::Full,

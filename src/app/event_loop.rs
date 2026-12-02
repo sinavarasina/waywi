@@ -182,27 +182,18 @@ impl<M: Clone + 'static> LoopRuntime<M> {
                 flush_wayland = true;
             }
         }
+        #[cfg(feature = "screencopy")]
         for (target, overlay_cursor, cb) in post.screencopy_requests {
-            #[cfg(feature = "screencopy")]
-            {
-                let req_id = self.next_screencopy_req_id;
-                self.next_screencopy_req_id = self.next_screencopy_req_id.wrapping_add(1).max(1);
-                match wl.start_screencopy(&self.qh, req_id, &target, overlay_cursor) {
-                    Ok(()) => {
-                        self.pending_screencopy_callbacks.insert(req_id, cb);
-                        flush_wayland = true;
-                    }
-                    Err(err) => {
-                        self.inbox.borrow_mut().messages.push_back(cb(Err(err)));
-                    }
+            let req_id = self.next_screencopy_req_id;
+            self.next_screencopy_req_id = self.next_screencopy_req_id.wrapping_add(1).max(1);
+            match wl.start_screencopy(&self.qh, req_id, &target, overlay_cursor) {
+                Ok(()) => {
+                    self.pending_screencopy_callbacks.insert(req_id, cb);
+                    flush_wayland = true;
                 }
-            }
-            #[cfg(not(feature = "screencopy"))]
-            {
-                let _ = (target, overlay_cursor);
-                self.inbox.borrow_mut().messages.push_back(cb(Err(
-                    WaywiError::UnsupportedCapability(Capability::Screencopy),
-                )));
+                Err(err) => {
+                    self.inbox.borrow_mut().messages.push_back(cb(Err(err)));
+                }
             }
         }
         #[cfg(feature = "foreign-toplevel")]
@@ -280,6 +271,9 @@ pub(crate) fn run_event_loop<A: Application>(app_cfg: App, conn: Connection) -> 
     let mut state = rt.run_effect(&mut wl, |ctx| A::init(ctx))?;
 
     if rt.core.quit_requested {
+        wl.dnd.cleanup();
+        #[cfg(feature = "clipboard")]
+        wl.clipboard.cleanup();
         rt.sub_mgr.cleanup(&rt.loop_handle);
         rt.core.system.stop_idle_workers();
         return Ok(());

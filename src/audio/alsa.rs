@@ -1,12 +1,11 @@
 //! ALSA (`alsa` crate) mixer backend implementation.
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::net::UnixStream;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use alsa::mixer::{Mixer, Selem, SelemChannelId, SelemId};
 use alsa::poll::{Descriptors, poll, pollfd};
@@ -48,7 +47,7 @@ const ORDERED_ALSA_CHANNELS: &[(SelemChannelId, AudioChannelPosition)] = &[
 
 struct AlsaCommandSender {
     tx: mpsc::Sender<AudioCommand>,
-    wake_tx: Mutex<UnixStream>,
+    wake_fd: Arc<OwnedFd>,
 }
 
 impl AudioCommandSender for AlsaCommandSender {
@@ -56,9 +55,15 @@ impl AudioCommandSender for AlsaCommandSender {
         self.tx
             .send(cmd)
             .map_err(|_| WaywiError::AudioError("alsa worker channel disconnected".into()))?;
-        if let Ok(mut sock) = self.wake_tx.lock() {
-            let _ = sock.write_all(&[1]);
-        }
+        let one: u64 = 1;
+        // SAFETY: writing 8 bytes to a valid non-blocking eventfd wakes the ALSA poll loop.
+        let _ = unsafe {
+            libc::write(
+                self.wake_fd.as_raw_fd(),
+                (&one as *const u64).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
         Ok(())
     }
 }
@@ -72,23 +77,22 @@ impl AudioBackend for AlsaBackend {
         shared: Arc<Mutex<SharedAudioState>>,
         stop_flag: Arc<AtomicBool>,
     ) -> Option<(Box<dyn AudioCommandSender>, JoinHandle<()>)> {
-        let (wake_tx, wake_rx) = UnixStream::pair().ok()?;
-        let _ = wake_tx.set_nonblocking(true);
-        let _ = wake_rx.set_nonblocking(true);
+        // SAFETY: `eventfd` creates a standalone non-blocking CLOEXEC kernel descriptor.
+        let raw_fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if raw_fd < 0 {
+            return None;
+        }
+        // SAFETY: `raw_fd` is a freshly created valid file descriptor owned here.
+        let wake_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+        let worker_wake = Arc::clone(&wake_fd);
 
         let (tx, rx) = mpsc::channel::<AudioCommand>();
         let join = thread::Builder::new()
             .name("waywi-alsa".into())
-            .spawn(move || run_alsa_worker(shared, stop_flag, rx, wake_rx))
+            .spawn(move || run_alsa_worker(shared, stop_flag, rx, worker_wake))
             .ok()?;
 
-        Some((
-            Box::new(AlsaCommandSender {
-                tx,
-                wake_tx: Mutex::new(wake_tx),
-            }),
-            join,
-        ))
+        Some((Box::new(AlsaCommandSender { tx, wake_fd }), join))
     }
 }
 
@@ -101,139 +105,102 @@ fn open_default_mixer() -> Option<(String, Mixer)> {
     None
 }
 
+fn drain_eventfd(fd: &OwnedFd) {
+    let mut val = 0u64;
+    // SAFETY: reading 8 bytes from a valid non-blocking eventfd drains accumulated wakeups.
+    let _ = unsafe {
+        libc::read(
+            fd.as_raw_fd(),
+            (&mut val as *mut u64).cast::<libc::c_void>(),
+            std::mem::size_of::<u64>(),
+        )
+    };
+}
+
 fn run_alsa_worker(
     shared: Arc<Mutex<SharedAudioState>>,
     stop_flag: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<AudioCommand>,
-    mut wake_rx: UnixStream,
+    wake_fd: Arc<OwnedFd>,
 ) {
-    let Some((card_name, mixer)) = open_default_mixer() else {
-        return;
-    };
-
-    if let Ok(mut guard) = shared.lock() {
-        guard.connected = true;
-        guard.push_event(AudioEvent::BackendReconnected);
-    }
-
-    let mut selected_output = pick_initial_selem(&mixer, AudioDirection::Output);
-    let mut selected_input = pick_initial_selem(&mixer, AudioDirection::Input);
+    let mut ever_connected = false;
+    let mut backoff = Duration::from_millis(500);
     let mut templates: HashMap<(AudioDirection, String), Vec<f32>> = HashMap::new();
     let mut last_snapshot: Option<Arc<AudioSnapshot>> = None;
 
-    let initial = read_alsa_snapshot(
-        &mixer,
-        &card_name,
-        selected_output.as_deref(),
-        selected_input.as_deref(),
-    );
-    record_nonzero_templates(&initial, &mut templates);
-    update_snapshot(&shared, &mut last_snapshot, initial);
-
     while !stop_flag.load(Ordering::Acquire) {
-        let mut fds = mixer.get().unwrap_or_default();
-        fds.push(pollfd {
-            fd: wake_rx.as_raw_fd(),
-            events: alsa::poll::Flags::IN.bits(),
-            revents: 0,
-        });
+        let Some((card_name, mixer)) = open_default_mixer() else {
+            let deadline = std::time::Instant::now() + backoff;
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+            while !stop_flag.load(Ordering::Acquire) {
+                let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                    break;
+                };
+                match cmd_rx.recv_timeout(rem) {
+                    Ok(AudioCommand::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Ok(_) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                }
+            }
+            continue;
+        };
+        backoff = Duration::from_millis(500);
 
-        if poll(&mut fds, -1).is_err() {
-            break;
+        if let Ok(mut guard) = shared.lock() {
+            guard.connected = true;
+            if ever_connected {
+                guard.push_event(AudioEvent::BackendReconnected);
+            }
+            ever_connected = true;
         }
 
-        // Drain wakeup pipe bytes.
-        let mut buf = [0_u8; 64];
-        while wake_rx.read(&mut buf).unwrap_or(0) > 0 {}
+        let mut selected_output = pick_initial_selem(&mixer, AudioDirection::Output);
+        let mut selected_input = pick_initial_selem(&mixer, AudioDirection::Input);
 
-        let _ = mixer.handle_events();
+        let initial = read_alsa_snapshot(
+            &mixer,
+            &card_name,
+            selected_output.as_deref(),
+            selected_input.as_deref(),
+        );
+        record_nonzero_templates(&initial, &mut templates);
+        update_snapshot(&shared, &mut last_snapshot, initial);
 
         let mut shutdown = false;
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                AudioCommand::Shutdown => {
-                    shutdown = true;
-                    break;
+        while !stop_flag.load(Ordering::Acquire) {
+            let mut fds = mixer.get().unwrap_or_default();
+            fds.push(pollfd {
+                fd: wake_fd.as_raw_fd(),
+                events: alsa::poll::Flags::IN.bits(),
+                revents: 0,
+            });
+
+            if let Err(err) = poll(&mut fds, -1) {
+                if err.errno() == libc::EINTR {
+                    continue;
                 }
-                AudioCommand::SetDefaultDevice(dir, id) => {
-                    let devices = list_selems(&mixer, &card_name, dir);
-                    if let Some(dev) = devices.into_iter().find(|d| d.id == id) {
-                        match dir {
-                            AudioDirection::Output => selected_output = Some(dev.name),
-                            AudioDirection::Input => selected_input = Some(dev.name),
+                break;
+            }
+
+            drain_eventfd(&wake_fd);
+            let _ = mixer.handle_events();
+
+            while let Ok(cmd) = cmd_rx.try_recv() {
+                match cmd {
+                    AudioCommand::Shutdown => {
+                        shutdown = true;
+                        break;
+                    }
+                    AudioCommand::SetDefaultDevice(dir, id) => {
+                        let devices = list_selems(&mixer, &card_name, dir);
+                        if let Some(dev) = devices.into_iter().find(|d| d.id == id) {
+                            match dir {
+                                AudioDirection::Output => selected_output = Some(dev.name),
+                                AudioDirection::Input => selected_input = Some(dev.name),
+                            }
                         }
                     }
-                }
-                AudioCommand::SetVolume(target, linear) => {
-                    with_target_selem(
-                        &mixer,
-                        &card_name,
-                        target,
-                        selected_output.as_deref(),
-                        selected_input.as_deref(),
-                        &mut templates,
-                        |selem, dir, tpl| {
-                            if has_volume(selem, dir) {
-                                let vol = read_volume(selem, dir);
-                                let scaled = scale_linear_channels(
-                                    &vol.channels,
-                                    tpl,
-                                    vol.channels.len().max(1),
-                                    linear.clamp(0.0, 1.0),
-                                );
-                                write_channels(selem, dir, &scaled, tpl);
-                            }
-                        },
-                    );
-                }
-                AudioCommand::AdjustVolume(target, delta) => {
-                    with_target_selem(
-                        &mixer,
-                        &card_name,
-                        target,
-                        selected_output.as_deref(),
-                        selected_input.as_deref(),
-                        &mut templates,
-                        |selem, dir, tpl| {
-                            if has_volume(selem, dir) {
-                                let vol = read_volume(selem, dir);
-                                let next_linear = (vol.linear + delta).clamp(0.0, 1.0);
-                                let scaled = scale_linear_channels(
-                                    &vol.channels,
-                                    tpl,
-                                    vol.channels.len().max(1),
-                                    next_linear,
-                                );
-                                write_channels(selem, dir, &scaled, tpl);
-                            }
-                        },
-                    );
-                }
-                AudioCommand::SetBalance(target, balance) => {
-                    with_target_selem(
-                        &mixer,
-                        &card_name,
-                        target,
-                        selected_output.as_deref(),
-                        selected_input.as_deref(),
-                        &mut templates,
-                        |selem, dir, tpl| {
-                            if has_volume(selem, dir) {
-                                let vol = read_volume(selem, dir);
-                                let balanced = apply_linear_balance_with_map(
-                                    &vol.channels,
-                                    &vol.channel_map,
-                                    vol.channels.len().max(1),
-                                    vol.linear,
-                                    balance,
-                                );
-                                write_channels(selem, dir, &balanced, tpl);
-                            }
-                        },
-                    );
-                }
-                AudioCommand::SetChannelVolumes(target, channels) => {
-                    if let Some(clean) = sanitize_linear_channels(&channels) {
+                    AudioCommand::SetVolume(target, linear) => {
                         with_target_selem(
                             &mixer,
                             &card_name,
@@ -243,68 +210,141 @@ fn run_alsa_worker(
                             &mut templates,
                             |selem, dir, tpl| {
                                 if has_volume(selem, dir) {
-                                    write_channels(selem, dir, &clean, tpl);
+                                    let vol = read_volume(selem, dir);
+                                    let scaled = scale_linear_channels(
+                                        &vol.channels,
+                                        tpl,
+                                        vol.channels.len().max(1),
+                                        linear.clamp(0.0, 1.0),
+                                    );
+                                    write_channels(selem, dir, &scaled, tpl);
                                 }
                             },
                         );
                     }
+                    AudioCommand::AdjustVolume(target, delta) => {
+                        with_target_selem(
+                            &mixer,
+                            &card_name,
+                            target,
+                            selected_output.as_deref(),
+                            selected_input.as_deref(),
+                            &mut templates,
+                            |selem, dir, tpl| {
+                                if has_volume(selem, dir) {
+                                    let vol = read_volume(selem, dir);
+                                    let next_linear = (vol.linear + delta).clamp(0.0, 1.0);
+                                    let scaled = scale_linear_channels(
+                                        &vol.channels,
+                                        tpl,
+                                        vol.channels.len().max(1),
+                                        next_linear,
+                                    );
+                                    write_channels(selem, dir, &scaled, tpl);
+                                }
+                            },
+                        );
+                    }
+                    AudioCommand::SetBalance(target, balance) => {
+                        with_target_selem(
+                            &mixer,
+                            &card_name,
+                            target,
+                            selected_output.as_deref(),
+                            selected_input.as_deref(),
+                            &mut templates,
+                            |selem, dir, tpl| {
+                                if has_volume(selem, dir) {
+                                    let vol = read_volume(selem, dir);
+                                    let balanced = apply_linear_balance_with_map(
+                                        &vol.channels,
+                                        &vol.channel_map,
+                                        vol.channels.len().max(1),
+                                        vol.linear,
+                                        balance,
+                                    );
+                                    write_channels(selem, dir, &balanced, tpl);
+                                }
+                            },
+                        );
+                    }
+                    AudioCommand::SetChannelVolumes(target, channels) => {
+                        if let Some(clean) = sanitize_linear_channels(&channels) {
+                            with_target_selem(
+                                &mixer,
+                                &card_name,
+                                target,
+                                selected_output.as_deref(),
+                                selected_input.as_deref(),
+                                &mut templates,
+                                |selem, dir, tpl| {
+                                    if has_volume(selem, dir) {
+                                        write_channels(selem, dir, &clean, tpl);
+                                    }
+                                },
+                            );
+                        }
+                    }
+                    AudioCommand::SetMute(target, muted) => {
+                        with_target_selem(
+                            &mixer,
+                            &card_name,
+                            target,
+                            selected_output.as_deref(),
+                            selected_input.as_deref(),
+                            &mut templates,
+                            |selem, dir, _| {
+                                if has_switch(selem, dir) {
+                                    set_switch_all(selem, dir, if muted { 0 } else { 1 });
+                                }
+                            },
+                        );
+                    }
+                    AudioCommand::ToggleMute(target) => {
+                        with_target_selem(
+                            &mixer,
+                            &card_name,
+                            target,
+                            selected_output.as_deref(),
+                            selected_input.as_deref(),
+                            &mut templates,
+                            |selem, dir, _| {
+                                if has_switch(selem, dir) {
+                                    let ch = primary_channel(selem, dir);
+                                    let cur = get_switch(selem, dir, ch).unwrap_or(1);
+                                    set_switch_all(selem, dir, if cur == 0 { 1 } else { 0 });
+                                }
+                            },
+                        );
+                    }
+                    AudioCommand::MoveStream(..)
+                    | AudioCommand::SetPort(..)
+                    | AudioCommand::SetCardProfile(..) => {}
                 }
-                AudioCommand::SetMute(target, muted) => {
-                    with_target_selem(
-                        &mixer,
-                        &card_name,
-                        target,
-                        selected_output.as_deref(),
-                        selected_input.as_deref(),
-                        &mut templates,
-                        |selem, dir, _| {
-                            if has_switch(selem, dir) {
-                                set_switch_all(selem, dir, if muted { 0 } else { 1 });
-                            }
-                        },
-                    );
-                }
-                AudioCommand::ToggleMute(target) => {
-                    with_target_selem(
-                        &mixer,
-                        &card_name,
-                        target,
-                        selected_output.as_deref(),
-                        selected_input.as_deref(),
-                        &mut templates,
-                        |selem, dir, _| {
-                            if has_switch(selem, dir) {
-                                let ch = primary_channel(selem, dir);
-                                let cur = get_switch(selem, dir, ch).unwrap_or(1);
-                                set_switch_all(selem, dir, if cur == 0 { 1 } else { 0 });
-                            }
-                        },
-                    );
-                }
-                AudioCommand::MoveStream(..)
-                | AudioCommand::SetPort(..)
-                | AudioCommand::SetCardProfile(..) => {}
             }
+            if shutdown {
+                break;
+            }
+
+            let snap = read_alsa_snapshot(
+                &mixer,
+                &card_name,
+                selected_output.as_deref(),
+                selected_input.as_deref(),
+            );
+            record_nonzero_templates(&snap, &mut templates);
+            update_snapshot(&shared, &mut last_snapshot, snap);
         }
-        if shutdown {
+
+        if shutdown || stop_flag.load(Ordering::Acquire) {
             break;
         }
-
-        let snap = read_alsa_snapshot(
-            &mixer,
-            &card_name,
-            selected_output.as_deref(),
-            selected_input.as_deref(),
-        );
-        record_nonzero_templates(&snap, &mut templates);
-        update_snapshot(&shared, &mut last_snapshot, snap);
-    }
-
-    if !stop_flag.load(Ordering::Acquire)
-        && let Ok(mut guard) = shared.lock()
-    {
-        guard.connected = false;
-        guard.push_event(AudioEvent::BackendDisconnected);
+        if let Ok(mut guard) = shared.lock()
+            && guard.connected
+        {
+            guard.connected = false;
+            guard.push_event(AudioEvent::BackendDisconnected);
+        }
     }
 }
 

@@ -147,6 +147,20 @@ impl WaylandGammaControlState {
         true
     }
 
+    pub(crate) fn prune_outputs(&mut self, live: &HashMap<OutputId, wl_output::WlOutput>) {
+        let stale: Vec<OutputId> = self
+            .controls
+            .keys()
+            .filter(|id| !live.contains_key(id))
+            .copied()
+            .collect();
+        for id in stale {
+            if let Some(entry) = self.controls.remove(&id) {
+                entry.control.destroy();
+            }
+        }
+    }
+
     pub(crate) fn clear_all(&mut self) {
         for (_, entry) in self.controls.drain() {
             entry.control.destroy();

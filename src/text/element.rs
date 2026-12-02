@@ -12,7 +12,7 @@ use super::shared_str::SharedStr;
 pub struct Text<M = ()> {
     pub(crate) common: CommonProps<M>,
     pub(crate) content: SharedStr,
-    pub(crate) spans: Option<Box<[TextSpan]>>,
+    pub(crate) spans: Option<Vec<TextSpan>>,
     pub(crate) font_size: LogicalPx,
     pub(crate) line_height_multiplier: f32,
     pub(crate) color: Color,
@@ -53,7 +53,7 @@ impl<M: 'static> Text<M> {
         }
         Self {
             content: SharedStr::from(combined),
-            spans: (!vec.is_empty()).then(|| vec.into_boxed_slice()),
+            spans: (!vec.is_empty()).then_some(vec),
             ..Self::new(SharedStr::EMPTY)
         }
     }
@@ -62,22 +62,18 @@ impl<M: 'static> Text<M> {
     /// if needed.
     pub fn span(mut self, span: impl Into<TextSpan>) -> Self {
         let span = span.into();
-        let mut vec = match self.spans.take() {
-            Some(existing) => existing.into_vec(),
-            None => {
-                if self.content.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![TextSpan::new(self.content.clone())]
-                }
+        let vec = self.spans.get_or_insert_with(|| {
+            if self.content.is_empty() {
+                Vec::new()
+            } else {
+                vec![TextSpan::new(self.content.clone())]
             }
-        };
+        });
         let mut combined = String::with_capacity(self.content.len() + span.text.len());
         combined.push_str(self.content.as_str());
         combined.push_str(span.text.as_str());
         vec.push(span);
         self.content = SharedStr::from(combined);
-        self.spans = Some(vec.into_boxed_slice());
         self
     }
 

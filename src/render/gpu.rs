@@ -6,12 +6,12 @@ pub(crate) mod textures;
 
 use wayland_client::Connection;
 
-use crate::app::GpuMemoryPolicy;
 use crate::asset::AssetId;
+use crate::display::RetainedSurfaceKey;
 use crate::error::{Result, WaywiError};
 use crate::geometry::BufferPx;
 use crate::input::NodeId;
-use crate::reconcile::RetainedSurfaceKey;
+use crate::memory::GpuMemoryPolicy;
 use crate::render::backend::{FrameScene, WaylandPresentOutcome, WaylandPresentTarget};
 #[cfg(feature = "text")]
 use crate::text::TextEngine;

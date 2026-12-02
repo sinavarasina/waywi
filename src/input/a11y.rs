@@ -1,3 +1,6 @@
+//! Accessibility metadata types shared across `input`, `surface`, `render`, and `reconcile`
+//! without depending upward on the AT-SPI2 / AccessKit bridge in `crate::accessibility`.
+
 use crate::text::SharedStr;
 
 /// Semantic role advertised to AT-SPI2 screen readers and accessibility tools.

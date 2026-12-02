@@ -18,7 +18,7 @@ use crate::error::{Result, WaywiError};
 
 use super::sound::{
     DEFAULT_SOUND_CACHE_BYTES, MAX_SOUND_FILE_BYTES, SoundAsset, SoundAssetStore, SoundCacheKey,
-    SoundData, SoundPlay, SoundPreset, SoundSource, resolve_sound_theme_path,
+    SoundData, SoundPlay, SoundPreset, SoundSource,
 };
 
 #[cfg(any(
@@ -122,7 +122,20 @@ impl AudioPlayer {
     /// Canonicalizes, reads, hashes file bytes for content deduplication, decodes, and caches a
     /// sound file from disk (bounded to 16 MiB).
     pub fn load_file(&self, path: impl AsRef<Path>) -> Result<SoundAsset> {
-        let canonical = fs::canonicalize(path.as_ref())?;
+        let path_ref = path.as_ref();
+        {
+            let mut store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = store.get_by_path(path_ref) {
+                return Ok(existing);
+            }
+        }
+        let canonical = fs::canonicalize(path_ref)?;
+        if canonical != path_ref {
+            let mut store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = store.get_by_path(&canonical) {
+                return Ok(existing);
+            }
+        }
         let meta = fs::metadata(&canonical)?;
         if meta.len() > MAX_SOUND_FILE_BYTES {
             return Err(WaywiError::AudioError(format!(
@@ -136,6 +149,7 @@ impl AudioPlayer {
         {
             let mut store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = store.get_by_key(key) {
+                store.register_path(canonical, existing.id);
                 return Ok(existing);
             }
         }
@@ -145,11 +159,13 @@ impl AudioPlayer {
             .map(str::to_owned);
         let data = SoundData::from_vec_with_hint(bytes, hint.as_deref())?;
         let source = SoundSource::File {
-            path: canonical,
+            path: canonical.clone(),
             ext_hint: hint,
         };
         let mut store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(store.insert_sound_data(key, source, &data))
+        let asset = store.insert_sound_data(key, source, &data);
+        store.register_path(canonical, asset.id);
+        Ok(asset)
     }
 
     /// Decodes and caches an in-memory audio buffer (`WAV` always; `OGG`/`MP3`/`FLAC` with
@@ -170,7 +186,11 @@ impl AudioPlayer {
 
     /// Resolves and caches a freedesktop XDG Sound Theme event sound (e.g. `"message-new-instant"`).
     pub fn load_system_sound(&self, name: &str) -> Result<SoundAsset> {
-        let path = resolve_sound_theme_path(name, None).ok_or_else(|| {
+        let path = {
+            let mut store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+            store.resolve_theme_cached(name)
+        }
+        .ok_or_else(|| {
             WaywiError::AudioError(format!(
                 "system sound `{name}` not found in XDG sound themes"
             ))
@@ -923,34 +943,74 @@ fn run_pulse_playback(
         let _ = init_tx.send(false);
         return;
     };
+    let wake = Arc::new((Mutex::new(false), Condvar::new()));
+    let wake_cb = Arc::clone(&wake);
+    ctx.set_state_callback(Some(Box::new(move || {
+        if let Ok(mut g) = wake_cb.0.lock() {
+            *g = true;
+        }
+        wake_cb.1.notify_all();
+    })));
     if ctx
         .connect(None, pa::context::FlagSet::NOFLAGS, None)
         .is_err()
         || ml.start().is_err()
     {
+        ctx.set_state_callback(None);
         let _ = init_tx.send(false);
         return;
     }
 
-    ml.lock();
-    while !stop.load(Ordering::Acquire) {
-        match ctx.get_state() {
+    let connect_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            ml.lock();
+            ctx.set_state_callback(None);
+            ctx.disconnect();
+            ml.unlock();
+            ml.stop();
+            let _ = init_tx.send(false);
+            return;
+        }
+        ml.lock();
+        let st = ctx.get_state();
+        ml.unlock();
+        match st {
             pa::context::State::Ready => break,
             pa::context::State::Failed | pa::context::State::Terminated => {
+                ml.lock();
+                ctx.set_state_callback(None);
+                ctx.disconnect();
                 ml.unlock();
                 ml.stop();
                 let _ = init_tx.send(false);
                 return;
             }
-            _ => ml.wait(),
+            _ => {
+                let Some(rem) = connect_deadline.checked_duration_since(std::time::Instant::now())
+                else {
+                    ml.lock();
+                    ctx.set_state_callback(None);
+                    ctx.disconnect();
+                    ml.unlock();
+                    ml.stop();
+                    let _ = init_tx.send(false);
+                    return;
+                };
+                let mut g = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                if !*g && !stop.load(Ordering::Acquire) {
+                    let (next_g, _) = wake
+                        .1
+                        .wait_timeout(g, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    g = next_g;
+                }
+                *g = false;
+            }
         }
     }
-    if stop.load(Ordering::Acquire) {
-        ml.unlock();
-        ml.stop();
-        let _ = init_tx.send(false);
-        return;
-    }
+    ml.lock();
+    ctx.set_state_callback(None);
 
     let spec = Spec {
         format: Format::F32le,

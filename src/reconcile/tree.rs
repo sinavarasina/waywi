@@ -2,6 +2,7 @@ pub(crate) mod node;
 
 use std::collections::HashMap;
 
+use crate::arena::FrameVec;
 use crate::asset::AssetCache;
 use crate::geometry::{
     Affine2D, Bounds, Edges, Length, LogicalPx, LogicalSize, Position, ScaleFactor,
@@ -12,7 +13,7 @@ use crate::render::{Align, Element, ElementKind, Justify, RenderBackend, Retaine
 use super::animation::collect_subtree_animation_state;
 use super::diff::Reconciler;
 use super::layout::{
-    LayoutFlow, element_kind_tag, measure_element_intrinsic, resolve_clamped_length,
+    IntrinsicCache, LayoutFlow, element_kind_tag, measure_element_intrinsic, resolve_clamped_length,
 };
 
 #[derive(Clone, Copy)]
@@ -65,12 +66,13 @@ pub(super) struct TreePass<'a, R: RenderBackend> {
     pub(super) retired_ids: &'a mut Vec<NodeId>,
     pub(super) anim_deadline: &'a mut Option<std::time::Instant>,
     pub(super) has_active_transitions: &'a mut bool,
+    pub(super) intrinsic_cache: &'a mut IntrinsicCache,
 }
 
 impl<M: Clone + 'static> Reconciler<M> {
     pub(super) fn reconcile_children_positioned<R: RenderBackend>(
         &mut self,
-        declared: impl IntoIterator<Item = Element<M>>,
+        declared: FrameVec<Element<M>>,
         mut prev_nodes: Vec<RetainedNode<M>>,
         parent: ParentScope,
         flow: FlowLayout,
@@ -95,14 +97,14 @@ impl<M: Clone + 'static> Reconciler<M> {
         );
         let child_scope = ParentScope::new(inner_rect, parent.affine, parent.clip_rect);
 
-        let declared_vec: Vec<Element<M>> = declared.into_iter().collect();
         let needs_two_pass = flow.flow != LayoutFlow::Stack
             && (flow.justify != Justify::Start
-                || declared_vec
+                || declared
                     .iter()
                     .any(|el| el.common().is_some_and(|c| c.flex > 0.0)));
 
         let mut main_overrides: Vec<Option<LogicalPx>> = Vec::new();
+        let mut cached_intrinsics: Vec<Option<LogicalSize>> = Vec::new();
         let mut cursor_main = LogicalPx::ZERO;
         let mut effective_flow = flow;
 
@@ -113,15 +115,14 @@ impl<M: Clone + 'static> Reconciler<M> {
             } else {
                 inner_rect.height
             };
-            main_overrides.resize(declared_vec.len(), None);
-            let mut base_mains = vec![LogicalPx::ZERO; declared_vec.len()];
-            let mut is_flow_item = vec![false; declared_vec.len()];
-            let mut flex_weights = vec![0.0_f32; declared_vec.len()];
+            main_overrides.resize(declared.len(), None);
+            cached_intrinsics.resize(declared.len(), None);
+            let mut flex_weights = vec![0.0_f32; declared.len()];
             let mut total_fixed = LogicalPx::ZERO;
             let mut total_flex = 0.0_f32;
             let mut flow_count = 0usize;
 
-            for (i, el) in declared_vec.iter().enumerate() {
+            for (i, el) in declared.iter().enumerate() {
                 if let ElementKind::MemoHit { key } = el.kind {
                     if let Some(&idx) = keyed_map.get(&key)
                         && let Some(retained) = prev_slots[idx].as_ref()
@@ -131,8 +132,6 @@ impl<M: Clone + 'static> Reconciler<M> {
                         } else {
                             retained.bounds.height
                         };
-                        base_mains[i] = m;
-                        is_flow_item[i] = true;
                         total_fixed = total_fixed + m;
                         flow_count += 1;
                     }
@@ -144,7 +143,6 @@ impl<M: Clone + 'static> Reconciler<M> {
                 if !matches!(c.position, Position::Auto) {
                     continue;
                 }
-                is_flow_item[i] = true;
                 flow_count += 1;
                 if c.flex > 0.0 {
                     flex_weights[i] = c.flex;
@@ -153,14 +151,23 @@ impl<M: Clone + 'static> Reconciler<M> {
                     let intrinsic = if matches!(c.size.width, Length::Auto)
                         || matches!(c.size.height, Length::Auto)
                     {
-                        measure_element_intrinsic(
+                        let matched_prev_children = c
+                            .key
+                            .and_then(|k| keyed_map.get(&k))
+                            .and_then(|&idx| prev_slots[idx].as_ref())
+                            .map_or(&[][..], |n| n.children.as_slice());
+                        let measured = measure_element_intrinsic(
                             el,
                             inner_rect,
                             pass.scale,
                             pass.renderer,
                             pass.assets,
                             pass.frame_seq,
-                        )
+                            matched_prev_children,
+                            pass.intrinsic_cache,
+                        );
+                        cached_intrinsics[i] = Some(measured);
+                        measured
                     } else {
                         LogicalSize::ZERO
                     };
@@ -181,7 +188,6 @@ impl<M: Clone + 'static> Reconciler<M> {
                             c.max_height,
                         )
                     };
-                    base_mains[i] = m;
                     total_fixed = total_fixed + m;
                 }
             }
@@ -195,7 +201,7 @@ impl<M: Clone + 'static> Reconciler<M> {
             let mut used_main = total_fixed + total_gaps;
             if total_flex > 0.0 {
                 let flex_pool = (avail_main - total_fixed - total_gaps).max(LogicalPx::ZERO);
-                for (i, el) in declared_vec.iter().enumerate() {
+                for (i, el) in declared.iter().enumerate() {
                     if flex_weights[i] <= 0.0 {
                         continue;
                     }
@@ -250,26 +256,63 @@ impl<M: Clone + 'static> Reconciler<M> {
             effective_flow.gap = flow.gap + extra_gap;
         }
 
-        let mut out = Vec::with_capacity(declared_vec.len());
+        let mut out = Vec::with_capacity(declared.len());
         let mut unkeyed_cursor = 0usize;
 
-        for (i, el) in declared_vec.into_iter().enumerate() {
-            // Handle O(1) memo hit first!
+        for (i, el) in declared.into_iter().enumerate() {
+            // Handle O(1) memo hit first, relocating the retained subtree if flow position,
+            // ancestor transform, or clip changed!
             if let ElementKind::MemoHit { key } = el.kind {
                 if let Some(&idx) = keyed_map.get(&key)
-                    && let Some(retained) = prev_slots[idx].take()
+                    && let Some(mut retained) = prev_slots[idx].take()
                 {
                     *pass.skipped_memo += 1;
+                    let (dx, dy) = if effective_flow.flow != LayoutFlow::Stack
+                        && retained.is_flow_auto
+                    {
+                        let (target_x, target_y) = node::resolve_auto_position(
+                            effective_flow.flow,
+                            effective_flow.cross_align,
+                            effective_flow.gap,
+                            inner_rect,
+                            retained.bounds.width,
+                            retained.bounds.height,
+                            &mut cursor_main,
+                        );
+                        (target_x - retained.bounds.x, target_y - retained.bounds.y)
+                    } else {
+                        (LogicalPx::ZERO, LogicalPx::ZERO)
+                    };
+                    let shifted_bounds = Bounds::new(
+                        retained.bounds.x + dx,
+                        retained.bounds.y + dy,
+                        retained.bounds.width,
+                        retained.bounds.height,
+                    );
+                    let (_, expected_affine, _) = node::compose_node_affine(
+                        shifted_bounds,
+                        retained.local_transform,
+                        child_scope.affine,
+                    );
+                    if dx.0.abs() > f32::EPSILON
+                        || dy.0.abs() > f32::EPSILON
+                        || expected_affine != retained.affine
+                        || retained.clip_rect != child_scope.clip_rect
+                    {
+                        node::relocate_retained_subtree(
+                            &mut retained,
+                            dx,
+                            dy,
+                            child_scope.affine,
+                            child_scope.clip_rect,
+                            pass.dirty_rects,
+                        );
+                    }
                     collect_subtree_animation_state(
                         &retained,
                         pass.anim_deadline,
                         pass.has_active_transitions,
                     );
-                    if let LayoutFlow::Row = effective_flow.flow {
-                        cursor_main = cursor_main + retained.bounds.width + effective_flow.gap;
-                    } else if let LayoutFlow::Column = effective_flow.flow {
-                        cursor_main = cursor_main + retained.bounds.height + effective_flow.gap;
-                    }
                     out.push(retained);
                 }
                 continue;
@@ -278,26 +321,37 @@ impl<M: Clone + 'static> Reconciler<M> {
             let kind_tag = element_kind_tag(&el);
             let el_key = el.common().and_then(|c| c.key);
 
-            // Match retained node either by explicit key or by positional kind_tag.
+            // Match retained node either by explicit key or by positional unkeyed slot.
+            // On a positional kind mismatch, advance by a single unkeyed slot rather than scanning
+            // to the end of `prev_slots` so subsequent unkeyed siblings keep their retained state.
             let matched_prev = if let Some(k) = el_key {
                 keyed_map.get(&k).and_then(|&idx| prev_slots[idx].take())
             } else {
-                let mut found = None;
-                while unkeyed_cursor < prev_slots.len() {
-                    let take = prev_slots[unkeyed_cursor]
+                while unkeyed_cursor < prev_slots.len()
+                    && prev_slots[unkeyed_cursor]
                         .as_ref()
-                        .is_some_and(|n| n.key.is_none() && n.kind_tag == kind_tag);
-                    if take {
-                        found = prev_slots[unkeyed_cursor].take();
-                        unkeyed_cursor += 1;
-                        break;
-                    }
+                        .is_none_or(|n| n.key.is_some())
+                {
                     unkeyed_cursor += 1;
                 }
-                found
+                if unkeyed_cursor < prev_slots.len() {
+                    let cur = unkeyed_cursor;
+                    unkeyed_cursor += 1;
+                    if prev_slots[cur]
+                        .as_ref()
+                        .is_some_and(|n| n.kind_tag == kind_tag)
+                    {
+                        prev_slots[cur].take()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             };
 
             let main_override = main_overrides.get(i).copied().flatten();
+            let cached_intrinsic = cached_intrinsics.get(i).copied().flatten();
             let retained = self.build_or_update_node(
                 el,
                 matched_prev,
@@ -305,27 +359,34 @@ impl<M: Clone + 'static> Reconciler<M> {
                 effective_flow,
                 &mut cursor_main,
                 main_override,
+                cached_intrinsic,
                 pass,
             );
             out.push(retained);
         }
 
-        // Any unmatched previous siblings were removed -> mark old bounds dirty & free IDs.
+        // Any unmatched previous siblings were removed -> mark old bounds dirty (with shadow
+        // expansion across the full removed subtree) & free IDs.
         for leftover in prev_slots.into_iter().flatten() {
-            if leftover.visible {
-                pass.dirty_rects.push(leftover.world_bounds);
-            }
-            self.retire_node_recursive(leftover, pass.retired_ids);
+            self.retire_node_recursive(leftover, pass.dirty_rects, pass.retired_ids);
         }
 
         out
     }
 
-    fn retire_node_recursive(&mut self, node: RetainedNode<M>, out: &mut Vec<NodeId>) {
+    fn retire_node_recursive(
+        &mut self,
+        node: RetainedNode<M>,
+        dirty_rects: &mut Vec<Bounds>,
+        out: &mut Vec<NodeId>,
+    ) {
+        if node.visible && !matches!(node.visual, crate::render::RetainedVisual::Container) {
+            dirty_rects.push(node.visual.dirty_bounds(node.world_bounds));
+        }
         out.push(node.node_id);
         self.node_ids.free(node.node_id);
         for child in node.children {
-            self.retire_node_recursive(child, out);
+            self.retire_node_recursive(child, dirty_rects, out);
         }
     }
 }

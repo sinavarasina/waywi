@@ -32,7 +32,6 @@ pub(crate) fn atspi_runtime_available() -> bool {
 }
 
 struct WaywiActivation {
-    latest_tree: Arc<Mutex<Option<TreeUpdate>>>,
     is_active: Arc<AtomicBool>,
     wakeup: Arc<dyn Fn() + Send + Sync>,
 }
@@ -40,11 +39,8 @@ struct WaywiActivation {
 impl ActivationHandler for WaywiActivation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         self.is_active.store(true, Ordering::Relaxed);
-        let initial = self.latest_tree.lock().ok().and_then(|g| g.clone());
-        if initial.is_none() {
-            (self.wakeup)();
-        }
-        initial
+        (self.wakeup)();
+        None
     }
 }
 
@@ -63,16 +59,12 @@ impl ActionHandler for WaywiActionHandler {
 }
 
 struct WaywiDeactivation {
-    latest_tree: Arc<Mutex<Option<TreeUpdate>>>,
     is_active: Arc<AtomicBool>,
 }
 
 impl DeactivationHandler for WaywiDeactivation {
     fn deactivate_accessibility(&mut self) {
         self.is_active.store(false, Ordering::Relaxed);
-        if let Ok(mut guard) = self.latest_tree.lock() {
-            *guard = None;
-        }
     }
 }
 
@@ -80,7 +72,6 @@ impl DeactivationHandler for WaywiDeactivation {
 pub(crate) struct AccessibilityBridge {
     adapter: Adapter,
     pub(crate) tree_state: AccessibilityTreeState,
-    latest_tree: Arc<Mutex<Option<TreeUpdate>>>,
     is_active: Arc<AtomicBool>,
     pending_actions: Arc<Mutex<VecDeque<ActionRequest>>>,
     last_focus_state: Option<bool>,
@@ -90,12 +81,10 @@ pub(crate) struct AccessibilityBridge {
 impl AccessibilityBridge {
     pub(crate) fn new(app_name: String, wakeup: impl Fn() + Send + Sync + 'static) -> Self {
         let wakeup_arc: Arc<dyn Fn() + Send + Sync> = Arc::new(wakeup);
-        let latest_tree = Arc::new(Mutex::new(None));
         let is_active = Arc::new(AtomicBool::new(false));
         let pending_actions = Arc::new(Mutex::new(VecDeque::new()));
 
         let activation = WaywiActivation {
-            latest_tree: Arc::clone(&latest_tree),
             is_active: Arc::clone(&is_active),
             wakeup: Arc::clone(&wakeup_arc),
         };
@@ -104,7 +93,6 @@ impl AccessibilityBridge {
             wakeup: wakeup_arc,
         };
         let deactivation = WaywiDeactivation {
-            latest_tree: Arc::clone(&latest_tree),
             is_active: Arc::clone(&is_active),
         };
         let adapter = Adapter::new(activation, actions, deactivation);
@@ -112,7 +100,6 @@ impl AccessibilityBridge {
         Self {
             adapter,
             tree_state: AccessibilityTreeState::default(),
-            latest_tree,
             is_active,
             pending_actions,
             last_focus_state: None,
@@ -135,9 +122,6 @@ impl AccessibilityBridge {
             focused_surface,
             &self.app_name,
         );
-        if let Ok(mut guard) = self.latest_tree.lock() {
-            *guard = Some(update.clone());
-        }
         self.adapter.update_if_active(|| update);
         let is_focused = focused_surface.is_some();
         if self.last_focus_state != Some(is_focused) {

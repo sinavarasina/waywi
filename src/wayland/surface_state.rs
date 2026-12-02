@@ -17,12 +17,13 @@ use crate::input::GestureEvent;
 #[cfg(feature = "tablet")]
 use crate::input::TabletEvent;
 use crate::input::{Key, Modifiers, MouseButton, ScrollSource, TouchEvent};
-use crate::reconcile::{RetainedSurfaceKey, SurfaceSpec};
+use crate::surface::{RetainedSurfaceKey, SurfaceSpec};
 use crate::wayland::shm_pool::SurfaceShmPool;
 
 /// Tracked per-contact state for an active `wl_touch` contact point.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct ActiveTouch {
+    pub(crate) seat_id: Option<ObjectId>,
     pub(crate) key: RetainedSurfaceKey,
     pub(crate) x: f32,
     pub(crate) y: f32,
@@ -88,6 +89,9 @@ pub(crate) struct LiveWaylandSurface {
     pub(crate) configured: bool,
     pub(crate) configured_size: Option<LogicalSize>,
     pub(crate) scale: ScaleFactor,
+    /// Last applied `(buffer_scale, viewport_dest_wh)` so `configure_surface_scale` skips redundant
+    /// wire requests on unchanged frames.
+    pub(crate) applied_scale_state: Option<(i32, Option<(i32, i32)>)>,
     pub(crate) frame_pending: bool,
     pub(crate) pending_redraw: bool,
     /// `true` once a GPU swapchain (`wgpu::Surface`) has bound to this `wl_surface`; prevents
@@ -115,6 +119,7 @@ impl Drop for LiveWaylandSurface {
 #[derive(Debug)]
 pub(crate) enum WaylandEvent {
     OutputsChanged,
+    CapabilitiesChanged,
     SurfaceConfigured {
         key: RetainedSurfaceKey,
         size: LogicalSize,

@@ -196,7 +196,7 @@ fn scroll_state_clip_and_translate_blocks_clipped_clicks_and_pixels() {
 
         fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
             Ok(ScrollClipState {
-                scroll: ScrollState::new(20.0, 40.0),
+                scroll: ScrollState::new(20.logical_px(), 40.logical_px()),
                 clicked: Vec::new(),
             })
         }
@@ -208,7 +208,7 @@ fn scroll_state_clip_and_translate_blocks_clipped_clicks_and_pixels() {
         ) -> Result<()> {
             match msg {
                 ScrollClipMsg::Scrolled(ev) => {
-                    state.scroll.apply_scroll(&ev, 20.0);
+                    state.scroll.apply_scroll(&ev, 20.logical_px());
                 }
                 ScrollClipMsg::Clicked(id) => {
                     state.clicked.push(id);
@@ -223,8 +223,7 @@ fn scroll_state_clip_and_translate_blocks_clipped_clicks_and_pixels() {
                 Column::new()
                     .size((40.logical_px(), 40.logical_px()))
                     .transform(
-                        Transform::identity()
-                            .translate(0.logical_px(), -state.scroll.offset().logical_px()),
+                        Transform::identity().translate(0.logical_px(), -state.scroll.offset()),
                     )
                     .child(
                         Rect::new()
@@ -243,7 +242,7 @@ fn scroll_state_clip_and_translate_blocks_clipped_clicks_and_pixels() {
             )
             .position(Position::absolute(0.logical_px(), 10.logical_px()))
             .size((40.logical_px(), 20.logical_px()))
-            .on_scroll(ScrollClipMsg::Scrolled);
+            .on_scroll(|ev| Some(ScrollClipMsg::Scrolled(ev)));
 
             s.push(
                 Surface::floating("scroll-clip", Output::Primary)
@@ -288,7 +287,7 @@ fn scroll_state_clip_and_translate_blocks_clipped_clicks_and_pixels() {
     // Scroll down while pointer hovers over item-1 inside Clip -> Clip receives on_scroll and shifts offset by +20.
     assert!(rt.scroll_surface_point("scroll-clip", 10.0, 15.0, (0.0, 0.0), (0, 1)));
     rt.step().unwrap();
-    assert!((rt.state().scroll.offset() - 20.0).abs() < f32::EPSILON);
+    assert!((rt.state().scroll.offset().0 - 20.0).abs() < f32::EPSILON);
 
     // After scroll (offset = 20): item-1 is shifted above Clip (y = -10..10), item-2 occupies y = 10..30 inside Clip.
     let buf1 = rt.rendered_buffer("scroll-clip").unwrap();
@@ -1098,4 +1097,214 @@ fn software_renderer_draws_gradients_box_shadow_rich_text_and_jpeg() {
             "expected red and blue rich text span pixels"
         );
     }
+}
+
+#[cfg(feature = "renderer-software")]
+#[test]
+fn hidpi_rounded_rect_opacity_clip_and_offset_canvas_render_correctly() {
+    struct RegressionApp;
+
+    impl Application for RegressionApp {
+        type State = ();
+        type Message = ();
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(())
+        }
+
+        fn update(
+            _state: &mut Self::State,
+            _msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn view(_state: &Self::State) -> Surfaces<Self::Message> {
+            let mut s = Surfaces::new();
+            s.push(
+                Surface::floating("reg-sw", Output::Primary)
+                    .size((100.logical_px(), 100.logical_px()))
+                    .background(Color::rgb(0, 0, 0))
+                    // 1. Rounded rect at (0, 0) size 40x40, corner_radius 15 logical (= 30 physical at 2x).
+                    .child(
+                        Rect::new()
+                            .position(Position::absolute(0.logical_px(), 0.logical_px()))
+                            .size((40.logical_px(), 40.logical_px()))
+                            .corner_radius(15.logical_px())
+                            .fill(Color::rgb(255, 0, 0)),
+                    )
+                    // 2. Container with opacity(0.5) containing an opaque white child at (50, 0).
+                    .child(
+                        Column::new()
+                            .position(Position::absolute(50.logical_px(), 0.logical_px()))
+                            .size((40.logical_px(), 40.logical_px()))
+                            .opacity(0.5)
+                            .child(
+                                Rect::new()
+                                    .size((40.logical_px(), 40.logical_px()))
+                                    .fill(Color::rgb(255, 255, 255)),
+                            ),
+                    )
+                    // 3. Rounded Clip at (0, 50) size 40x40 with a high-z_index child extending outside.
+                    .child(
+                        Clip::new(
+                            Rect::new()
+                                .position(Position::absolute(0.logical_px(), 0.logical_px()))
+                                .size((60.logical_px(), 60.logical_px()))
+                                .z_index(100)
+                                .fill(Color::rgb(0, 255, 0)),
+                        )
+                        .position(Position::absolute(0.logical_px(), 50.logical_px()))
+                        .size((40.logical_px(), 40.logical_px()))
+                        .corner_radius(14.logical_px()),
+                    )
+                    // 4. Offset Canvas at (55, 55) size 30x30 painting blue inside its local box.
+                    .child(
+                        Canvas::new((30.logical_px(), 30.logical_px()), |p| {
+                            p.fill_rect(
+                                Bounds::new(
+                                    0.logical_px(),
+                                    0.logical_px(),
+                                    30.logical_px(),
+                                    30.logical_px(),
+                                ),
+                                Color::rgb(0, 0, 255),
+                            );
+                        })
+                        .position(Position::absolute(55.logical_px(), 55.logical_px())),
+                    ),
+            );
+            s
+        }
+    }
+
+    let mut rt = HeadlessRuntime::<RegressionApp>::new_with_renderer(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo {
+            id: OutputId(1),
+            logical_size: LogicalSize::new(1920.logical_px(), 1080.logical_px()),
+            scale_factor: ScaleFactor::from_f32(2.0),
+            ..OutputInfo::default()
+        }],
+        RendererPreference::Software,
+    )
+    .unwrap();
+    rt.step().unwrap();
+
+    // At 2.0x scale, buffer is 200x200 physical pixels (BGRA / ARGB8888 little-endian).
+    let buf = rt.rendered_buffer("reg-sw").unwrap();
+    assert_eq!(buf.len(), 200 * 200 * 4);
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 200 + x) * 4;
+        [buf[i + 2], buf[i + 1], buf[i], buf[i + 3]] // RGBA
+    };
+
+    // 1. HiDPI corner radius: at 2x, radius is 30 physical px; physical (4, 4) is outside the arc!
+    assert_eq!(
+        px(4, 4),
+        [0, 0, 0, 255],
+        "HiDPI rounded rect corner must scale with DPI"
+    );
+    assert_eq!(px(40, 40), [255, 0, 0, 255]);
+
+    // 2. Container opacity(0.5): white over black -> ~127..128 gray.
+    let op = px(140, 40);
+    assert!(
+        (120..=135).contains(&op[0]) && op[0] == op[1] && op[1] == op[2],
+        "expected ~50% attenuated white over black, got {op:?}"
+    );
+
+    // 3. Rounded Clip + z_index stacking context:
+    //    - physical (4, 104) is clipped by rounded clip corner (radius 28px) -> black.
+    //    - physical (40, 140) is inside clip -> green.
+    //    - physical (90, 140) is outside clip (logical x=45 > 40) even with z_index(100) -> black.
+    assert_eq!(
+        px(4, 104),
+        [0, 0, 0, 255],
+        "software rounded Clip corner must mask child"
+    );
+    assert_eq!(px(40, 140), [0, 255, 0, 255]);
+    assert_eq!(
+        px(90, 140),
+        [0, 0, 0, 255],
+        "high z_index child must stay clipped inside Clip stacking context"
+    );
+
+    // 4. Offset Canvas at logical (55, 55) -> physical (110..170, 110..170) is blue; outside is black.
+    assert_eq!(px(140, 140), [0, 0, 255, 255]);
+    assert_eq!(px(105, 140), [0, 0, 0, 255]);
+}
+
+#[cfg(all(feature = "renderer-software", feature = "image-png"))]
+#[test]
+fn image_fit_cover_clips_strictly_inside_local_bounds() {
+    struct CoverApp;
+
+    impl Application for CoverApp {
+        type State = ImageAsset;
+        type Message = ();
+
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            // 4x1 wide red image -> under ImageFit::Cover into 20x20 box, scaled width is 80px.
+            let bytes = png::make_rgba_png(
+                4,
+                1,
+                &[
+                    255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+                ],
+            );
+            ctx.load_image_bytes(&bytes)
+        }
+
+        fn update(
+            _state: &mut Self::State,
+            _msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn view(asset: &Self::State) -> Surfaces<Self::Message> {
+            let mut s = Surfaces::new();
+            s.push(
+                Surface::floating("cover-clip", Output::Primary)
+                    .size((60.logical_px(), 40.logical_px()))
+                    .background(Color::rgb(0, 0, 0))
+                    .child(
+                        Image::new(*asset)
+                            .position(Position::absolute(20.logical_px(), 10.logical_px()))
+                            .size((20.logical_px(), 20.logical_px()))
+                            .fit(ImageFit::Cover),
+                    ),
+            );
+            s
+        }
+    }
+
+    let mut rt = HeadlessRuntime::<CoverApp>::new_with_renderer(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+        RendererPreference::Software,
+    )
+    .unwrap();
+    rt.step().unwrap();
+
+    let buf = rt.rendered_buffer("cover-clip").unwrap();
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 60 + x) * 4;
+        [buf[i + 2], buf[i + 1], buf[i], buf[i + 3]]
+    };
+
+    assert_eq!(px(30, 20), [255, 0, 0, 255]);
+    assert_eq!(
+        px(10, 20),
+        [0, 0, 0, 255],
+        "ImageFit::Cover must not bleed left of local_rect"
+    );
+    assert_eq!(
+        px(50, 20),
+        [0, 0, 0, 255],
+        "ImageFit::Cover must not bleed right of local_rect"
+    );
 }

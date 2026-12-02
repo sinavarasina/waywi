@@ -1,3 +1,4 @@
+pub(crate) mod a11y;
 pub mod cursor;
 pub mod dnd;
 pub mod events;
@@ -10,6 +11,8 @@ pub mod scroll;
 pub mod tablet;
 pub mod text_input;
 
+pub(crate) use a11y::AccessibleProps;
+pub use a11y::AccessibleRole;
 pub use cursor::{CursorShape, PointerConstraintMode, RelativePointerEvent, VirtualKeyState};
 pub use dnd::{DndAction, DndEvent};
 pub(crate) use events::EventHandlers;

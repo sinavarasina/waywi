@@ -1,125 +1,9 @@
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
 use std::thread::JoinHandle;
+
+pub(crate) use crate::sync::{AsyncReplySlot, AsyncStopSignal};
 
 use super::client::{DbusSharedBus, connect_shared_bus, decode_message_body};
 use super::types::{DbusBus, DbusSignalEvent};
-
-/// Zero-polling asynchronous stop signal shared across D-Bus background workers.
-#[derive(Clone, Default)]
-pub(crate) struct AsyncStopSignal {
-    stopped: Arc<AtomicBool>,
-    waker: Arc<Mutex<Option<Waker>>>,
-}
-
-impl AsyncStopSignal {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn trigger(&self) {
-        self.stopped.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.waker.lock()
-            && let Some(w) = guard.take()
-        {
-            w.wake();
-        }
-    }
-
-    pub(crate) fn wait_stopped(&self) -> StopFuture {
-        StopFuture {
-            stopped: Arc::clone(&self.stopped),
-            waker: Arc::clone(&self.waker),
-        }
-    }
-}
-
-pub(crate) struct StopFuture {
-    stopped: Arc<AtomicBool>,
-    waker: Arc<Mutex<Option<Waker>>>,
-}
-
-impl Future for StopFuture {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        if self.stopped.load(Ordering::Acquire) {
-            return Poll::Ready(());
-        }
-        if let Ok(mut guard) = self.waker.lock() {
-            *guard = Some(cx.waker().clone());
-        }
-        if self.stopped.load(Ordering::Acquire) {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    }
-}
-
-struct AsyncReplyState<T> {
-    reply: Option<T>,
-    waker: Option<Waker>,
-}
-
-/// Reusable zero-polling waker-backed oneshot slot shared across D-Bus interactive agents
-/// (BlueZ `Agent1`, NetworkManager `SecretAgent`, Polkit `AuthenticationAgent`) and background
-/// helper threads.
-pub(crate) struct AsyncReplySlot<T> {
-    state: Mutex<AsyncReplyState<T>>,
-}
-
-impl<T> AsyncReplySlot<T> {
-    pub(crate) fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(AsyncReplyState {
-                reply: None,
-                waker: None,
-            }),
-        })
-    }
-
-    pub(crate) fn resolve(&self, reply: T) {
-        if let Ok(mut guard) = self.state.lock() {
-            if guard.reply.is_none() {
-                guard.reply = Some(reply);
-            }
-            if let Some(waker) = guard.waker.take() {
-                waker.wake();
-            }
-        }
-    }
-
-    pub(crate) fn wait(&self) -> AsyncReplyFuture<'_, T> {
-        AsyncReplyFuture { slot: self }
-    }
-}
-
-pub(crate) struct AsyncReplyFuture<'a, T> {
-    slot: &'a AsyncReplySlot<T>,
-}
-
-impl<T> Future for AsyncReplyFuture<'_, T> {
-    type Output = Option<T>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let Ok(mut guard) = self.slot.state.lock() else {
-            return Poll::Ready(None);
-        };
-        if let Some(reply) = guard.reply.take() {
-            return Poll::Ready(Some(reply));
-        }
-        guard.waker = Some(cx.waker().clone());
-        Poll::Pending
-    }
-}
 
 /// Reusable RAII thread handle for background D-Bus workers.
 ///
@@ -233,6 +117,19 @@ impl DbusSignalWorker {
     }
 }
 
+/// Drains all immediately-ready buffered messages from a `zbus::MessageStream` so signal bursts
+/// coalesce into a single refresh. Returns `true` if the stream terminated or errored (`EOF`).
+pub(crate) async fn drain_ready_signals(stream: &mut zbus::MessageStream) -> bool {
+    use futures_lite::StreamExt;
+    while let Some(item) = futures_lite::future::poll_once(stream.next()).await {
+        match item {
+            Some(Ok(_)) => {}
+            Some(Err(_)) | None => return true,
+        }
+    }
+    false
+}
+
 /// Reusable async D-Bus watcher thread that emits initial snapshots and updates on matching signals.
 pub(crate) struct ServiceWatchWorker(#[allow(dead_code)] DbusWorkerHandle);
 
@@ -296,16 +193,7 @@ impl ServiceWatchWorker {
                     };
                     // Drain all immediately-ready buffered signals so BLE discovery or UDisks
                     // signal bursts trigger a single refresh instead of hammering the bus.
-                    let mut stream_closed = false;
-                    while let Some(item) = futures_lite::future::poll_once(stream.next()).await {
-                        match item {
-                            Some(Ok(_)) => {}
-                            Some(Err(_)) | None => {
-                                stream_closed = true;
-                                break;
-                            }
-                        }
-                    }
+                    let stream_closed = drain_ready_signals(&mut stream).await;
                     if stop_sig.is_stopped() {
                         break;
                     }
@@ -322,4 +210,57 @@ impl ServiceWatchWorker {
             });
         }))
     }
+}
+
+/// Evaluates async tasks over `items` with at most `concurrency` futures in flight at once,
+/// preserving input order without spawning extra OS threads or requiring a runtime crate.
+pub(super) async fn map_bounded_concurrent<I, T, Fut, F>(
+    items: Vec<I>,
+    concurrency: usize,
+    mut make_fut: F,
+) -> Vec<T>
+where
+    F: FnMut(I) -> Fut,
+    Fut: std::future::Future<Output = T>,
+{
+    let total = items.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let limit = concurrency.max(1).min(total);
+    let mut iter = items.into_iter().enumerate();
+    let mut in_flight: Vec<(usize, std::pin::Pin<Box<Fut>>)> = Vec::with_capacity(limit);
+    let mut results: Vec<Option<T>> = (0..total).map(|_| None).collect();
+
+    for _ in 0..limit {
+        if let Some((idx, item)) = iter.next() {
+            in_flight.push((idx, Box::pin(make_fut(item))));
+        }
+    }
+
+    std::future::poll_fn(|cx| {
+        let mut i = 0;
+        while i < in_flight.len() {
+            match in_flight[i].1.as_mut().poll(cx) {
+                std::task::Poll::Ready(val) => {
+                    let (idx, _) = in_flight.swap_remove(i);
+                    results[idx] = Some(val);
+                    if let Some((next_idx, next_item)) = iter.next() {
+                        in_flight.push((next_idx, Box::pin(make_fut(next_item))));
+                    }
+                }
+                std::task::Poll::Pending => {
+                    i += 1;
+                }
+            }
+        }
+        if in_flight.is_empty() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+
+    results.into_iter().flatten().collect()
 }

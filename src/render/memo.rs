@@ -10,38 +10,68 @@ pub(crate) struct MemoId {
     pub(crate) element_key: ElementKey,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MemoKey {
+    Surface(u64),
+    Element(MemoId),
+}
+
 pub(crate) struct MemoEntry {
     pub(crate) type_id: TypeId,
     pub(crate) value: Box<dyn Any>,
     pub(crate) eq_fn: fn(&dyn Any, &dyn Any) -> bool,
     pub(crate) last_seen_frame: u64,
-    pub(crate) children: Vec<MemoId>,
+    pub(crate) children: Vec<MemoKey>,
 }
 
 #[derive(Default)]
 pub(crate) struct MemoStore {
     pub(crate) entries: HashMap<MemoId, MemoEntry>,
+    pub(crate) surface_entries: HashMap<u64, MemoEntry>,
     pub(crate) frame_seq: u64,
-    active_stack: Vec<(MemoId, Vec<MemoId>)>,
+    active_stack: Vec<(MemoKey, Vec<MemoKey>)>,
 }
 
 impl MemoStore {
+    fn entry_mut(&mut self, key: MemoKey) -> Option<&mut MemoEntry> {
+        match key {
+            MemoKey::Surface(h) => self.surface_entries.get_mut(&h),
+            MemoKey::Element(id) => self.entries.get_mut(&id),
+        }
+    }
+
     pub(crate) fn check_or_record<D: PartialEq + Clone + 'static>(
         &mut self,
         id: MemoId,
         dep: &D,
     ) -> bool {
+        self.check_or_record_key(MemoKey::Element(id), dep)
+    }
+
+    pub(crate) fn check_or_record_surface<D: PartialEq + Clone + 'static>(
+        &mut self,
+        surface_hash: u64,
+        dep: &D,
+    ) -> bool {
+        self.check_or_record_key(MemoKey::Surface(surface_hash), dep)
+    }
+
+    fn check_or_record_key<D: PartialEq + Clone + 'static>(
+        &mut self,
+        key: MemoKey,
+        dep: &D,
+    ) -> bool {
         if let Some((_, parent_children)) = self.active_stack.last_mut()
-            && !parent_children.contains(&id)
+            && !parent_children.contains(&key)
         {
-            parent_children.push(id);
+            parent_children.push(key);
         }
 
-        if let Some(existing) = self.entries.get_mut(&id)
+        if let Some(existing) = self.entry_mut(key)
             && existing.type_id == TypeId::of::<D>()
             && (existing.eq_fn)(existing.value.as_ref(), dep)
         {
-            self.mark_subtree_seen(id);
+            self.mark_subtree_seen(key);
             return true;
         }
 
@@ -52,7 +82,7 @@ impl MemoStore {
         }
 
         let seq = self.frame_seq;
-        if let Some(existing) = self.entries.get_mut(&id) {
+        if let Some(existing) = self.entry_mut(key) {
             if let Some(slot) = existing.value.downcast_mut::<D>() {
                 slot.clone_from(dep);
             } else {
@@ -63,42 +93,54 @@ impl MemoStore {
             existing.last_seen_frame = seq;
             existing.children.clear();
         } else {
-            self.entries.insert(
-                id,
-                MemoEntry {
-                    type_id: TypeId::of::<D>(),
-                    value: Box::new(dep.clone()),
-                    eq_fn: eq_impl::<D>,
-                    last_seen_frame: seq,
-                    children: Vec::new(),
-                },
-            );
+            let entry = MemoEntry {
+                type_id: TypeId::of::<D>(),
+                value: Box::new(dep.clone()),
+                eq_fn: eq_impl::<D>,
+                last_seen_frame: seq,
+                children: Vec::new(),
+            };
+            match key {
+                MemoKey::Surface(h) => {
+                    self.surface_entries.insert(h, entry);
+                }
+                MemoKey::Element(id) => {
+                    self.entries.insert(id, entry);
+                }
+            }
         }
         false
     }
 
-    fn mark_subtree_seen(&mut self, root: MemoId) {
+    fn mark_subtree_seen(&mut self, root: MemoKey) {
         let seq = self.frame_seq;
-        let mut stack = vec![root];
+        let Some(entry) = self.entry_mut(root) else {
+            return;
+        };
+        entry.last_seen_frame = seq;
+        if entry.children.is_empty() {
+            return;
+        }
+        let mut stack: Vec<MemoKey> = entry.children.clone();
         while let Some(cur) = stack.pop() {
-            if let Some(entry) = self.entries.get_mut(&cur) {
-                if entry.last_seen_frame == seq && cur != root {
+            if let Some(child_entry) = self.entry_mut(cur) {
+                if child_entry.last_seen_frame == seq {
                     continue;
                 }
-                entry.last_seen_frame = seq;
-                stack.extend(entry.children.iter().copied());
+                child_entry.last_seen_frame = seq;
+                stack.extend(child_entry.children.iter().copied());
             }
         }
     }
 
-    fn push_build(&mut self, id: MemoId) {
-        self.active_stack.push((id, Vec::new()));
+    fn push_build(&mut self, key: MemoKey) {
+        self.active_stack.push((key, Vec::new()));
     }
 
     fn pop_build(&mut self) {
-        if let Some((id, children)) = self.active_stack.pop()
+        if let Some((key, children)) = self.active_stack.pop()
             && !children.is_empty()
-            && let Some(entry) = self.entries.get_mut(&id)
+            && let Some(entry) = self.entry_mut(key)
         {
             entry.children = children;
         }
@@ -107,6 +149,8 @@ impl MemoStore {
     pub(crate) fn prune_stale(&mut self) {
         let current = self.frame_seq;
         self.entries.retain(|_, v| v.last_seen_frame == current);
+        self.surface_entries
+            .retain(|_, v| v.last_seen_frame == current);
         if self.entries.capacity() > (self.entries.len().saturating_mul(4)).max(32) {
             self.entries
                 .shrink_to((self.entries.len().saturating_mul(2)).max(16));
@@ -115,17 +159,20 @@ impl MemoStore {
 
     pub(crate) fn trim(&mut self) {
         self.entries.shrink_to_fit();
+        self.surface_entries.shrink_to_fit();
     }
 
     /// Invalidates every memo entry across all surfaces (e.g. when `wl_output` topology changes
     /// so `Surface::memo` and `Element::memo` rebuild cleanly for newly added or replaced outputs).
     pub(crate) fn invalidate_all(&mut self) {
         self.entries.clear();
+        self.surface_entries.clear();
     }
 
     /// Invalidates all memo entries belonging to `surface_hash` (both the `Surface::memo` shell
     /// and any nested `Element::memo` subtrees, e.g. on resize, scale change, or layer teardown).
     pub(crate) fn invalidate_surface(&mut self, surface_hash: u64) {
+        self.surface_entries.remove(&surface_hash);
         self.entries.retain(|id, _| id.surface_hash != surface_hash);
     }
 }
@@ -225,7 +272,29 @@ pub(crate) fn begin_memo_check<D: PartialEq + Clone + 'static>(
         if store.check_or_record(id, dep) {
             None
         } else {
-            store.push_build(id);
+            store.push_build(MemoKey::Element(id));
+            Some(MemoBuildGuard { pushed: true })
+        }
+    })
+}
+
+/// Checks surface-level memoization for `surface_hash` in a dedicated namespace that never
+/// collides with child `ElementKey`s (including `ElementKey(0)`).
+pub(crate) fn begin_surface_memo_check<D: PartialEq + Clone + 'static>(
+    surface_hash: u64,
+    dep: &D,
+) -> Option<MemoBuildGuard> {
+    MEMO_CTX.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(ref ctx) = *borrow else {
+            return Some(MemoBuildGuard { pushed: false });
+        };
+        // SAFETY: Identical unique-scope lifetime contract as `begin_memo_check`.
+        let store = unsafe { &mut *ctx.store };
+        if store.check_or_record_surface(surface_hash, dep) {
+            None
+        } else {
+            store.push_build(MemoKey::Surface(surface_hash));
             Some(MemoBuildGuard { pushed: true })
         }
     })
@@ -328,5 +397,19 @@ mod tests {
             !check_memo::<u32>(key, &1),
             "no active scope after guard drop"
         );
+    }
+
+    #[test]
+    fn surface_memo_namespace_does_not_collide_with_element_key_zero() {
+        let mut store = MemoStore::default();
+        let _guard = enter_memo_scope(&mut store);
+        set_memo_surface_hash(99);
+        assert!(begin_surface_memo_check(99, &1u32).is_some());
+        assert!(begin_memo_check(ElementKey(0), &2u32).is_some());
+        assert!(begin_surface_memo_check(99, &1u32).is_none());
+        assert!(begin_memo_check(ElementKey(0), &2u32).is_none());
+        // Mutating ElementKey(0) must not disturb Surface::memo(99).
+        assert!(begin_memo_check(ElementKey(0), &3u32).is_some());
+        assert!(begin_surface_memo_check(99, &1u32).is_none());
     }
 }

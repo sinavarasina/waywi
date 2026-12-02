@@ -2,6 +2,56 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Breaking Changes
+- **Uniform `Option<M>` event callbacks (`input`, `surface`, `render`)**:
+  - Standardized all element and surface event handlers (`on_pointer_down`, `on_pointer_up`, `on_pointer_move`, `on_scroll`, `on_touch`, `on_gesture`, `on_tablet`, `on_key`, `on_ime`, `on_dnd`, `on_relative_pointer`) to take `impl Fn(Event) -> Option<M> + 'static` so handlers can selectively claim or ignore events consistently.
+- **Typed `LogicalPx` scroll & gesture deltas (`input`)**:
+  - Changed `ScrollEvent::{delta_x, delta_y}` and `GestureKind::{Swipe, Pinch}` `dx`/`dy` fields from raw `f32` to `LogicalPx` for unit consistency across the input API.
+- **Typed `NormalizedPoint` gradients (`render::style`)**:
+  - Added `NormalizedPoint` (`From<(f32, f32)>`) for `LinearGradient::{start, end}` and `RadialGradient::center`, and pre-sorted/clamped gradient stops on construction.
+- **Consistent `Result<T>` telemetry & `sample_sensors` naming (`system`)**:
+  - Renamed `SystemProviders::sample_temperatures` -> `sample_sensors`, and unified `/proc` and `/sys` samplers (`sample_cpu`, `sample_memory`, `sample_sensors`, `sample_battery`, `sample_disk`, `sample_network`, `sample_brightness`, `sample_gpu`, `sample_usb`, `os_info`, `hostname`, `uptime`, `load_average`) to return `Result<T>` instead of silently swallowing I/O errors.
+- **Consistent D-Bus blocking suffix (`dbus`)**:
+  - Renamed `DbusClient::get_property` -> `get_property_blocking` (matching `call_method_blocking` and `*_blocking` conventions across all domain clients) and guarded blocking waits with timeouts.
+- **Consistent feature-gating on `wayland_ext`, `EffectCtx`, and `HeadlessRuntime` (`wayland_ext`, `effect`, `app`)**:
+  - Gated `waywi::wayland_ext` types/subscriptions and their corresponding `EffectCtx` / `HeadlessRuntime` hooks behind their respective Cargo features (`session-lock`, `screencopy`, `foreign-toplevel`, `ext-workspace`, `gamma-control`, `color-management`), and deduplicated the 5 `Headless*Action`/`HeadlessDragStart` types into `pub use` aliases of canonical `effect::*` types.
+- **Scale-aware `TextLayoutOptions` (`text`)**:
+  - Added `pub scale: ScaleFactor` (default `ScaleFactor::ONE`) and `.scale(...)` builder to `TextLayoutOptions`; struct literals constructing `TextLayoutOptions` directly should use `..TextLayoutOptions::new(...)` or populate `scale`.
+- **Acyclic module boundaries (`input`, `accessibility`, `surface`, `display`, `memory`, `sync`)**:
+  - Moved `AccessibleRole` to `input::a11y` (still re-exported at `waywi::accessibility`, `waywi::input`, and `waywi::prelude`), removing the internal `accessibility::props` submodule.
+
+### Added
+- **Deterministic multi-output headless inspection (`app::headless`)**:
+  - Added `HeadlessRuntime::rendered_buffer_on(surface_key, output_id)` and made `HeadlessRuntime::rendered_buffer(surface_key)` / surface lookup deterministically select the lowest `OutputId`.
+- **Sway keyboard layout events (`compositor`)**:
+  - Parsed Sway `EVT_INPUT` (`0x8000_0015`) `xkb_layout` events (`SwayEvent::Input`) and mapped them to `CompositorEvent::KeyboardLayoutChanged`.
+- **Dynamic Wayland capability refresh (`wayland`, `app`)**:
+  - Added `WaylandEvent::CapabilitiesChanged` emitted on seat capability additions/removals, keymap layout availability transitions, and clipboard device termination so `ctx.capabilities()` stays up to date at runtime.
+
+### Changed
+- **Strictly-acyclic layered dependency DAG (`sync`, `memory`, `display`, `surface`, `input`, `system`)**:
+  - Extracted Layer 0 `sync::EventFd`, `memory::MemoryConfig`/`GpuMemoryPolicy`, `display::RetainedSurfaceKey`, `surface::spec::SurfaceSpec`, and `input::a11y::AccessibleRole`, and made `InotifyRegistration` generic over `LoopHandle<'static, D>` to eliminate all upward/cyclic imports across Layers 0–4.
+- **Unified Wayland pipe I/O (`wayland::pipe_io`)**:
+  - Consolidated clipboard and Drag & Drop non-blocking `calloop` pipe readers/writers and MIME sanitization into `PipeIoTracker<M>` (~400 lines of duplicated state-machine code removed) and wired cleanup on early-exit event-loop paths.
+- **Runtime, layout, renderer & text hot-path optimizations (`arena`, `subscription`, `reconcile`, `render`, `text`, `asset`, `wayland`)**:
+  - Compacted `FrameSharedFn` from 32 bytes to 16 bytes, boxed large `SubscriptionSpec` variants, added `IntrinsicCache` turning nested `Length::Auto` layout from $O(2^D)$ to $O(N)$, scoped animation ticks with `AnimationTickScope`, made `BroadcastSlot` lazy, eliminated temporary `Vec` drains in `LoopInbox` and `tablet.rs`, capped `SurfaceShmPool` `pending_damage` at 16 rects with 25% resize growth headroom, cached `applied_scale_state` and `output_by_obj`, and diffed `update_surface_spec`.
+  - Upgraded `SoftwareRenderer` with cached `tiny_skia::Mask` rounded/rotated clip parity, `Clip` stacking-context internal z-sorting, container `inherited_opacity` propagation, descending hit-node sort with early-exit, inset `Rect` borders, `ImageFit::Cover`/`Original` clipping, 60-frame scratch shrink hysteresis, single-pass uncached `Canvas` pre-rasterization, and `div255`/opaque fast-path blitting.
+  - Upgraded `GpuRenderer` with zero-copy `femtovg::rgb::FromSlice::as_rgba` uploads, reused `text_scratch_rgba`, LRU-capped canvas cache (`256`), single-pass global eviction, `Bgra8Unorm` zero-swizzle offscreen readback, `intersect_scissor` for nested clips, `ImageFit::Cover`/`Original` scissor clipping, and single-atlas UV sub-rect sampling for `ImageFilter::Nearest` sprites.
+  - Replaced `cosmic-text` per-pixel closure blitting with direct row-wise `SwashCache::get_image` blitting, fast optical ink bounds, single-lookup split-borrow shaping, $O(1)$ steady-state fallback-font checks, `Option<Vec<TextSpan>>` on `Text`, zero-alloc SVG sniffing, and in-place RGBA premultiplication in PNG/WebP decoders.
+- **Platform I/O, D-Bus & audio efficiency (`system`, `desktop`, `audio`, `compositor`, `control`, `dbus`)**:
+  - Added stack-buffered `[u8; 64]` `sysfs` numeric readers and topology/buffer caching across `CpuSampler`, `DiskSampler`, `NetworkSampler`, and `GpuSampler`; switched `spawn_detached` to a single shared `eventfd` + `pidfd_open` reaper thread; added LRU icon cache eviction and zero-alloc ASCII entry search; added interruptible DDC settle waits and cached I2C bus discovery; moved subscribed `PrivacyMonitor` `/proc` scanning onto a background thread while keeping unsubscribed/oneshot queries synchronous; added persistent auto-reconnecting Unix sockets to `SwayClient`; added bounded concurrency (`8` in-flight) for multi-object D-Bus snapshots; reused the shared session bus in `GlobalShortcutsWorker` and host-only `TrayWorker`; and added path/theme caching plus reconnect loops across PipeWire, PulseAudio, and ALSA.
+- **Documentation**: Updated `docs/{api,architecture,integrations,performance,reference,wayland}.md` for all `[Unreleased]` API, architecture, and lifecycle updates.
+
+### Fixed
+- **Critical runtime & concurrency bugs (`audio`, `dbus`, `timer`, `effect`, `control`, `desktop`)**:
+  - Fixed PulseAudio mainloop callback deadlock, D-Bus 100% CPU spin on stopped/notified signals, $O(\text{elapsed}/\text{interval})$ repeating timer stall after system suspend, uncaught panics and unbounded queuing in `AsyncTaskWorker`, `LaneWorker`/`SharedDbusTimer` thread lifecycle and join on `DbusActionPool::drop`, orphan `polkit-agent-helper-1` cleanup on cancel/shutdown, dead `wd` leaks on `inotify` `ReadFlags::IGNORED`, and unbounded `reply_writers` / relative `XDG_RUNTIME_DIR` handling in `control::socket`.
+- **Rendering, layout, memo, text, asset & a11y correctness (`render`, `reconcile`, `text`, `asset`, `input`, `accessibility`, `display`)**:
+  - Fixed HiDPI software rounded-rect corner radius scaling, GPU `Canvas` local transform & scissor bounds, `Element::memo` inside `Length::Auto` containers and sibling relocation/hit-test updates, `Surface::memo` reopening after popup dismissal, rich-text zero-alpha rendering, `TextInputState` UTF-8/single-line sanitization (`Cow`), asset reload/unload counter consistency, `select_primary_output` preference with negative-coordinate monitors, and accessibility `NodeId` wrap-around infinite loop / `input_enabled` / `local_position` parity (also removing dead `latest_tree` cloning in `AccessibilityBridge`).
+- **Multi-seat & Wayland proxy lifecycle (`wayland`)**:
+  - Fixed `SeatHandler::remove_capability` draining input devices from all seats instead of only the affected seat, wired per-pointer cleanup across `pointer_gestures`/`cursor_shape`/`pointer_constraints`, added complete per-seat teardown for `tablet-v2` pads/tools/tablets, pruned stale `gamma_control` outputs on hotplug, and ensured explicit proxy destruction on `Drop` for `WaylandIdleState` and `WaylandState` (`keyboards`/`pointers`/`touches`/`viewporter`/`fractional_scale_mgr`).
+
 ## [0.3.1] - 2026-11-28
 
 ### Breaking Changes

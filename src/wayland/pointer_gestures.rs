@@ -16,7 +16,7 @@ use wayland_protocols::wp::pointer_gestures::zv1::client::{
 
 use crate::geometry::Point;
 use crate::input::{GestureEvent, GestureKind, GesturePhase};
-use crate::reconcile::RetainedSurfaceKey;
+use crate::display::RetainedSurfaceKey;
 use crate::wayland::connection::WaylandState;
 use crate::wayland::surface_state::WaylandEvent;
 
@@ -111,8 +111,8 @@ impl WaylandPointerGesturesState {
         );
     }
 
-    pub(crate) fn clear_all_pointers(&mut self) {
-        self.pointers.clear();
+    pub(crate) fn remove_pointer(&mut self, pointer_id: &ObjectId) {
+        self.pointers.remove(pointer_id);
     }
 
     pub(crate) fn clear_surface(&mut self, key: RetainedSurfaceKey) {
@@ -187,7 +187,10 @@ impl Dispatch<ZwpPointerGestureSwipeV1, ObjectId> for WaylandState {
                     push_gesture(
                         state,
                         key,
-                        GestureKind::Swipe { dx: 0.0, dy: 0.0 },
+                        GestureKind::Swipe {
+                            dx: crate::geometry::LogicalPx::ZERO,
+                            dy: crate::geometry::LogicalPx::ZERO,
+                        },
                         GesturePhase::Begin,
                         fingers,
                     );
@@ -204,8 +207,8 @@ impl Dispatch<ZwpPointerGestureSwipeV1, ObjectId> for WaylandState {
                         state,
                         target.key,
                         GestureKind::Swipe {
-                            dx: dx as f32,
-                            dy: dy as f32,
+                            dx: crate::geometry::LogicalPx(dx as f32),
+                            dy: crate::geometry::LogicalPx(dy as f32),
                         },
                         GesturePhase::Update,
                         target.fingers,
@@ -227,7 +230,10 @@ impl Dispatch<ZwpPointerGestureSwipeV1, ObjectId> for WaylandState {
                     push_gesture(
                         state,
                         target.key,
-                        GestureKind::Swipe { dx: 0.0, dy: 0.0 },
+                        GestureKind::Swipe {
+                            dx: crate::geometry::LogicalPx::ZERO,
+                            dy: crate::geometry::LogicalPx::ZERO,
+                        },
                         phase,
                         target.fingers,
                     );
@@ -259,8 +265,8 @@ impl Dispatch<ZwpPointerGesturePinchV1, ObjectId> for WaylandState {
                         state,
                         key,
                         GestureKind::Pinch {
-                            dx: 0.0,
-                            dy: 0.0,
+                            dx: crate::geometry::LogicalPx::ZERO,
+                            dy: crate::geometry::LogicalPx::ZERO,
                             scale: 1.0,
                             rotation: 0.0,
                         },
@@ -286,8 +292,8 @@ impl Dispatch<ZwpPointerGesturePinchV1, ObjectId> for WaylandState {
                         state,
                         target.key,
                         GestureKind::Pinch {
-                            dx: dx as f32,
-                            dy: dy as f32,
+                            dx: crate::geometry::LogicalPx(dx as f32),
+                            dy: crate::geometry::LogicalPx(dy as f32),
                             scale: scale as f32,
                             rotation: rotation as f32,
                         },
@@ -312,8 +318,8 @@ impl Dispatch<ZwpPointerGesturePinchV1, ObjectId> for WaylandState {
                         state,
                         target.key,
                         GestureKind::Pinch {
-                            dx: 0.0,
-                            dy: 0.0,
+                            dx: crate::geometry::LogicalPx::ZERO,
+                            dy: crate::geometry::LogicalPx::ZERO,
                             scale: 1.0,
                             rotation: 0.0,
                         },

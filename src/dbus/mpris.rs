@@ -187,12 +187,12 @@ impl MprisClient<'_> {
         let conn = self.0.async_connection(DbusBus::Session)?;
         futures_lite::future::block_on(async move {
             let names = list_mpris_names(&conn).await?;
-            let mut out = Vec::with_capacity(names.len());
-            for name in names {
-                if let Ok(snap) = read_mpris_snapshot(&conn, &name).await {
-                    out.push(snap);
-                }
-            }
+            let conn_ref = &conn;
+            let fetched = super::worker::map_bounded_concurrent(names, 8, |name| async move {
+                read_mpris_snapshot(conn_ref, &name).await.ok()
+            })
+            .await;
+            let mut out: Vec<MprisSnapshot> = fetched.into_iter().flatten().collect();
             sort_mpris_snapshots(&mut out);
             Ok(out)
         })
@@ -461,10 +461,13 @@ async fn list_mpris_names(conn: &zbus::Connection) -> Result<Vec<String>> {
 }
 
 async fn read_mpris_snapshot(conn: &zbus::Connection, service_name: &str) -> Result<MprisSnapshot> {
-    let player_props = get_all(conn, service_name, MPRIS_OBJECT, MPRIS_PLAYER_IFACE).await?;
-    let root_props = get_all(conn, service_name, MPRIS_OBJECT, MPRIS_ROOT_IFACE)
-        .await
-        .unwrap_or_default();
+    let (player_res, root_res) = futures_lite::future::zip(
+        get_all(conn, service_name, MPRIS_OBJECT, MPRIS_PLAYER_IFACE),
+        get_all(conn, service_name, MPRIS_OBJECT, MPRIS_ROOT_IFACE),
+    )
+    .await;
+    let player_props = player_res?;
+    let root_props = root_res.unwrap_or_default();
     Ok(parse_mpris_snapshot(
         service_name,
         &root_props,

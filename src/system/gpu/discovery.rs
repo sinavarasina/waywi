@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::system::hardware::sensors::{HwmonMetrics, read_hwmon_metrics};
-use crate::system::sysfs::{parse_hex_u16, read_sysfs_string};
+use crate::system::sysfs::read_sysfs_hex_u16;
 
 use super::types::{GpuDeviceSnapshot, GpuVendor};
 
@@ -50,10 +50,8 @@ pub(crate) fn discover_drm_cards(drm_root: &Path) -> Vec<DiscoveredDrmCard> {
         if !device_dir.is_dir() {
             continue;
         }
-        let pci_vendor_id =
-            read_sysfs_string(&device_dir.join("vendor")).and_then(|s| parse_hex_u16(&s));
-        let pci_device_id =
-            read_sysfs_string(&device_dir.join("device")).and_then(|s| parse_hex_u16(&s));
+        let pci_vendor_id = read_sysfs_hex_u16(&device_dir.join("vendor"));
+        let pci_device_id = read_sysfs_hex_u16(&device_dir.join("device"));
         let vendor = pci_vendor_id
             .map(GpuVendor::from_pci_id)
             .unwrap_or(GpuVendor::Other(0));

@@ -1,7 +1,14 @@
+use std::collections::HashMap;
+
 use crate::asset::AssetCache;
 use crate::geometry::{Bounds, Edges, Length, LogicalPx, LogicalSize, ScaleFactor, Size};
-use crate::input::HitTestNode;
-use crate::render::{Element, ElementKind, RenderBackend};
+use crate::input::{ElementKey, HitTestNode};
+use crate::render::{Element, ElementKind, RenderBackend, RetainedNode};
+
+/// Per-surface memoization table for intrinsic container measurements keyed by
+/// `(children_slice_ptr, parent_w_bits, parent_h_bits)`, turning nested `Auto` sizing from
+/// $O(2^D)$ into linear $O(N)$ per reconcile pass.
+pub(crate) type IntrinsicCache = HashMap<(usize, u32, u32), LogicalSize>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LayoutFlow {
@@ -85,11 +92,25 @@ pub(crate) fn resolve_surface_size(size: Size, output: LogicalSize, margin: Edge
     LogicalSize::new(w, h)
 }
 
-pub(crate) struct MeasureCtx<'a, R> {
+pub(crate) struct MeasureCtx<'a, M, R> {
     pub(crate) scale: ScaleFactor,
     pub(crate) renderer: &'a mut R,
     pub(crate) assets: &'a AssetCache,
     pub(crate) frame_seq: u64,
+    pub(crate) prev_nodes: &'a [RetainedNode<M>],
+    pub(crate) intrinsic_cache: &'a mut IntrinsicCache,
+}
+
+fn find_retained_size_by_key<M>(nodes: &[RetainedNode<M>], key: ElementKey) -> Option<LogicalSize> {
+    for n in nodes {
+        if n.key == Some(key) {
+            return Some(LogicalSize::new(n.bounds.width, n.bounds.height));
+        }
+        if let Some(found) = find_retained_size_by_key(&n.children, key) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub(crate) fn resolve_surface_size_with_children<M: 'static, R: RenderBackend>(
@@ -97,7 +118,7 @@ pub(crate) fn resolve_surface_size_with_children<M: 'static, R: RenderBackend>(
     children: &[Element<M>],
     output: LogicalSize,
     margin: Edges,
-    mctx: &mut MeasureCtx<'_, R>,
+    mctx: &mut MeasureCtx<'_, M, R>,
 ) -> LogicalSize {
     let base = resolve_surface_size(size, output, margin);
     if !matches!(size.width, Length::Auto) && !matches!(size.height, Length::Auto) {
@@ -116,6 +137,8 @@ pub(crate) fn resolve_surface_size_with_children<M: 'static, R: RenderBackend>(
             mctx.renderer,
             mctx.assets,
             mctx.frame_seq,
+            mctx.prev_nodes,
+            mctx.intrinsic_cache,
         );
         if let Some(c) = ch.common() {
             let cw = match c.size.width {
@@ -149,6 +172,7 @@ pub(crate) fn resolve_surface_size_with_children<M: 'static, R: RenderBackend>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn measure_element_intrinsic<M: 'static>(
     el: &Element<M>,
     parent_rect: Bounds,
@@ -156,7 +180,35 @@ pub(crate) fn measure_element_intrinsic<M: 'static>(
     renderer: &mut impl RenderBackend,
     assets: &AssetCache,
     frame_seq: u64,
+    prev_nodes: &[RetainedNode<M>],
+    cache: &mut IntrinsicCache,
 ) -> LogicalSize {
+    measure_element_intrinsic_inner(
+        el,
+        parent_rect,
+        scale,
+        renderer,
+        assets,
+        frame_seq,
+        prev_nodes,
+        cache,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_element_intrinsic_inner<M: 'static>(
+    el: &Element<M>,
+    parent_rect: Bounds,
+    scale: ScaleFactor,
+    renderer: &mut impl RenderBackend,
+    assets: &AssetCache,
+    frame_seq: u64,
+    prev_nodes: &[RetainedNode<M>],
+    cache: &mut IntrinsicCache,
+) -> (LogicalSize, bool) {
+    let pw_bits = parent_rect.width.0.to_bits();
+    let ph_bits = parent_rect.height.0.to_bits();
     match &el.kind {
         ElementKind::Text(t) => {
             let max_w = match t.common.size.width {
@@ -165,25 +217,28 @@ pub(crate) fn measure_element_intrinsic<M: 'static>(
                 Length::Fill => Some(parent_rect.width),
                 Length::Auto => None,
             };
-            renderer.measure_text(
-                &t.content,
-                crate::text::TextMeasureStyle {
-                    font_size: t.font_size,
-                    line_height_multiplier: t.line_height_multiplier,
-                    max_width: max_w,
-                    font: &t.font,
-                    align: t.align,
-                    bounds_mode: t.bounds_mode,
-                    overflow: t.overflow,
-                    max_lines: t.max_lines,
-                    spans: t.spans.as_deref(),
-                },
-                scale,
-                frame_seq,
+            (
+                renderer.measure_text(
+                    &t.content,
+                    crate::text::TextMeasureStyle {
+                        font_size: t.font_size,
+                        line_height_multiplier: t.line_height_multiplier,
+                        max_width: max_w,
+                        font: &t.font,
+                        align: t.align,
+                        bounds_mode: t.bounds_mode,
+                        overflow: t.overflow,
+                        max_lines: t.max_lines,
+                        spans: t.spans.as_deref(),
+                    },
+                    scale,
+                    frame_seq,
+                ),
+                true,
             )
         }
         ElementKind::Image(img) => {
-            if let Some(sr) = img.source_rect {
+            let sz = if let Some(sr) = img.source_rect {
                 LogicalSize::new(LogicalPx(sr.width as f32), LogicalPx(sr.height as f32))
             } else if let Some((w, h)) = assets.dimensions_of(img.asset.id) {
                 LogicalSize::new(LogicalPx(w as f32), LogicalPx(h as f32))
@@ -192,7 +247,8 @@ pub(crate) fn measure_element_intrinsic<M: 'static>(
                     LogicalPx(img.asset.width as f32),
                     LogicalPx(img.asset.height as f32),
                 )
-            }
+            };
+            (sz, true)
         }
         ElementKind::Sprite(sp) => {
             let active_idx = match &sp.mode {
@@ -203,74 +259,186 @@ pub(crate) fn measure_element_intrinsic<M: 'static>(
                     .map_or(0, |a| a.frames.first_frame()),
             };
             let (_, _, fw, fh) = sp.sheet.frame_source_rect(active_idx);
-            LogicalSize::new(LogicalPx(fw as f32), LogicalPx(fh as f32))
+            (
+                LogicalSize::new(LogicalPx(fw as f32), LogicalPx(fh as f32)),
+                true,
+            )
         }
-        ElementKind::Rect(_) | ElementKind::Canvas(_) => LogicalSize::ZERO,
+        ElementKind::Rect(_) | ElementKind::Canvas(_) => (LogicalSize::ZERO, true),
         ElementKind::Group(g) => {
+            if g.children.is_empty() {
+                return (LogicalSize::ZERO, true);
+            }
+            let cache_key = (g.children.as_ptr() as usize, pw_bits, ph_bits);
+            if let Some(&cached) = cache.get(&cache_key) {
+                return (cached, true);
+            }
             let mut max_w = LogicalPx::ZERO;
             let mut max_h = LogicalPx::ZERO;
+            let mut cacheable = true;
             for ch in g.children.iter() {
-                let s =
-                    measure_element_intrinsic(ch, parent_rect, scale, renderer, assets, frame_seq);
+                let (s, ch_ok) = measure_element_intrinsic_inner(
+                    ch,
+                    parent_rect,
+                    scale,
+                    renderer,
+                    assets,
+                    frame_seq,
+                    prev_nodes,
+                    cache,
+                );
+                cacheable &= ch_ok;
                 if let Some(c) = ch.common() {
                     let cw = resolve_intrinsic_child(c.size.width, s.width);
                     let ch_h = resolve_intrinsic_child(c.size.height, s.height);
                     max_w = max_w.max(cw);
                     max_h = max_h.max(ch_h);
+                } else {
+                    max_w = max_w.max(s.width);
+                    max_h = max_h.max(s.height);
                 }
             }
-            LogicalSize::new(max_w, max_h)
+            let sz = LogicalSize::new(max_w, max_h);
+            if cacheable {
+                cache.insert(cache_key, sz);
+            }
+            (sz, cacheable)
         }
         ElementKind::Row(r) => {
+            if r.children.is_empty() {
+                return (
+                    LogicalSize::new(
+                        r.padding.left + r.padding.right,
+                        r.padding.top + r.padding.bottom,
+                    ),
+                    true,
+                );
+            }
+            let cache_key = (r.children.as_ptr() as usize, pw_bits, ph_bits);
+            if let Some(&cached) = cache.get(&cache_key) {
+                return (cached, true);
+            }
             let mut sum_w = LogicalPx::ZERO;
             let mut max_h = LogicalPx::ZERO;
             let mut count = 0usize;
+            let mut cacheable = true;
             for ch in r.children.iter() {
-                let s =
-                    measure_element_intrinsic(ch, parent_rect, scale, renderer, assets, frame_seq);
+                let (s, ch_ok) = measure_element_intrinsic_inner(
+                    ch,
+                    parent_rect,
+                    scale,
+                    renderer,
+                    assets,
+                    frame_seq,
+                    prev_nodes,
+                    cache,
+                );
+                cacheable &= ch_ok;
                 if let Some(c) = ch.common() {
                     let cw = resolve_intrinsic_child(c.size.width, s.width);
                     let ch_h = resolve_intrinsic_child(c.size.height, s.height);
                     sum_w = sum_w + cw;
                     max_h = max_h.max(ch_h);
                     count += 1;
+                } else {
+                    sum_w = sum_w + s.width;
+                    max_h = max_h.max(s.height);
+                    count += 1;
                 }
             }
             if count > 1 {
                 sum_w = sum_w + r.gap * ((count - 1) as f32);
             }
-            LogicalSize::new(
+            let sz = LogicalSize::new(
                 sum_w + r.padding.left + r.padding.right,
                 max_h + r.padding.top + r.padding.bottom,
-            )
+            );
+            if cacheable {
+                cache.insert(cache_key, sz);
+            }
+            (sz, cacheable)
         }
         ElementKind::Column(c) => {
+            if c.children.is_empty() {
+                return (
+                    LogicalSize::new(
+                        c.padding.left + c.padding.right,
+                        c.padding.top + c.padding.bottom,
+                    ),
+                    true,
+                );
+            }
+            let cache_key = (c.children.as_ptr() as usize, pw_bits, ph_bits);
+            if let Some(&cached) = cache.get(&cache_key) {
+                return (cached, true);
+            }
             let mut max_w = LogicalPx::ZERO;
             let mut sum_h = LogicalPx::ZERO;
             let mut count = 0usize;
+            let mut cacheable = true;
             for ch in c.children.iter() {
-                let s =
-                    measure_element_intrinsic(ch, parent_rect, scale, renderer, assets, frame_seq);
+                let (s, ch_ok) = measure_element_intrinsic_inner(
+                    ch,
+                    parent_rect,
+                    scale,
+                    renderer,
+                    assets,
+                    frame_seq,
+                    prev_nodes,
+                    cache,
+                );
+                cacheable &= ch_ok;
                 if let Some(cm) = ch.common() {
                     let cw = resolve_intrinsic_child(cm.size.width, s.width);
                     let ch_h = resolve_intrinsic_child(cm.size.height, s.height);
                     max_w = max_w.max(cw);
                     sum_h = sum_h + ch_h;
                     count += 1;
+                } else {
+                    max_w = max_w.max(s.width);
+                    sum_h = sum_h + s.height;
+                    count += 1;
                 }
             }
             if count > 1 {
                 sum_h = sum_h + c.gap * ((count - 1) as f32);
             }
-            LogicalSize::new(
+            let sz = LogicalSize::new(
                 max_w + c.padding.left + c.padding.right,
                 sum_h + c.padding.top + c.padding.bottom,
-            )
+            );
+            if cacheable {
+                cache.insert(cache_key, sz);
+            }
+            (sz, cacheable)
         }
-        ElementKind::Clip(c) => c.child.first().map_or(LogicalSize::ZERO, |ch| {
-            measure_element_intrinsic(ch, parent_rect, scale, renderer, assets, frame_seq)
-        }),
-        ElementKind::MemoHit { .. } => LogicalSize::ZERO,
+        ElementKind::Clip(c) => {
+            let Some(ch) = c.child.first() else {
+                return (LogicalSize::ZERO, true);
+            };
+            let cache_key = (c.child.as_ptr() as usize, pw_bits, ph_bits);
+            if let Some(&cached) = cache.get(&cache_key) {
+                return (cached, true);
+            }
+            let (sz, cacheable) = measure_element_intrinsic_inner(
+                ch,
+                parent_rect,
+                scale,
+                renderer,
+                assets,
+                frame_seq,
+                prev_nodes,
+                cache,
+            );
+            if cacheable {
+                cache.insert(cache_key, sz);
+            }
+            (sz, cacheable)
+        }
+        ElementKind::MemoHit { key } => (
+            find_retained_size_by_key(prev_nodes, *key).unwrap_or(LogicalSize::ZERO),
+            false,
+        ),
     }
 }
 
@@ -279,11 +447,7 @@ pub(crate) fn compute_selective_input_rects<M: 'static>(
 ) -> Vec<Bounds> {
     hit_nodes
         .iter()
-        .filter(|n| {
-            n.visible
-                && n.input_enabled
-                && (n.handlers.has_pointer_handlers() || n.cursor.is_some())
-        })
+        .filter(|n| n.handlers.has_pointer_handlers() || n.cursor.is_some())
         .map(|n| n.world_bounds())
         .filter(|r| !r.is_empty())
         .collect()
@@ -309,8 +473,6 @@ mod tests {
             clip_rect: None,
             z_index: 0,
             paint_order: 0,
-            visible: true,
-            input_enabled: true,
             cursor: Some(CursorShape::Crosshair),
             handlers: EventHandlers::default(),
         };
@@ -325,8 +487,6 @@ mod tests {
             clip_rect: None,
             z_index: 0,
             paint_order: 1,
-            visible: true,
-            input_enabled: true,
             cursor: None,
             handlers: EventHandlers::default(),
         };

@@ -92,12 +92,14 @@ impl Dbus {
         let app_id = app_id.into();
         let key = hash_global_shortcuts_key(&app_id, &shortcuts);
         Subscription {
-            spec: SubscriptionSpec::GlobalShortcuts {
-                key,
-                app_id,
-                shortcuts,
-                map: FrameSharedFn::new(map),
-            },
+            spec: SubscriptionSpec::GlobalShortcuts(Box::new(
+                crate::subscription::spec::GlobalShortcutsSpec {
+                    key,
+                    app_id,
+                    shortcuts,
+                    map: FrameSharedFn::new(map),
+                },
+            )),
         }
     }
 }
@@ -108,7 +110,7 @@ impl PortalClient<'_> {
     #[must_use]
     pub fn has_global_shortcuts_blocking(&self) -> bool {
         self.0
-            .get_property(
+            .get_property_blocking(
                 DbusBus::Session,
                 PORTAL_DEST,
                 PORTAL_PATH,
@@ -126,12 +128,17 @@ impl GlobalShortcutsWorker {
         app_id: String,
         shortcuts: Vec<GlobalShortcutDescriptor>,
         sender: calloop::channel::Sender<GlobalShortcutEvent>,
+        shared_session: super::client::DbusSharedBus,
     ) -> Self {
         Self(DbusWorkerHandle::spawn(
             "waywi-global-shortcuts",
             move |stop_sig| {
                 futures_lite::future::block_on(run_portal_worker(
-                    app_id, shortcuts, sender, stop_sig,
+                    app_id,
+                    shortcuts,
+                    sender,
+                    shared_session,
+                    stop_sig,
                 ));
             },
         ))
@@ -142,9 +149,12 @@ async fn run_portal_worker(
     app_id: String,
     shortcuts: Vec<GlobalShortcutDescriptor>,
     sender: calloop::channel::Sender<GlobalShortcutEvent>,
+    shared_session: super::client::DbusSharedBus,
     stop_sig: AsyncStopSignal,
 ) {
-    let Ok(conn) = zbus::Connection::session().await else {
+    let Ok(conn) =
+        super::client::connect_shared_bus_async(DbusBus::Session, &shared_session).await
+    else {
         let _ = sender.send(GlobalShortcutEvent::Unavailable(
             "session D-Bus connection unavailable".to_owned(),
         ));

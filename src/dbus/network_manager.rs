@@ -1275,35 +1275,33 @@ pub(crate) fn parse_saved_connection(
     })
 }
 
+struct WifiDeviceApSource {
+    dev_path: String,
+    active_ap: Option<String>,
+    ap_paths: Vec<String>,
+}
+
 async fn collect_wifi_access_points(
     conn: &zbus::Connection,
-    device_paths: &[String],
+    wifi_devices: &[WifiDeviceApSource],
     saved_connections: &[NmSavedConnection],
 ) -> Vec<NmAccessPoint> {
     let mut by_ssid: HashMap<String, NmAccessPoint> = HashMap::new();
 
-    for dev_path in device_paths.iter().take(32) {
-        let Ok(dev_props) = get_all(conn, NM_DEST, dev_path, NM_DEVICE_IFACE).await else {
-            continue;
-        };
-        if dict_u32(&dev_props, "DeviceType") != Some(2) {
-            continue;
-        }
-        let Ok(wifi_props) = get_all(conn, NM_DEST, dev_path, NM_WIRELESS_IFACE).await else {
-            continue;
-        };
-        let active_ap = dict_object_path(&wifi_props, "ActiveAccessPoint");
-        let ap_paths = dict_str_vec(&wifi_props, "AccessPoints");
+    for wifi in wifi_devices.iter().take(32) {
+        let ap_paths: Vec<String> = wifi.ap_paths.iter().take(128).cloned().collect();
+        let fetched = super::worker::map_bounded_concurrent(ap_paths, 8, |ap_path| async move {
+            let props = get_all(conn, NM_DEST, &ap_path, NM_AP_IFACE).await.ok()?;
+            Some((ap_path, props))
+        })
+        .await;
 
-        for ap_path in ap_paths.into_iter().take(128) {
-            let Ok(ap_props) = get_all(conn, NM_DEST, &ap_path, NM_AP_IFACE).await else {
-                continue;
-            };
+        for (ap_path, ap_props) in fetched.into_iter().flatten() {
             if let Some(candidate) = build_access_point_entry(
-                dev_path,
+                &wifi.dev_path,
                 ap_path,
                 &ap_props,
-                active_ap.as_deref(),
+                wifi.active_ap.as_deref(),
                 saved_connections,
             ) {
                 merge_access_point_candidate(&mut by_ssid, candidate);
@@ -1474,26 +1472,31 @@ async fn read_nm_snapshot_cached(
     let root = get_all(conn, NM_DEST, NM_PATH, NM_IFACE).await?;
     let primary_path = dict_object_path(&root, "PrimaryConnection");
 
-    let mut primary_id = None;
-    let mut active_connections = Vec::new();
-    for path in dict_str_vec(&root, "ActiveConnections")
+    let active_paths: Vec<String> = dict_str_vec(&root, "ActiveConnections")
         .into_iter()
         .take(64)
-    {
-        let Ok(active_conn) = get_all(conn, NM_DEST, &path, NM_ACTIVE_IFACE).await else {
-            continue;
-        };
-        let is_vpn = dict_bool(&active_conn, "Vpn").unwrap_or(false);
-        let vpn_state = if is_vpn {
-            get_all(conn, NM_DEST, &path, NM_VPN_IFACE)
-                .await
-                .ok()
-                .and_then(|vp| dict_u32(&vp, "VpnState"))
-                .map(NmVpnState::from_u32)
-        } else {
-            None
-        };
-        let conn_info = parse_active_connection(path.clone(), &active_conn, vpn_state);
+        .collect();
+    let active_results =
+        super::worker::map_bounded_concurrent(active_paths, 8, |path| async move {
+            let active_conn = get_all(conn, NM_DEST, &path, NM_ACTIVE_IFACE).await.ok()?;
+            let is_vpn = dict_bool(&active_conn, "Vpn").unwrap_or(false);
+            let vpn_state = if is_vpn {
+                get_all(conn, NM_DEST, &path, NM_VPN_IFACE)
+                    .await
+                    .ok()
+                    .and_then(|vp| dict_u32(&vp, "VpnState"))
+                    .map(NmVpnState::from_u32)
+            } else {
+                None
+            };
+            let conn_info = parse_active_connection(path.clone(), &active_conn, vpn_state);
+            Some((path, conn_info))
+        })
+        .await;
+
+    let mut primary_id = None;
+    let mut active_connections = Vec::with_capacity(active_results.len());
+    for (path, conn_info) in active_results.into_iter().flatten() {
         if primary_path.as_deref() == Some(path.as_str()) && !conn_info.id.is_empty() {
             primary_id = Some(conn_info.id.clone());
         }
@@ -1504,42 +1507,60 @@ async fn read_nm_snapshot_cached(
         .into_iter()
         .take(64)
         .collect();
-    let mut devices = Vec::new();
-    for dev_path in &device_paths {
-        let Ok(dev) = get_all(conn, NM_DEST, dev_path, NM_DEVICE_IFACE).await else {
-            continue;
-        };
-        let device_type = NmDeviceType::from_u32(dict_u32(&dev, "DeviceType").unwrap_or(0));
-        let ip4_address = if let Some(ip_path) = dict_object_path(&dev, "Ip4Config") {
-            get_all(conn, NM_DEST, &ip_path, NM_IP4_IFACE)
+    let device_results =
+        super::worker::map_bounded_concurrent(device_paths, 8, |dev_path| async move {
+            let dev = get_all(conn, NM_DEST, &dev_path, NM_DEVICE_IFACE)
                 .await
-                .ok()
-                .and_then(|ip_props| extract_first_ipv4(ip_props.get("AddressData")))
-        } else {
-            None
-        };
-
-        let wifi_metrics = if device_type == NmDeviceType::Wifi {
-            if let Ok(wifi) = get_all(conn, NM_DEST, dev_path, NM_WIRELESS_IFACE).await {
-                let ap_info = if let Some(ap_path) = dict_object_path(&wifi, "ActiveAccessPoint") {
-                    get_all(conn, NM_DEST, &ap_path, NM_AP_IFACE).await.ok()
+                .ok()?;
+            let device_type = NmDeviceType::from_u32(dict_u32(&dev, "DeviceType").unwrap_or(0));
+            let ip4_fut = async {
+                if let Some(ip_path) = dict_object_path(&dev, "Ip4Config") {
+                    get_all(conn, NM_DEST, &ip_path, NM_IP4_IFACE)
+                        .await
+                        .ok()
+                        .and_then(|ip_props| extract_first_ipv4(ip_props.get("AddressData")))
                 } else {
                     None
-                };
-                parse_wifi_metrics(&wifi, ap_info.as_ref())
-            } else {
-                (None, None, None)
-            }
-        } else {
-            (None, None, None)
-        };
+                }
+            };
+            let wifi_fut = async {
+                if device_type == NmDeviceType::Wifi {
+                    if let Ok(wifi) = get_all(conn, NM_DEST, &dev_path, NM_WIRELESS_IFACE).await {
+                        let active_ap = dict_object_path(&wifi, "ActiveAccessPoint");
+                        let ap_paths = dict_str_vec(&wifi, "AccessPoints");
+                        let ap_info = if let Some(ref ap_path) = active_ap {
+                            get_all(conn, NM_DEST, ap_path, NM_AP_IFACE).await.ok()
+                        } else {
+                            None
+                        };
+                        let metrics = parse_wifi_metrics(&wifi, ap_info.as_ref());
+                        let ap_source = WifiDeviceApSource {
+                            dev_path: dev_path.clone(),
+                            active_ap,
+                            ap_paths,
+                        };
+                        (metrics, Some(ap_source))
+                    } else {
+                        ((None, None, None), None)
+                    }
+                } else {
+                    ((None, None, None), None)
+                }
+            };
+            let (ip4_address, (wifi_metrics, ap_source)) =
+                futures_lite::future::zip(ip4_fut, wifi_fut).await;
+            let info = parse_device_info(dev_path, &dev, ip4_address, wifi_metrics);
+            Some((info, ap_source))
+        })
+        .await;
 
-        devices.push(parse_device_info(
-            dev_path.clone(),
-            &dev,
-            ip4_address,
-            wifi_metrics,
-        ));
+    let mut devices = Vec::with_capacity(device_results.len());
+    let mut wifi_ap_sources = Vec::new();
+    for (info, ap_source) in device_results.into_iter().flatten() {
+        devices.push(info);
+        if let Some(src) = ap_source {
+            wifi_ap_sources.push(src);
+        }
     }
 
     let now = Instant::now();
@@ -1553,7 +1574,7 @@ async fn read_nm_snapshot_cached(
         cache.access_points.clear();
     } else if refresh_aps || cache.last_ap_fetch.is_none() {
         cache.access_points =
-            collect_wifi_access_points(conn, &device_paths, &cache.saved_connections).await;
+            collect_wifi_access_points(conn, &wifi_ap_sources, &cache.saved_connections).await;
         cache.last_ap_fetch = Some(now);
     }
 

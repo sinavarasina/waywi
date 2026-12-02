@@ -7,7 +7,7 @@ use crate::asset::types::DecodedImage;
 use crate::error::{Result, WaywiError};
 
 #[cfg(feature = "image-webp")]
-use super::{premultiply_rgb_or_rgba, validate_dimensions};
+use super::{premultiply_rgb_or_rgba, premultiply_rgba_in_place, validate_dimensions};
 
 #[cfg(feature = "image-webp")]
 const WEBP_DECODER_MEM_LIMIT: usize = 64 * 1024 * 1024;
@@ -41,7 +41,23 @@ pub(super) fn decode(bytes: &[u8], revision: u64) -> Result<DecodedImage> {
             .map_err(|e| WaywiError::AssetDecode(format!("WebP decode failed: {e}")))?;
     }
 
-    let premul = premultiply_rgb_or_rgba(&raw, width, height, has_alpha)?;
+    let premul = if has_alpha {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| WaywiError::AssetDecode("WebP pixel buffer overflow".to_owned()))?;
+        if raw.len() < expected {
+            return Err(WaywiError::AssetDecode(format!(
+                "decoded WebP buffer too small ({} < {expected} bytes)",
+                raw.len()
+            )));
+        }
+        raw.truncate(expected);
+        premultiply_rgba_in_place(&mut raw);
+        raw
+    } else {
+        premultiply_rgb_or_rgba(&raw, width, height, false)?
+    };
     Ok(DecodedImage {
         width,
         height,

@@ -1,11 +1,14 @@
 //! Premultiplied bitmap/sprite/canvas blitting for [`SoftwareRenderer`].
 
+use crate::geometry::BufferRect;
 use crate::image::{ImageFilter, ImageFit};
 use crate::render::retained::DrawCommand;
 use crate::render::software::fast_path::{BlitSource, fast_blit_premultiplied_1to1};
 #[cfg(feature = "renderer-software")]
-use crate::render::software::path::build_clip_mask;
+use crate::render::software::path::build_pushed_clip_mask;
 use crate::render::software::raster::TileTarget;
+#[cfg(feature = "renderer-software")]
+use crate::render::style::CornerRadius;
 
 pub(super) fn draw_bitmap_region(
     tile: &mut TileTarget<'_>,
@@ -36,14 +39,33 @@ pub(super) fn draw_bitmap_region(
     );
     let draw_w_px = dw * scale_f;
     let draw_h_px = dh * scale_f;
+    let clip_to_box = matches!(fit, ImageFit::Cover | ImageFit::Original);
 
-    // Fast path: axis-aligned 1:1 pixel blit with no scaling, flipping, or rotation.
+    // Fast path: axis-aligned 1:1 pixel blit with no scaling, flipping, rotation, or rounded clip.
     if cmd.affine.is_axis_aligned_unscaled()
+        && !tile.has_non_rect_clip
         && (draw_w_px - sw as f32).abs() < 0.5
         && (draw_h_px - sh as f32).abs() < 0.5
     {
         let draw_x_px = (dx + cmd.affine.tx) * scale_f - tile.origin_x as f32;
         let draw_y_px = (dy + cmd.affine.ty) * scale_f - tile.origin_y as f32;
+        let prev_clip = tile.pixels.clip;
+        if clip_to_box {
+            let bx = ((cmd.local_rect.x.0 + cmd.affine.tx) * scale_f).floor() as i32 - tile.origin_x;
+            let by = ((cmd.local_rect.y.0 + cmd.affine.ty) * scale_f).floor() as i32 - tile.origin_y;
+            let bw = (cmd.local_rect.width.0 * scale_f).ceil().max(0.0) as i32;
+            let bh = (cmd.local_rect.height.0 * scale_f).ceil().max(0.0) as i32;
+            let box_rect = BufferRect {
+                x: bx,
+                y: by,
+                width: bw,
+                height: bh,
+            };
+            let Some(inter) = prev_clip.intersect(box_rect) else {
+                return;
+            };
+            tile.pixels.clip = inter;
+        }
         fast_blit_premultiplied_1to1(
             &mut tile.pixels,
             draw_x_px.round() as i32,
@@ -51,6 +73,7 @@ pub(super) fn draw_bitmap_region(
             src,
             cmd.opacity,
         );
+        tile.pixels.clip = prev_clip;
     } else {
         #[cfg(feature = "renderer-software")]
         if let Some(mut pixmap) =
@@ -110,8 +133,44 @@ pub(super) fn draw_bitmap_region(
                     quality,
                     blend_mode: tiny_skia::BlendMode::SourceOver,
                 };
-                let mask = build_clip_mask(tile.pixels.width, tile.pixels.height, tile.pixels.clip);
-                pixmap.draw_pixmap(0, 0, src_ref, &paint, transform, mask.as_ref());
+                let box_mask = if clip_to_box {
+                    let bx = ((cmd.local_rect.x.0 + cmd.affine.tx) * scale_f).floor() as i32
+                        - tile.origin_x;
+                    let by = ((cmd.local_rect.y.0 + cmd.affine.ty) * scale_f).floor() as i32
+                        - tile.origin_y;
+                    let bw = (cmd.local_rect.width.0 * scale_f).ceil().max(0.0) as i32;
+                    let bh = (cmd.local_rect.height.0 * scale_f).ceil().max(0.0) as i32;
+                    let inter = tile
+                        .pixels
+                        .clip
+                        .intersect(BufferRect {
+                            x: bx,
+                            y: by,
+                            width: bw,
+                            height: bh,
+                        })
+                        .unwrap_or_default();
+                    build_pushed_clip_mask(
+                        tile.pixels.width,
+                        tile.pixels.height,
+                        tile.origin_x,
+                        tile.origin_y,
+                        cmd.local_rect,
+                        CornerRadius::ZERO,
+                        cmd.affine,
+                        scale_f,
+                        inter,
+                        tile.clip_mask,
+                    )
+                } else {
+                    None
+                };
+                let mask_ref = if clip_to_box {
+                    box_mask.as_ref().or(tile.clip_mask)
+                } else {
+                    tile.clip_mask
+                };
+                pixmap.draw_pixmap(0, 0, src_ref, &paint, transform, mask_ref);
             }
         }
     }

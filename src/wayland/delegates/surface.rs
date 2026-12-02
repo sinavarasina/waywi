@@ -132,7 +132,6 @@ impl OutputHandler for WaylandState {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
-        self.refresh_outputs();
         self.events.push_back(WaylandEvent::OutputsChanged);
     }
 
@@ -142,7 +141,6 @@ impl OutputHandler for WaylandState {
         _qh: &QueueHandle<Self>,
         _output: wl_output::WlOutput,
     ) {
-        self.refresh_outputs();
         self.events.push_back(WaylandEvent::OutputsChanged);
     }
 

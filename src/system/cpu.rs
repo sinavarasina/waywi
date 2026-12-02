@@ -1,3 +1,6 @@
+use std::fs::File;
+use std::io::Read;
+use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::error::Result;
@@ -108,6 +111,8 @@ impl CpuSnapshot {
 pub struct CpuSampler {
     prev_total: Option<CpuCounters>,
     prev_cores: Vec<CpuCounters>,
+    cpufreq_paths: Vec<Option<PathBuf>>,
+    stat_buf: String,
     sample_reads: u64,
 }
 
@@ -123,6 +128,8 @@ impl CpuSampler {
         Self {
             prev_total: None,
             prev_cores: Vec::new(),
+            cpufreq_paths: Vec::new(),
+            stat_buf: String::new(),
             sample_reads: 0,
         }
     }
@@ -131,6 +138,10 @@ impl CpuSampler {
         self.prev_total = None;
         self.prev_cores.clear();
         self.prev_cores.shrink_to_fit();
+        self.cpufreq_paths.clear();
+        self.cpufreq_paths.shrink_to_fit();
+        self.stat_buf.clear();
+        self.stat_buf.shrink_to_fit();
     }
 
     #[must_use]
@@ -138,22 +149,47 @@ impl CpuSampler {
         self.sample_reads
     }
 
-    /// Reads `/proc/stat`, `/proc/loadavg`, and `cpufreq` sysfs once, always returning a
-    /// [`CpuSnapshot`] (with `0.0` utilization on the initial baseline read or if `/proc/stat`
-    /// cannot be read).
-    pub fn sample_snapshot(&mut self) -> CpuSnapshot {
+    fn read_proc_stat_into_buf(&mut self) -> Result<()> {
+        self.stat_buf.clear();
+        File::open("/proc/stat")?.read_to_string(&mut self.stat_buf)?;
+        Ok(())
+    }
+
+    fn read_cached_per_core_freq_khz(&mut self, logical_cores: usize) -> Vec<u64> {
+        if self.cpufreq_paths.len() != logical_cores {
+            self.cpufreq_paths.clear();
+            self.cpufreq_paths.reserve(logical_cores);
+            for core in 0..logical_cores {
+                let scaling =
+                    PathBuf::from(format!("/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_cur_freq"));
+                if scaling.exists() {
+                    self.cpufreq_paths.push(Some(scaling));
+                } else {
+                    let info = PathBuf::from(format!(
+                        "/sys/devices/system/cpu/cpu{core}/cpufreq/cpuinfo_cur_freq"
+                    ));
+                    self.cpufreq_paths.push(info.exists().then_some(info));
+                }
+            }
+        }
+        let mut freqs = Vec::with_capacity(logical_cores);
+        for path in self.cpufreq_paths.iter().flatten() {
+            if let Some(v) = read_sysfs_u64(path) {
+                freqs.push(v);
+            }
+        }
+        freqs
+    }
+
+    /// Reads `/proc/stat`, `/proc/loadavg`, and `cpufreq` sysfs once, returning a [`CpuSnapshot`]
+    /// (with `0.0` utilization on the initial baseline read).
+    pub fn sample_snapshot(&mut self) -> Result<CpuSnapshot> {
         let now = Instant::now();
-        let Ok(contents) = std::fs::read_to_string("/proc/stat") else {
-            return CpuSnapshot {
-                total_percent: 0.0,
-                per_core_percent: Vec::new(),
-                per_core_freq_khz: Vec::new(),
-                load_avg: read_load_average().unwrap_or_default(),
-                logical_cores: 0,
-                timestamp: now,
-            };
-        };
-        let mut snap = match self.feed_proc_stat(&contents, now) {
+        self.read_proc_stat_into_buf()?;
+        let buf = std::mem::take(&mut self.stat_buf);
+        let fed = self.feed_proc_stat(&buf, now);
+        self.stat_buf = buf;
+        let mut snap = match fed {
             Some(snap) => snap,
             None => {
                 let logical_cores = self.prev_cores.len();
@@ -167,19 +203,22 @@ impl CpuSampler {
                 }
             }
         };
-        snap.per_core_freq_khz = read_per_core_freq_khz(snap.logical_cores);
+        snap.per_core_freq_khz = self.read_cached_per_core_freq_khz(snap.logical_cores);
         snap.load_avg = read_load_average().unwrap_or_default();
-        snap
+        Ok(snap)
     }
 
     /// Reads `/proc/stat`, `/proc/loadavg`, and `cpufreq` sysfs once, returning `Some(CpuSnapshot)`
     /// once two `/proc/stat` samples exist.
     pub fn sample_proc_stat(&mut self) -> Result<Option<CpuSnapshot>> {
-        let contents = std::fs::read_to_string("/proc/stat")?;
-        let Some(mut snap) = self.feed_proc_stat(&contents, Instant::now()) else {
+        self.read_proc_stat_into_buf()?;
+        let buf = std::mem::take(&mut self.stat_buf);
+        let fed = self.feed_proc_stat(&buf, Instant::now());
+        self.stat_buf = buf;
+        let Some(mut snap) = fed else {
             return Ok(None);
         };
-        snap.per_core_freq_khz = read_per_core_freq_khz(snap.logical_cores);
+        snap.per_core_freq_khz = self.read_cached_per_core_freq_khz(snap.logical_cores);
         snap.load_avg = read_load_average().unwrap_or_default();
         Ok(Some(snap))
     }
@@ -254,19 +293,4 @@ fn parse_counter_fields<'a>(mut parts: impl Iterator<Item = &'a str>) -> CpuCoun
         softirq: next_u64(),
         steal: next_u64(),
     }
-}
-
-fn read_per_core_freq_khz(logical_cores: usize) -> Vec<u64> {
-    let mut freqs = Vec::with_capacity(logical_cores);
-    for core in 0..logical_cores {
-        let scaling = format!("/sys/devices/system/cpu/cpu{core}/cpufreq/scaling_cur_freq");
-        let khz = read_sysfs_u64(std::path::Path::new(&scaling)).or_else(|| {
-            let info = format!("/sys/devices/system/cpu/cpu{core}/cpufreq/cpuinfo_cur_freq");
-            read_sysfs_u64(std::path::Path::new(&info))
-        });
-        if let Some(v) = khz {
-            freqs.push(v);
-        }
-    }
-    freqs
 }

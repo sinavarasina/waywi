@@ -34,6 +34,67 @@ pub(super) fn build_clip_mask(
     Some(mask)
 }
 
+/// Builds (or intersects with `parent_mask`) a clip mask for a rectangular or rounded `Clip`
+/// command, cached once per `ClipPush` instead of rebuilt on every draw call.
+#[cfg(feature = "renderer-software")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_pushed_clip_mask(
+    tile_w: u32,
+    tile_h: u32,
+    origin_x: i32,
+    origin_y: i32,
+    rect: Bounds,
+    corner_radius: CornerRadius,
+    affine: crate::geometry::Affine2D,
+    scale_f: f32,
+    intersected_rect: BufferRect,
+    parent_mask: Option<&tiny_skia::Mask>,
+) -> Option<tiny_skia::Mask> {
+    let is_rounded = !corner_radius.is_zero() || !affine.is_axis_aligned_unscaled();
+    if !is_rounded {
+        if let Some(pm) = parent_mask {
+            let mut next = pm.clone();
+            if let Some(cr) = tiny_skia::Rect::from_xywh(
+                intersected_rect.x as f32,
+                intersected_rect.y as f32,
+                intersected_rect.width as f32,
+                intersected_rect.height as f32,
+            ) {
+                let cpath = tiny_skia::PathBuilder::from_rect(cr);
+                next.intersect_path(
+                    &cpath,
+                    tiny_skia::FillRule::Winding,
+                    false,
+                    tiny_skia::Transform::identity(),
+                );
+            } else {
+                next.clear();
+            }
+            return Some(next);
+        }
+        return build_clip_mask(tile_w, tile_h, intersected_rect);
+    }
+
+    let path = build_rounded_rect_path(rect, corner_radius, scale_f)?;
+    let skia_tf = tiny_skia::Transform::from_row(
+        affine.a,
+        affine.b,
+        affine.c,
+        affine.d,
+        affine.tx * scale_f - origin_x as f32,
+        affine.ty * scale_f - origin_y as f32,
+    );
+    if let Some(pm) = parent_mask {
+        let mut next = pm.clone();
+        next.intersect_path(&path, tiny_skia::FillRule::Winding, true, skia_tf);
+        Some(next)
+    } else {
+        let mut mask = tiny_skia::Mask::new(tile_w, tile_h)?;
+        mask.fill_path(&path, tiny_skia::FillRule::Winding, true, skia_tf);
+        Some(mask)
+    }
+}
+
 #[cfg(feature = "renderer-software")]
 pub(crate) fn build_rounded_rect_path(
     rect: Bounds,
@@ -52,7 +113,8 @@ pub(crate) fn build_rounded_rect_path(
         return Some(tiny_skia::PathBuilder::from_rect(r));
     }
 
-    let [tl, tr, br, bl] = radius.clamped(w, h, 1.0);
+    let [tl, tr, br, bl] =
+        radius.clamped(crate::geometry::LogicalSize::new(rect.width, rect.height), scale);
 
     // Kappa approximation for quarter-circle cubic Beziers.
     const K: f32 = 0.552_284_8;
@@ -127,10 +189,8 @@ pub(crate) fn to_tiny_skia_path(builder: &PathBuilder, scale: f32) -> Option<tin
 
 #[cfg(feature = "renderer-software")]
 fn to_skia_stops(stops: &[GradientStop], opacity: f32) -> Vec<tiny_skia::GradientStop> {
-    let mut sorted: Vec<GradientStop> = stops.to_vec();
-    sorted.sort_by(|a, b| a.offset.total_cmp(&b.offset));
-    sorted
-        .into_iter()
+    stops
+        .iter()
         .map(|s| {
             let c = s.color.with_opacity(opacity);
             tiny_skia::GradientStop::new(
@@ -169,8 +229,8 @@ pub(crate) fn build_skia_fill_paint<'a>(
         }
         Fill::Linear(g) => {
             let stops = to_skia_stops(&g.stops, opacity);
-            let start = tiny_skia::Point::from_xy(rx + g.start.x.0 * rw, ry + g.start.y.0 * rh);
-            let mut end = tiny_skia::Point::from_xy(rx + g.end.x.0 * rw, ry + g.end.y.0 * rh);
+            let start = tiny_skia::Point::from_xy(rx + g.start.x * rw, ry + g.start.y * rh);
+            let mut end = tiny_skia::Point::from_xy(rx + g.end.x * rw, ry + g.end.y * rh);
             if (end.x - start.x).abs() < 1e-4 && (end.y - start.y).abs() < 1e-4 {
                 end.x += 1.0;
             }
@@ -184,7 +244,7 @@ pub(crate) fn build_skia_fill_paint<'a>(
         }
         Fill::Radial(g) => {
             let stops = to_skia_stops(&g.stops, opacity);
-            let center = tiny_skia::Point::from_xy(rx + g.center.x.0 * rw, ry + g.center.y.0 * rh);
+            let center = tiny_skia::Point::from_xy(rx + g.center.x * rw, ry + g.center.y * rh);
             let radius = (g.radius * rw.max(rh)).max(0.5);
             paint.shader = tiny_skia::RadialGradient::new(
                 center,
@@ -278,5 +338,23 @@ pub(crate) fn draw_skia_box_shadow(
             paint.set_color_rgba8(base_color.r, base_color.g, base_color.b, layer_a);
             pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, transform, mask);
         }
+    }
+}
+
+#[cfg(all(test, feature = "renderer-software"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rounded_rect_path_scales_corner_radii_by_dpi() {
+        let rect = Bounds::from_xywh(0.0, 0.0, 100.0, 40.0);
+        let radius = CornerRadius::all(LogicalPx(10.0));
+        let path_1x = build_rounded_rect_path(rect, radius, 1.0).expect("1x path");
+        let path_2x = build_rounded_rect_path(rect, radius, 2.0).expect("2x path");
+        let p1 = path_1x.points()[0];
+        let p2 = path_2x.points()[0];
+        // First MoveTo is `(x + tl, y)`: at 1x -> 10.0, at 2x -> 20.0.
+        assert!((p1.x - 10.0).abs() < 0.01, "expected 10.0, got {}", p1.x);
+        assert!((p2.x - 20.0).abs() < 0.01, "expected 20.0, got {}", p2.x);
     }
 }

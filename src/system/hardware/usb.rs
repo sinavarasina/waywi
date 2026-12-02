@@ -3,7 +3,10 @@
 use std::path::Path;
 
 use crate::error::Result;
-use crate::system::sysfs::{read_sysfs_string, read_sysfs_u32};
+use crate::system::sysfs::{
+    read_sysfs_hex_u8, read_sysfs_hex_u16, read_sysfs_parse, read_sysfs_stack, read_sysfs_string,
+    read_sysfs_u32,
+};
 
 /// Connected USB device descriptor read from `/sys/bus/usb/devices/<node>`.
 #[derive(Debug, Clone, PartialEq)]
@@ -77,10 +80,10 @@ pub fn read_usb_devices_from(base: &Path) -> Result<Vec<UsbDevice>> {
         if !dir.is_dir() {
             continue;
         }
-        let Some(vendor_id) = read_hex_u16(&dir.join("idVendor")) else {
+        let Some(vendor_id) = read_sysfs_hex_u16(&dir.join("idVendor")) else {
             continue;
         };
-        let Some(product_id) = read_hex_u16(&dir.join("idProduct")) else {
+        let Some(product_id) = read_sysfs_hex_u16(&dir.join("idProduct")) else {
             continue;
         };
         let bus_num = read_sysfs_u32(&dir.join("busnum"))
@@ -89,15 +92,15 @@ pub fn read_usb_devices_from(base: &Path) -> Result<Vec<UsbDevice>> {
         let dev_num = read_sysfs_u32(&dir.join("devnum"))
             .and_then(|v| u16::try_from(v).ok())
             .unwrap_or(0);
-        let device_class = read_hex_u8(&dir.join("bDeviceClass")).unwrap_or(0);
-        let manufacturer = read_sysfs_string(&dir.join("manufacturer")).filter(|s| !s.is_empty());
-        let product = read_sysfs_string(&dir.join("product")).filter(|s| !s.is_empty());
-        let serial = read_sysfs_string(&dir.join("serial")).filter(|s| !s.is_empty());
-        let speed_mbps = read_sysfs_string(&dir.join("speed"))
-            .and_then(|s| s.parse::<f32>().ok())
+        let device_class = read_sysfs_hex_u8(&dir.join("bDeviceClass")).unwrap_or(0);
+        let manufacturer = read_sysfs_string(&dir.join("manufacturer"));
+        let product = read_sysfs_string(&dir.join("product"));
+        let serial = read_sysfs_string(&dir.join("serial"));
+        let speed_mbps = read_sysfs_parse::<f32>(&dir.join("speed"))
             .filter(|v| v.is_finite() && *v > 0.0);
-        let max_power_ma = read_sysfs_string(&dir.join("bMaxPower")).and_then(|s| {
-            let digits = s.trim().trim_end_matches("mA").trim();
+        let mut pwr_buf = [0u8; 64];
+        let max_power_ma = read_sysfs_stack(&dir.join("bMaxPower"), &mut pwr_buf).and_then(|s| {
+            let digits = s.trim_end_matches("mA").trim();
             digits.parse::<u32>().ok()
         });
 
@@ -122,18 +125,6 @@ pub fn read_usb_devices_from(base: &Path) -> Result<Vec<UsbDevice>> {
             .then(a.sysfs_name.cmp(&b.sysfs_name))
     });
     Ok(out)
-}
-
-fn read_hex_u16(path: &Path) -> Option<u16> {
-    let raw = read_sysfs_string(path)?;
-    let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
-    u16::from_str_radix(trimmed, 16).ok()
-}
-
-fn read_hex_u8(path: &Path) -> Option<u8> {
-    let raw = read_sysfs_string(path)?;
-    let trimmed = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
-    u8::from_str_radix(trimmed, 16).ok()
 }
 
 #[cfg(test)]

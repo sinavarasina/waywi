@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const DEFAULT_MAX_RESULTS: usize = 2048;
 
@@ -31,8 +32,9 @@ pub struct XdgIconLookup {
     pinned_theme: Option<String>,
     themes_order: Option<Vec<String>>,
     dirs: Vec<PathBuf>,
-    theme_cache: HashMap<String, Option<IconThemeInfo>>,
-    result_cache: HashMap<(String, u16), Option<PathBuf>>,
+    theme_cache: HashMap<String, Option<Arc<IconThemeInfo>>>,
+    result_cache: HashMap<(String, u16), (Option<PathBuf>, u64)>,
+    access_seq: u64,
     max_results: usize,
 }
 
@@ -60,6 +62,7 @@ impl XdgIconLookup {
             dirs: default_icon_dirs(),
             theme_cache: HashMap::new(),
             result_cache: HashMap::new(),
+            access_seq: 0,
             max_results: max_entries,
         }
     }
@@ -74,6 +77,7 @@ impl XdgIconLookup {
             dirs,
             theme_cache: HashMap::new(),
             result_cache: HashMap::new(),
+            access_seq: 0,
             max_results: DEFAULT_MAX_RESULTS,
         };
         let order = s.build_theme_chain(&primary);
@@ -84,8 +88,20 @@ impl XdgIconLookup {
     /// Updates the maximum number of cached resolution results (`0` disables result caching).
     pub fn set_max_entries(&mut self, max_entries: usize) {
         self.max_results = max_entries;
-        if self.max_results == 0 || self.result_cache.len() > self.max_results {
+        if self.max_results == 0 {
             self.result_cache.clear();
+        } else {
+            while self.result_cache.len() > self.max_results {
+                let Some(oldest) = self
+                    .result_cache
+                    .iter()
+                    .min_by_key(|(_, (_, seq))| *seq)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                self.result_cache.remove(&oldest);
+            }
         }
     }
 
@@ -96,6 +112,7 @@ impl XdgIconLookup {
         self.theme_cache.shrink_to_fit();
         self.result_cache.clear();
         self.result_cache.shrink_to_fit();
+        self.access_seq = 0;
     }
 
     /// Clears only cached `(icon_name, size)` resolution results while retaining parsed
@@ -103,6 +120,7 @@ impl XdgIconLookup {
     pub fn clear_results(&mut self) {
         self.result_cache.clear();
         self.result_cache.shrink_to_fit();
+        self.access_seq = 0;
     }
 
     /// Resolves an icon name, `file://` URI, or absolute file path for `preferred_size` px.
@@ -119,9 +137,11 @@ impl XdgIconLookup {
 
         let cache_key = (trimmed.to_owned(), preferred_size);
         if self.max_results > 0
-            && let Some(hit) = self.result_cache.get(&cache_key)
+            && let Some(hit) = self.result_cache.get_mut(&cache_key)
         {
-            return hit.clone();
+            self.access_seq = self.access_seq.wrapping_add(1);
+            hit.1 = self.access_seq;
+            return hit.0.clone();
         }
 
         if self.themes_order.is_none() {
@@ -139,7 +159,7 @@ impl XdgIconLookup {
         let mut found = None;
         'outer: for name in &candidates {
             for theme in &order {
-                let info = self.load_theme_info(theme).cloned();
+                let info = self.load_theme_info(theme);
                 if let Some(ref info) = info {
                     let mut ranked: Vec<&IconDirSpec> = info.directories.iter().collect();
                     ranked.sort_by_key(|d| dir_distance(d, preferred_size));
@@ -180,10 +200,19 @@ impl XdgIconLookup {
         self.themes_order = Some(order);
 
         if self.max_results > 0 {
-            if self.result_cache.len() >= self.max_results {
-                self.result_cache.clear();
+            if !self.result_cache.contains_key(&cache_key)
+                && self.result_cache.len() >= self.max_results
+                && let Some(oldest) = self
+                    .result_cache
+                    .iter()
+                    .min_by_key(|(_, (_, seq))| *seq)
+                    .map(|(k, _)| k.clone())
+            {
+                self.result_cache.remove(&oldest);
             }
-            self.result_cache.insert(cache_key, found.clone());
+            self.access_seq = self.access_seq.wrapping_add(1);
+            self.result_cache
+                .insert(cache_key, (found.clone(), self.access_seq));
         }
         found
     }
@@ -199,16 +228,22 @@ impl XdgIconLookup {
         )
     }
 
-    fn load_theme_info(&mut self, theme: &str) -> Option<&IconThemeInfo> {
+    fn load_theme_info(&mut self, theme: &str) -> Option<Arc<IconThemeInfo>> {
         if !self.theme_cache.contains_key(theme) {
-            let parsed = self.dirs.iter().find_map(|base| {
-                let idx = base.join(theme).join("index.theme");
-                let text = fs::read_to_string(idx).ok()?;
-                parse_icon_theme_index(&text)
-            });
+            let parsed = self
+                .dirs
+                .iter()
+                .find_map(|base| {
+                    let idx = base.join(theme).join("index.theme");
+                    let text = fs::read_to_string(idx).ok()?;
+                    parse_icon_theme_index(&text)
+                })
+                .map(Arc::new);
             self.theme_cache.insert(theme.to_owned(), parsed);
         }
-        self.theme_cache.get(theme).and_then(|opt| opt.as_ref())
+        self.theme_cache
+            .get(theme)
+            .and_then(|opt| opt.as_ref().map(Arc::clone))
     }
 }
 
@@ -434,7 +469,7 @@ mod tests {
             Some(target.clone())
         );
 
-        // Bounded cache eviction and explicit clear / clear_results.
+        // Bounded LRU cache eviction and explicit clear / clear_results.
         lookup.set_max_entries(2);
         assert_eq!(
             lookup.resolve("audio-volume-high", 48),
@@ -443,7 +478,17 @@ mod tests {
         assert_eq!(lookup.resolve("audio-volume-low", 48), Some(target.clone()));
         assert_eq!(lookup.result_cache.len(), 2);
         assert_eq!(lookup.resolve("missing-icon-check", 48), None);
-        assert_eq!(lookup.result_cache.len(), 1);
+        assert_eq!(lookup.result_cache.len(), 2);
+        assert!(
+            !lookup
+                .result_cache
+                .contains_key(&("audio-volume-high".to_owned(), 48))
+        );
+        assert!(
+            lookup
+                .result_cache
+                .contains_key(&("audio-volume-low".to_owned(), 48))
+        );
 
         lookup.clear_results();
         assert!(lookup.result_cache.is_empty());

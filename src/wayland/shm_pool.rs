@@ -8,7 +8,7 @@ use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool};
 
 use crate::error::{Result, WaywiError};
 use crate::geometry::BufferRect;
-use crate::reconcile::RetainedSurfaceKey;
+use crate::display::RetainedSurfaceKey;
 use crate::wayland::connection::WaylandState;
 
 fn align_64(n: usize) -> usize {
@@ -65,6 +65,8 @@ pub(crate) struct SurfaceShmPool {
     next_generation: u64,
 }
 
+const MAX_PENDING_DAMAGE_RECTS: usize = 16;
+
 impl SurfaceShmPool {
     pub(crate) fn notify_damage(&mut self, damage: &[BufferRect], full_redraw: bool) {
         for slot in self.slots.iter_mut().flatten() {
@@ -72,7 +74,13 @@ impl SurfaceShmPool {
                 slot.needs_full_redraw = true;
                 slot.pending_damage.clear();
             } else if !slot.needs_full_redraw {
-                slot.pending_damage.extend_from_slice(damage);
+                if slot.pending_damage.len().saturating_add(damage.len()) > MAX_PENDING_DAMAGE_RECTS
+                {
+                    slot.needs_full_redraw = true;
+                    slot.pending_damage.clear();
+                } else {
+                    slot.pending_damage.extend_from_slice(damage);
+                }
             }
         }
     }
@@ -315,7 +323,13 @@ impl SurfaceShmPool {
         let fd = self.fd.as_ref().unwrap();
 
         if required_bytes > self.pool_bytes || self.mmap.is_none() {
-            let new_bytes = required_bytes.max(self.pool_bytes).max(4096);
+            let target_bytes = if self.pool_bytes > 0 && required_bytes > self.pool_bytes {
+                // Add 25% growth headroom during active drag-resizing to avoid per-pixel ftruncate/mmap.
+                align_64(required_bytes.saturating_add(required_bytes / 4))
+            } else {
+                required_bytes
+            };
+            let new_bytes = target_bytes.max(self.pool_bytes).max(4096);
             ftruncate(fd, new_bytes as u64)
                 .map_err(|e| WaywiError::SurfaceError(format!("memfd ftruncate failed: {e}")))?;
             // Safety: file descriptor stays valid as OwnedFd owned by `self.fd` and is mapped
@@ -625,6 +639,22 @@ mod tests {
         };
         assert!(pool.current_pool_bytes() >= single_bytes * 2);
         pool.mark_committed(s1, g1);
+        // Recording 1,000 incremental damage rects must cap pending_damage and collapse to full redraw.
+        for i in 0..1000u32 {
+            pool.notify_damage(
+                &[BufferRect {
+                    x: (i % 64) as i32,
+                    y: (i / 64) as i32,
+                    width: 4,
+                    height: 4,
+                }],
+                false,
+            );
+        }
+        assert!(pool.slots[0].as_ref().unwrap().needs_full_redraw);
+        assert!(pool.slots[0].as_ref().unwrap().pending_damage.is_empty());
+        assert!(pool.slots[1].as_ref().unwrap().needs_full_redraw);
+        assert!(pool.slots[1].as_ref().unwrap().pending_damage.is_empty());
         pool.mark_released(s0, g0);
         pool.mark_released(s1, g1);
         pool.trim_idle_slots();

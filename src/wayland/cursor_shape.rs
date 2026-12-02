@@ -59,6 +59,12 @@ impl WaylandCursorShapeState {
             .or_insert_with(|| mgr.get_pointer(pointer, qh, ()));
     }
 
+    pub(crate) fn remove_pointer(&mut self, pointer_id: &ObjectId) {
+        if let Some(dev) = self.devices.remove(pointer_id) {
+            dev.destroy();
+        }
+    }
+
     pub(crate) fn clear_all_pointers(&mut self) {
         for (_, dev) in self.devices.drain() {
             dev.destroy();

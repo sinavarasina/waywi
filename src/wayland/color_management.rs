@@ -61,7 +61,7 @@ impl WaylandColorManagementState {
 
     #[must_use]
     pub(crate) fn is_supported(&self) -> bool {
-        self.manager.is_some()
+        self.manager.is_some() && self.supports_parametric
     }
 
     /// Synchronizes surface color space cleanly (idempotent; skips wire traffic when unchanged).
@@ -253,10 +253,8 @@ impl Dispatch<WpImageDescriptionV1, u64> for WaylandState {
                         state.color_management.surfaces.get(&pending.wl_surface_id)
                     {
                         cm_surf.set_image_description(&pending.desc, CmRenderIntent::Perceptual);
-                        if let Some(&rk) = state.surface_by_obj.get(&pending.wl_surface_id)
-                            && let Some(live) = state.surfaces.get(&rk)
-                        {
-                            live.role.wl_surface().commit();
+                        if let Some(&rk) = state.surface_by_obj.get(&pending.wl_surface_id) {
+                            state.commit_if_configured(rk);
                         }
                     }
                     pending.desc.destroy();

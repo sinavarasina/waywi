@@ -6,7 +6,7 @@ use smithay_client_toolkit::shell::wlr_layer::{
 use wayland_client::QueueHandle;
 use wayland_client::protocol::{wl_output, wl_surface};
 
-use crate::reconcile::SurfaceSpec;
+use crate::surface::SurfaceSpec;
 use crate::surface::{Anchor, KeyboardInteractivity, Layer};
 
 /// Converts WayWi [`Layer`] into `wlr_layer` stacking layer.

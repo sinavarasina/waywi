@@ -8,7 +8,7 @@ use wayland_client::protocol::{wl_seat, wl_surface};
 use wayland_client::{Proxy, QueueHandle};
 
 use crate::error::{Result, WaywiError};
-use crate::reconcile::SurfaceSpec;
+use crate::surface::SurfaceSpec;
 use crate::surface::{
     PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupPositioner, WindowDecoration,
 };
@@ -66,10 +66,9 @@ pub(crate) fn apply_xdg_spec(window: &Window, spec: &SurfaceSpec, decoration_cha
             WindowDecoration::Server => {
                 window.request_decoration_mode(Some(DecorationMode::Server))
             }
-            WindowDecoration::Client => {
+            WindowDecoration::Client | WindowDecoration::None => {
                 window.request_decoration_mode(Some(DecorationMode::Client))
             }
-            WindowDecoration::None => {}
         }
     }
 }

@@ -43,6 +43,7 @@ pub(crate) struct TextEngine {
     font_system: cosmic_text::FontSystem,
     swash_cache: cosmic_text::SwashCache,
     buffer_cache: HashMap<TextShapeKey, CachedTextBuffer>,
+    seen_font_ids: HashSet<fontdb::ID>,
     locale: String,
     load_system_fonts: bool,
     custom_fonts: Vec<Arc<dyn AsRef<[u8]> + Send + Sync>>,
@@ -119,6 +120,7 @@ impl TextEngine {
             font_system,
             swash_cache: cosmic_text::SwashCache::new(),
             buffer_cache: HashMap::new(),
+            seen_font_ids: HashSet::new(),
             locale,
             load_system_fonts,
             custom_fonts: Vec::new(),
@@ -155,6 +157,7 @@ impl TextEngine {
             self.load_system_fonts,
             &self.custom_fonts,
         );
+        self.seen_font_ids.clear();
         self.font_system_bloated = false;
         self.bloated_at_frame = 0;
     }
@@ -213,33 +216,9 @@ impl TextEngine {
             .any(|face| matches!(face.source, fontdb::Source::SharedFile(..)))
     }
 
+    #[cfg(test)]
     fn mapped_font_file_count(&self) -> usize {
-        let mut paths: HashSet<&Path> = HashSet::new();
-        for face in self.font_system.db().faces() {
-            if let fontdb::Source::SharedFile(path, _) = &face.source {
-                paths.insert(path.as_path());
-            }
-        }
-        paths.len()
-    }
-
-    fn exceeds_mapped_font_limit(&self) -> bool {
-        let limit = self.max_mapped_font_files;
-        if limit == 0 {
-            return false;
-        }
-        // Fast zero-allocation pre-check: if total `SharedFile` faces <= limit, unique files are
-        // guaranteed <= limit as well.
-        let shared_faces = self
-            .font_system
-            .db()
-            .faces()
-            .filter(|face| matches!(face.source, fontdb::Source::SharedFile(..)))
-            .count();
-        if shared_faces <= limit {
-            return false;
-        }
-        self.mapped_font_file_count() > limit
+        mapped_font_file_count_db(self.font_system.db())
     }
 
     /// Reclaims mmapped fallback fonts at the end of a rendered frame if shaping triggered a
@@ -284,9 +263,13 @@ impl TextEngine {
         content: &SharedStr,
         style: super::TextMeasureStyle<'_>,
         cursor_byte: usize,
+        scale: ScaleFactor,
         frame_seq: u64,
     ) -> super::TextCursorMetrics {
-        let default_lh = compute_line_height_px(style.font_size, style.line_height_multiplier, 1.0);
+        let scale_f = scale.as_f32();
+        let default_lh_logical =
+            compute_line_height_px(style.font_size, style.line_height_multiplier, scale_f)
+                / scale_f;
         let text = content.as_str();
         if text.is_empty() {
             let x = match style.align {
@@ -295,10 +278,10 @@ impl TextEngine {
                 TextAlign::Right => style.max_width.map_or(0.0, |w| w.0.max(0.0)),
             };
             return super::TextCursorMetrics {
-                size: LogicalSize::new(LogicalPx::ZERO, LogicalPx(default_lh.ceil())),
+                size: LogicalSize::new(LogicalPx::ZERO, LogicalPx(default_lh_logical.ceil())),
                 cursor_x: LogicalPx(x),
                 cursor_y: LogicalPx::ZERO,
-                line_height: LogicalPx(default_lh),
+                line_height: LogicalPx(default_lh_logical),
             };
         }
 
@@ -306,7 +289,7 @@ impl TextEngine {
             content,
             style,
             wrap_to_width: style.max_width.is_some(),
-            scale: crate::geometry::ScaleFactor::ONE,
+            scale,
         };
         let key = Self::make_key(params);
         let shaped = self.ensure_shaped(key, params, frame_seq);
@@ -336,22 +319,23 @@ impl TextEngine {
             line_fallback = Some((run.line_w, run.line_top, run.line_height));
         }
 
+        let default_lh_px = default_lh_logical * scale_f;
         let (cx, cy, lh) = if let Some(hit) = exact {
             hit
         } else if let Some(fb) = line_fallback {
             fb
         } else {
-            let y = last_run_line.map_or((line_i as f32) * default_lh, |(li, top, height)| {
+            let y = last_run_line.map_or((line_i as f32) * default_lh_px, |(li, top, height)| {
                 top + ((line_i.saturating_sub(li)) as f32) * height
             });
-            (0.0, y, default_lh)
+            (0.0, y, default_lh_px)
         };
 
         super::TextCursorMetrics {
             size,
-            cursor_x: LogicalPx(cx),
-            cursor_y: LogicalPx(cy),
-            line_height: LogicalPx(lh),
+            cursor_x: LogicalPx(cx / scale_f),
+            cursor_y: LogicalPx(cy / scale_f),
+            line_height: LogicalPx(lh / scale_f),
         }
     }
 
@@ -363,13 +347,17 @@ impl TextEngine {
         style: super::TextMeasureStyle<'_>,
         start_byte: usize,
         end_byte: usize,
+        scale: ScaleFactor,
         frame_seq: u64,
     ) -> super::TextSelectionMetrics {
         let text = content.as_str();
-        let default_lh = compute_line_height_px(style.font_size, style.line_height_multiplier, 1.0);
+        let scale_f = scale.as_f32();
+        let default_lh_logical =
+            compute_line_height_px(style.font_size, style.line_height_multiplier, scale_f)
+                / scale_f;
         if text.is_empty() {
             return super::TextSelectionMetrics {
-                size: LogicalSize::new(LogicalPx::ZERO, LogicalPx(default_lh.ceil())),
+                size: LogicalSize::new(LogicalPx::ZERO, LogicalPx(default_lh_logical.ceil())),
                 rects: Vec::new(),
             };
         }
@@ -386,7 +374,7 @@ impl TextEngine {
             content,
             style,
             wrap_to_width: style.max_width.is_some(),
-            scale: ScaleFactor::ONE,
+            scale,
         };
         let key = Self::make_key(params);
         let shaped = self.ensure_shaped(key, params, frame_seq);
@@ -436,10 +424,10 @@ impl TextEngine {
             }
             if min_x.is_finite() && max_x.is_finite() && max_x > min_x {
                 rects.push(Bounds::new(
-                    LogicalPx(min_x),
-                    LogicalPx(run.line_top),
-                    LogicalPx(max_x - min_x),
-                    LogicalPx(run.line_height),
+                    LogicalPx(min_x / scale_f),
+                    LogicalPx(run.line_top / scale_f),
+                    LogicalPx((max_x - min_x) / scale_f),
+                    LogicalPx(run.line_height / scale_f),
                 ));
             }
         }
@@ -453,23 +441,27 @@ impl TextEngine {
         content: &SharedStr,
         style: super::TextMeasureStyle<'_>,
         point: Point,
+        scale: ScaleFactor,
         frame_seq: u64,
     ) -> usize {
         let text = content.as_str();
         if text.is_empty() {
             return 0;
         }
+        let scale_f = scale.as_f32();
+        let px_x = point.x.0 * scale_f;
+        let px_y = point.y.0 * scale_f;
         let params = TextDrawParams {
             content,
             style,
             wrap_to_width: style.max_width.is_some(),
-            scale: ScaleFactor::ONE,
+            scale,
         };
         let key = Self::make_key(params);
         let shaped = self.ensure_shaped(key, params, frame_seq);
         let line_starts = compute_line_byte_starts(text);
 
-        if let Some(cursor) = shaped.buffer.hit(point.x.0, point.y.0)
+        if let Some(cursor) = shaped.buffer.hit(px_x, px_y)
             && let Some(&line_start) = line_starts.get(cursor.line)
         {
             return crate::input::text_input::snap_char_boundary(
@@ -481,10 +473,10 @@ impl TextEngine {
         // Fallback when pointer is outside exact glyph boxes (before start, past line end, or below).
         let mut best_line: Option<(usize, usize, f32, f32)> = None;
         for run in shaped.buffer.layout_runs() {
-            let dist_y = if point.y.0 < run.line_top {
-                run.line_top - point.y.0
-            } else if point.y.0 > run.line_top + run.line_height {
-                point.y.0 - (run.line_top + run.line_height)
+            let dist_y = if px_y < run.line_top {
+                run.line_top - px_y
+            } else if px_y > run.line_top + run.line_height {
+                px_y - (run.line_top + run.line_height)
             } else {
                 0.0
             };
@@ -496,7 +488,7 @@ impl TextEngine {
             return 0;
         };
         let line_start = line_starts.get(line_i).copied().unwrap_or(0);
-        if point.x.0 <= 0.0 {
+        if px_x <= 0.0 {
             line_start
         } else {
             crate::input::text_input::snap_char_boundary(text, line_start.saturating_add(line_len))
@@ -531,6 +523,30 @@ impl TextEngine {
         }
     }
 
+    fn prune_buffer_cache(&mut self, frame_seq: u64) {
+        let stale_age = self.stale_frame_age;
+        let max_cached = self.max_cached_buffers;
+        self.buffer_cache
+            .retain(|_, v| frame_seq.saturating_sub(v.last_used_frame) < stale_age);
+        while self.buffer_cache.len() >= max_cached {
+            let Some(oldest) = self
+                .buffer_cache
+                .iter()
+                .min_by_key(|(_, v)| v.last_used_frame)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.buffer_cache.remove(&oldest);
+        }
+        if self.buffer_cache.capacity()
+            > (self.buffer_cache.len().saturating_mul(4)).max(max_cached)
+        {
+            self.buffer_cache
+                .shrink_to((self.buffer_cache.len().saturating_mul(2)).max(32));
+        }
+    }
+
     fn ensure_shaped(
         &mut self,
         key: TextShapeKey,
@@ -540,176 +556,46 @@ impl TextEngine {
         if self.font_system_bloated && frame_seq > self.bloated_at_frame {
             self.rebuild_font_system();
         }
-
-        if self.buffer_cache.contains_key(&key) {
-            let entry = self
-                .buffer_cache
-                .get_mut(&key)
-                .expect("checked cached shaped buffer");
-            entry.last_used_frame = frame_seq;
-            return entry;
+        if !self.buffer_cache.contains_key(&key)
+            && (frame_seq.is_multiple_of(32) || self.buffer_cache.len() >= self.max_cached_buffers)
+        {
+            self.prune_buffer_cache(frame_seq);
         }
 
-        let s = params.style;
-        let stale_age = self.stale_frame_age;
-        if frame_seq.is_multiple_of(32) || self.buffer_cache.len() >= self.max_cached_buffers {
-            self.buffer_cache
-                .retain(|_, v| frame_seq.saturating_sub(v.last_used_frame) < stale_age);
-            while self.buffer_cache.len() >= self.max_cached_buffers {
-                let Some(oldest) = self
-                    .buffer_cache
-                    .iter()
-                    .min_by_key(|(_, v)| v.last_used_frame)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                self.buffer_cache.remove(&oldest);
+        let Self {
+            font_system,
+            swash_cache,
+            buffer_cache,
+            seen_font_ids,
+            max_mapped_font_files,
+            font_system_bloated,
+            bloated_at_frame,
+            ..
+        } = self;
+
+        match buffer_cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                occ.get_mut().last_used_frame = frame_seq;
+                occ.into_mut()
             }
-            if self.buffer_cache.capacity()
-                > (self.buffer_cache.len().saturating_mul(4)).max(self.max_cached_buffers)
-            {
-                self.buffer_cache
-                    .shrink_to((self.buffer_cache.len().saturating_mul(2)).max(32));
-            }
-        }
-
-        let scale = params.scale.as_f32();
-        let cached = {
-            let font_system = &mut self.font_system;
-            let swash_cache = &mut self.swash_cache;
-            let fs_px = (s.font_size.0.max(1.0) * scale).max(1.0);
-            let lh_px = compute_line_height_px(s.font_size, s.line_height_multiplier, scale);
-            let metrics = cosmic_text::Metrics::new(fs_px, lh_px);
-            let mut buffer = cosmic_text::Buffer::new(font_system, metrics);
-
-            let effective_wrap = if params.wrap_to_width
-                || (s.overflow != TextOverflow::Clip && s.max_lines.is_some_and(|n| n > 1))
-            {
-                cosmic_text::Wrap::WordOrGlyph
-            } else {
-                cosmic_text::Wrap::None
-            };
-            buffer.set_wrap(effective_wrap);
-            let ellipsize = match s.overflow {
-                TextOverflow::Clip => cosmic_text::Ellipsize::None,
-                TextOverflow::EllipsisStart => cosmic_text::Ellipsize::Start(
-                    cosmic_text::EllipsizeHeightLimit::Lines(s.max_lines.unwrap_or(1).max(1)),
-                ),
-                TextOverflow::EllipsisMiddle => cosmic_text::Ellipsize::Middle(
-                    cosmic_text::EllipsizeHeightLimit::Lines(s.max_lines.unwrap_or(1).max(1)),
-                ),
-                TextOverflow::EllipsisEnd => cosmic_text::Ellipsize::End(
-                    cosmic_text::EllipsizeHeightLimit::Lines(s.max_lines.unwrap_or(1).max(1)),
-                ),
-            };
-            buffer.set_ellipsize(ellipsize);
-
-            let width_px = s.max_width.map(|w| (w.0 * scale).max(1.0));
-            let height_px = s.max_lines.map(|n| (n.max(1) as f32) * lh_px);
-            buffer.set_size(width_px, height_px);
-
-            let attrs = font_to_cosmic_attrs(s.font);
-            let c_align = match s.align {
-                TextAlign::Left => Some(cosmic_text::Align::Left),
-                TextAlign::Center => Some(cosmic_text::Align::Center),
-                TextAlign::Right => Some(cosmic_text::Align::Right),
-            };
-            if let Some(spans) = s.spans
-                && !spans.is_empty()
-            {
-                let span_attrs: Vec<(&str, cosmic_text::Attrs<'_>)> = spans
-                    .iter()
-                    .map(|sp| {
-                        let mut a = match sp.font.as_ref() {
-                            Some(f) => font_to_cosmic_attrs(f),
-                            None => attrs.clone(),
-                        };
-                        if let Some(c) = sp.color {
-                            a = a.color(cosmic_text::Color::rgba(c.r, c.g, c.b, c.a));
-                        }
-                        (sp.text.as_str(), a)
-                    })
-                    .collect();
-                buffer.set_rich_text(span_attrs, &attrs, cosmic_text::Shaping::Advanced, c_align);
-            } else {
-                buffer.set_text(
-                    params.content.as_str(),
-                    &attrs,
-                    cosmic_text::Shaping::Advanced,
-                    c_align,
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let (cached, may_have_mapped_fonts) = shape_text_buffer(
+                    font_system,
+                    swash_cache,
+                    seen_font_ids,
+                    params,
+                    frame_seq,
                 );
-            }
-            buffer.shape_until_scroll(font_system, false);
-
-            let mut max_w = 0.0_f32;
-            let mut line_count = 0_usize;
-            for run in buffer.layout_runs() {
-                if let Some(limit) = s.max_lines
-                    && line_count >= limit.max(1)
+                if may_have_mapped_fonts
+                    && !*font_system_bloated
+                    && exceeds_mapped_font_limit_db(font_system.db(), *max_mapped_font_files)
                 {
-                    break;
+                    *font_system_bloated = true;
+                    *bloated_at_frame = frame_seq;
                 }
-                max_w = max_w.max(run.line_w);
-                line_count += 1;
+                vac.insert(cached)
             }
-            let total_h = (line_count.max(1) as f32) * lh_px;
-            let mut logical_size = LogicalSize::new(
-                LogicalPx((max_w / scale).ceil()),
-                LogicalPx((total_h / scale).ceil()),
-            );
-            let mut draw_offset_px = (0_i32, 0_i32);
-
-            if s.bounds_mode == TextBoundsMode::Optical && !params.content.is_empty() {
-                let mut min_x = i32::MAX;
-                let mut min_y = i32::MAX;
-                let mut max_x = i32::MIN;
-                let mut max_y = i32::MIN;
-                let probe_color = cosmic_text::Color::rgba(255, 255, 255, 255);
-                buffer.draw(font_system, swash_cache, probe_color, |px, py, w, h, c| {
-                    if c.a() > 0 && w > 0 && h > 0 {
-                        min_x = min_x.min(px);
-                        min_y = min_y.min(py);
-                        max_x = max_x.max(px + w as i32);
-                        max_y = max_y.max(py + h as i32);
-                    }
-                });
-                if min_x < max_x && min_y < max_y {
-                    let ink_w_px = (max_x - min_x) as f32;
-                    let ink_h_px = (max_y - min_y) as f32;
-                    logical_size = LogicalSize::new(
-                        LogicalPx((ink_w_px / scale).ceil()),
-                        LogicalPx((ink_h_px / scale).ceil()),
-                    );
-                    let offset_x = if let Some(box_w) = width_px
-                        && params.wrap_to_width
-                    {
-                        match s.align {
-                            TextAlign::Left => -min_x,
-                            TextAlign::Center => ((box_w - ink_w_px) * 0.5).round() as i32 - min_x,
-                            TextAlign::Right => (box_w - ink_w_px).round() as i32 - min_x,
-                        }
-                    } else {
-                        -min_x
-                    };
-                    draw_offset_px = (offset_x, -min_y);
-                }
-            }
-
-            CachedTextBuffer {
-                buffer,
-                logical_size,
-                draw_offset_px,
-                last_used_frame: frame_seq,
-            }
-        };
-
-        if !self.font_system_bloated && self.exceeds_mapped_font_limit() {
-            self.font_system_bloated = true;
-            self.bloated_at_frame = frame_seq;
         }
-
-        self.buffer_cache.entry(key).or_insert(cached)
     }
 
     /// Rasterizes text directly onto an RGBA8888 premultiplied pixel slice clipped to `target.clip`.
@@ -722,81 +608,626 @@ impl TextEngine {
         opacity: f32,
         frame_seq: u64,
     ) {
-        if params.content.is_empty() || color.a == 0 || opacity <= 0.0 {
+        let has_opaque_span = params
+            .style
+            .spans
+            .is_some_and(|spans| spans.iter().any(|sp| sp.color.is_some_and(|c| c.a > 0)));
+        if params.content.is_empty() || (color.a == 0 && !has_opaque_span) || opacity <= 0.0 {
             return;
+        }
+        if self.font_system_bloated && frame_seq > self.bloated_at_frame {
+            self.rebuild_font_system();
         }
         let scale_f = params.scale.as_f32();
         let key = Self::make_key(params);
-        let clip = target.clip;
-        let dst = &mut *target.dst;
-        let dst_w = target.width;
-        let dst_h = target.height;
-        self.ensure_shaped(key.clone(), params, frame_seq);
+        if !self.buffer_cache.contains_key(&key)
+            && (frame_seq.is_multiple_of(32) || self.buffer_cache.len() >= self.max_cached_buffers)
+        {
+            self.prune_buffer_cache(frame_seq);
+        }
+
         let Self {
             font_system,
             swash_cache,
             buffer_cache,
+            seen_font_ids,
+            max_mapped_font_files,
+            font_system_bloated,
+            bloated_at_frame,
             ..
         } = self;
-        let cached = buffer_cache.get_mut(&key).expect("shaped buffer cached");
+
+        let cached = match buffer_cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut occ) => {
+                occ.get_mut().last_used_frame = frame_seq;
+                occ.into_mut()
+            }
+            std::collections::hash_map::Entry::Vacant(vac) => {
+                let (cached, may_have_mapped_fonts) = shape_text_buffer(
+                    font_system,
+                    swash_cache,
+                    seen_font_ids,
+                    params,
+                    frame_seq,
+                );
+                if may_have_mapped_fonts
+                    && !*font_system_bloated
+                    && exceeds_mapped_font_limit_db(font_system.db(), *max_mapped_font_files)
+                {
+                    *font_system_bloated = true;
+                    *bloated_at_frame = frame_seq;
+                }
+                vac.insert(cached)
+            }
+        };
+
         let clamped_opacity = opacity.clamp(0.0, 1.0);
         let text_color = cosmic_text::Color::rgba(color.r, color.g, color.b, color.a);
         let ox = (origin.0 * scale_f).round() as i32 + cached.draw_offset_px.0;
         let oy = (origin.1 * scale_f).round() as i32 + cached.draw_offset_px.1;
+        let clip = target.clip;
+        let dst = &mut *target.dst;
+        let dst_w = target.width;
+        let dst_h = target.height;
 
-        cached.buffer.draw(
-            font_system,
-            swash_cache,
-            text_color,
-            |px, py, w, h, glyph_color| {
-                if w == 0 || h == 0 {
-                    return;
+        for run in cached.buffer.layout_runs() {
+            for glyph in run.glyphs {
+                let physical_glyph = glyph.physical((0.0, run.line_y), 1.0);
+                let glyph_color = glyph.color_opt.unwrap_or(text_color);
+                if let Some(image) = swash_cache.get_image(font_system, physical_glyph.cache_key) {
+                    let gx = ox + physical_glyph.x + image.placement.left;
+                    let gy = oy + physical_glyph.y - image.placement.top;
+                    blit_swash_image(
+                        dst,
+                        dst_w,
+                        dst_h,
+                        clip,
+                        gx,
+                        gy,
+                        image,
+                        glyph_color,
+                        clamped_opacity,
+                    );
                 }
-                let gx = ox + px;
-                let gy = oy + py;
-                let ga = if clamped_opacity < 1.0 {
-                    (f32::from(glyph_color.a()) * clamped_opacity).round() as u8
-                } else {
-                    glyph_color.a()
+            }
+            if !run.decorations.is_empty() {
+                let mut deco = DecorationRectBlitter {
+                    dst,
+                    dst_w,
+                    dst_h,
+                    clip,
+                    ox,
+                    oy,
+                    opacity: clamped_opacity,
                 };
-                if ga == 0 {
-                    return;
+                cosmic_text::render_decoration(&mut deco, &run, text_color);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "text")]
+fn mapped_font_file_count_db(db: &fontdb::Database) -> usize {
+    let mut paths: HashSet<&Path> = HashSet::new();
+    for face in db.faces() {
+        if let fontdb::Source::SharedFile(path, _) = &face.source {
+            paths.insert(path.as_path());
+        }
+    }
+    paths.len()
+}
+
+#[cfg(feature = "text")]
+fn exceeds_mapped_font_limit_db(db: &fontdb::Database, limit: usize) -> bool {
+    if limit == 0 {
+        return false;
+    }
+    let shared_faces = db
+        .faces()
+        .filter(|face| matches!(face.source, fontdb::Source::SharedFile(..)))
+        .count();
+    if shared_faces <= limit {
+        return false;
+    }
+    mapped_font_file_count_db(db) > limit
+}
+
+#[cfg(feature = "text")]
+fn shape_text_buffer(
+    font_system: &mut cosmic_text::FontSystem,
+    swash_cache: &mut cosmic_text::SwashCache,
+    seen_font_ids: &mut HashSet<fontdb::ID>,
+    params: TextDrawParams<'_>,
+    frame_seq: u64,
+) -> (CachedTextBuffer, bool) {
+    let s = params.style;
+    let scale = params.scale.as_f32();
+    let fs_px = (s.font_size.0.max(1.0) * scale).max(1.0);
+    let lh_px = compute_line_height_px(s.font_size, s.line_height_multiplier, scale);
+    let metrics = cosmic_text::Metrics::new(fs_px, lh_px);
+    let mut buffer = cosmic_text::Buffer::new(font_system, metrics);
+
+    let effective_wrap = if params.wrap_to_width
+        || (s.overflow != TextOverflow::Clip && s.max_lines.is_some_and(|n| n > 1))
+    {
+        cosmic_text::Wrap::WordOrGlyph
+    } else {
+        cosmic_text::Wrap::None
+    };
+    buffer.set_wrap(effective_wrap);
+    let ellipsize = match s.overflow {
+        TextOverflow::Clip => cosmic_text::Ellipsize::None,
+        TextOverflow::EllipsisStart => cosmic_text::Ellipsize::Start(
+            cosmic_text::EllipsizeHeightLimit::Lines(s.max_lines.unwrap_or(1).max(1)),
+        ),
+        TextOverflow::EllipsisMiddle => cosmic_text::Ellipsize::Middle(
+            cosmic_text::EllipsizeHeightLimit::Lines(s.max_lines.unwrap_or(1).max(1)),
+        ),
+        TextOverflow::EllipsisEnd => cosmic_text::Ellipsize::End(
+            cosmic_text::EllipsizeHeightLimit::Lines(s.max_lines.unwrap_or(1).max(1)),
+        ),
+    };
+    buffer.set_ellipsize(ellipsize);
+
+    let width_px = s.max_width.map(|w| (w.0 * scale).max(1.0));
+    let height_px = s.max_lines.map(|n| (n.max(1) as f32) * lh_px);
+    buffer.set_size(width_px, height_px);
+
+    let attrs = font_to_cosmic_attrs(s.font);
+    let c_align = match s.align {
+        TextAlign::Left => Some(cosmic_text::Align::Left),
+        TextAlign::Center => Some(cosmic_text::Align::Center),
+        TextAlign::Right => Some(cosmic_text::Align::Right),
+    };
+    if let Some(spans) = s.spans
+        && !spans.is_empty()
+    {
+        let span_attrs: Vec<(&str, cosmic_text::Attrs<'_>)> = spans
+            .iter()
+            .map(|sp| {
+                let mut a = match sp.font.as_ref() {
+                    Some(f) => font_to_cosmic_attrs(f),
+                    None => attrs.clone(),
+                };
+                if let Some(c) = sp.color {
+                    a = a.color(cosmic_text::Color::rgba(c.r, c.g, c.b, c.a));
                 }
-                let gr = glyph_color.r();
-                let gg = glyph_color.g();
-                let gb = glyph_color.b();
+                (sp.text.as_str(), a)
+            })
+            .collect();
+        buffer.set_rich_text(span_attrs, &attrs, cosmic_text::Shaping::Advanced, c_align);
+    } else {
+        buffer.set_text(
+            params.content.as_str(),
+            &attrs,
+            cosmic_text::Shaping::Advanced,
+            c_align,
+        );
+    }
+    buffer.shape_until_scroll(font_system, false);
 
-                let x0 = gx.max(clip.x);
-                let y0 = gy.max(clip.y);
-                let x1 = (gx + w as i32).min(clip.x + clip.width).min(dst_w as i32);
-                let y1 = (gy + h as i32).min(clip.y + clip.height).min(dst_h as i32);
-                if x1 <= x0 || y1 <= y0 {
-                    return;
-                }
+    let mut max_w = 0.0_f32;
+    let mut line_count = 0_usize;
+    let mut may_have_mapped_fonts = false;
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            if glyph.glyph_id == 0 || seen_font_ids.insert(glyph.font_id) {
+                may_have_mapped_fonts = true;
+            }
+        }
+        if let Some(limit) = s.max_lines
+            && line_count >= limit.max(1)
+        {
+            continue;
+        }
+        max_w = max_w.max(run.line_w);
+        line_count += 1;
+    }
+    let total_h = (line_count.max(1) as f32) * lh_px;
+    let mut logical_size = LogicalSize::new(
+        LogicalPx((max_w / scale).ceil()),
+        LogicalPx((total_h / scale).ceil()),
+    );
+    let mut draw_offset_px = (0_i32, 0_i32);
 
-                let sa = u32::from(ga);
-                let sr_pm = (u32::from(gr) * sa + 127) / 255;
-                let sg_pm = (u32::from(gg) * sa + 127) / 255;
-                let sb_pm = (u32::from(gb) * sa + 127) / 255;
-                let inv_sa = 255 - sa;
+    if s.bounds_mode == TextBoundsMode::Optical
+        && !params.content.is_empty()
+        && let Some((min_x, min_y, max_x, max_y)) =
+            measure_optical_ink_bounds(&buffer, font_system, swash_cache)
+    {
+        let ink_w_px = (max_x - min_x) as f32;
+        let ink_h_px = (max_y - min_y) as f32;
+        logical_size = LogicalSize::new(
+            LogicalPx((ink_w_px / scale).ceil()),
+            LogicalPx((ink_h_px / scale).ceil()),
+        );
+        let offset_x = if let Some(box_w) = width_px
+            && params.wrap_to_width
+        {
+            match s.align {
+                TextAlign::Left => -min_x,
+                TextAlign::Center => ((box_w - ink_w_px) * 0.5).round() as i32 - min_x,
+                TextAlign::Right => (box_w - ink_w_px).round() as i32 - min_x,
+            }
+        } else {
+            -min_x
+        };
+        draw_offset_px = (offset_x, -min_y);
+    }
 
-                for yy in y0..y1 {
-                    let row = (yy as usize) * (dst_w as usize) * 4;
-                    for xx in x0..x1 {
-                        let idx = row + (xx as usize) * 4;
-                        let dr = u32::from(dst[idx]);
-                        let dg = u32::from(dst[idx + 1]);
-                        let db = u32::from(dst[idx + 2]);
-                        let da = u32::from(dst[idx + 3]);
+    (
+        CachedTextBuffer {
+            buffer,
+            logical_size,
+            draw_offset_px,
+            last_used_frame: frame_seq,
+        },
+        may_have_mapped_fonts,
+    )
+}
 
-                        dst[idx] = (sr_pm + (dr * inv_sa + 127) / 255).min(255) as u8;
-                        dst[idx + 1] = (sg_pm + (dg * inv_sa + 127) / 255).min(255) as u8;
-                        dst[idx + 2] = (sb_pm + (db * inv_sa + 127) / 255).min(255) as u8;
-                        dst[idx + 3] = (sa + (da * inv_sa + 127) / 255).min(255) as u8;
+#[cfg(feature = "text")]
+fn measure_optical_ink_bounds(
+    buffer: &cosmic_text::Buffer,
+    font_system: &mut cosmic_text::FontSystem,
+    swash_cache: &mut cosmic_text::SwashCache,
+) -> Option<(i32, i32, i32, i32)> {
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            let physical = glyph.physical((0.0, run.line_y), 1.0);
+            let Some(img) = swash_cache.get_image(font_system, physical.cache_key) else {
+                continue;
+            };
+            let w = img.placement.width as usize;
+            let h = img.placement.height as usize;
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let base_x = physical.x + img.placement.left;
+            let base_y = physical.y - img.placement.top;
+            match img.content {
+                cosmic_text::SwashContent::Mask => {
+                    for row in 0..h {
+                        let slice = &img.data[row * w..(row + 1) * w];
+                        if let Some(first) = slice.iter().position(|&a| a > 0) {
+                            let last = slice.iter().rposition(|&a| a > 0).unwrap_or(first);
+                            min_x = min_x.min(base_x + first as i32);
+                            max_x = max_x.max(base_x + last as i32 + 1);
+                            min_y = min_y.min(base_y + row as i32);
+                            max_y = max_y.max(base_y + row as i32 + 1);
+                        }
                     }
                 }
-            },
+                cosmic_text::SwashContent::Color => {
+                    let row_stride = w * 4;
+                    for row in 0..h {
+                        let chunks = img.data[row * row_stride..(row + 1) * row_stride]
+                            .as_chunks::<4>()
+                            .0;
+                        if let Some(first) = chunks.iter().position(|p| p[3] > 0) {
+                            let last = chunks.iter().rposition(|p| p[3] > 0).unwrap_or(first);
+                            min_x = min_x.min(base_x + first as i32);
+                            max_x = max_x.max(base_x + last as i32 + 1);
+                            min_y = min_y.min(base_y + row as i32);
+                            max_y = max_y.max(base_y + row as i32 + 1);
+                        }
+                    }
+                }
+                cosmic_text::SwashContent::SubpixelMask => {
+                    let row_stride = w * 3;
+                    for row in 0..h {
+                        let chunks = img.data[row * row_stride..(row + 1) * row_stride]
+                            .as_chunks::<3>()
+                            .0;
+                        if let Some(first) = chunks.iter().position(|p| (p[0] | p[1] | p[2]) > 0) {
+                            let last = chunks
+                                .iter()
+                                .rposition(|p| (p[0] | p[1] | p[2]) > 0)
+                                .unwrap_or(first);
+                            min_x = min_x.min(base_x + first as i32);
+                            max_x = max_x.max(base_x + last as i32 + 1);
+                            min_y = min_y.min(base_y + row as i32);
+                            max_y = max_y.max(base_y + row as i32 + 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
+}
+
+#[cfg(feature = "text")]
+#[inline]
+const fn div255(x: u32) -> u32 {
+    let t = x + 128;
+    (t + (t >> 8)) >> 8
+}
+
+#[cfg(feature = "text")]
+struct DecorationRectBlitter<'a> {
+    dst: &'a mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    clip: crate::geometry::BufferRect,
+    ox: i32,
+    oy: i32,
+    opacity: f32,
+}
+
+#[cfg(feature = "text")]
+impl cosmic_text::Renderer for DecorationRectBlitter<'_> {
+    fn rectangle(&mut self, x: i32, y: i32, w: u32, h: u32, color: cosmic_text::Color) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        blit_solid_rect(
+            self.dst,
+            self.dst_w,
+            self.dst_h,
+            self.clip,
+            self.ox + x,
+            self.oy + y,
+            w,
+            h,
+            color,
+            self.opacity,
         );
+    }
+
+    fn glyph(&mut self, _physical_glyph: cosmic_text::PhysicalGlyph, _color: cosmic_text::Color) {}
+}
+
+#[cfg(feature = "text")]
+#[allow(clippy::too_many_arguments)]
+fn blit_solid_rect(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    clip: crate::geometry::BufferRect,
+    gx: i32,
+    gy: i32,
+    w: u32,
+    h: u32,
+    color: cosmic_text::Color,
+    opacity: f32,
+) {
+    let ga = if opacity < 1.0 {
+        (f32::from(color.a()) * opacity).round() as u32
+    } else {
+        u32::from(color.a())
+    };
+    if ga == 0 {
+        return;
+    }
+    let x0 = gx.max(clip.x).max(0);
+    let y0 = gy.max(clip.y).max(0);
+    let x1 = (gx + w as i32).min(clip.x + clip.width).min(dst_w as i32);
+    let y1 = (gy + h as i32).min(clip.y + clip.height).min(dst_h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let sr_pm = div255(u32::from(color.r()) * ga);
+    let sg_pm = div255(u32::from(color.g()) * ga);
+    let sb_pm = div255(u32::from(color.b()) * ga);
+    let inv = 255 - ga;
+    let dst_stride = dst_w as usize * 4;
+    let row_start_byte = x0 as usize * 4;
+    let row_end_byte = x1 as usize * 4;
+    if ga == 255 {
+        let px = [color.r(), color.g(), color.b(), 255];
+        for yy in y0..y1 {
+            let off = yy as usize * dst_stride;
+            for d in dst[off + row_start_byte..off + row_end_byte]
+                .as_chunks_mut::<4>()
+                .0
+            {
+                *d = px;
+            }
+        }
+    } else {
+        for yy in y0..y1 {
+            let off = yy as usize * dst_stride;
+            for d in dst[off + row_start_byte..off + row_end_byte]
+                .as_chunks_mut::<4>()
+                .0
+            {
+                d[0] = (sr_pm + div255(u32::from(d[0]) * inv)).min(255) as u8;
+                d[1] = (sg_pm + div255(u32::from(d[1]) * inv)).min(255) as u8;
+                d[2] = (sb_pm + div255(u32::from(d[2]) * inv)).min(255) as u8;
+                d[3] = (ga + div255(u32::from(d[3]) * inv)).min(255) as u8;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "text")]
+#[allow(clippy::too_many_arguments)]
+fn blit_swash_image(
+    dst: &mut [u8],
+    dst_w: u32,
+    dst_h: u32,
+    clip: crate::geometry::BufferRect,
+    gx: i32,
+    gy: i32,
+    img: &cosmic_text::SwashImage,
+    color: cosmic_text::Color,
+    opacity: f32,
+) {
+    let img_w = img.placement.width as usize;
+    let img_h = img.placement.height as usize;
+    if img_w == 0 || img_h == 0 {
+        return;
+    }
+    let x0 = gx.max(clip.x).max(0);
+    let y0 = gy.max(clip.y).max(0);
+    let x1 = (gx + img_w as i32)
+        .min(clip.x + clip.width)
+        .min(dst_w as i32);
+    let y1 = (gy + img_h as i32)
+        .min(clip.y + clip.height)
+        .min(dst_h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let src_x0 = (x0 - gx) as usize;
+    let span_w = (x1 - x0) as usize;
+    let dst_stride = dst_w as usize * 4;
+    let dst_x0_byte = x0 as usize * 4;
+    let dst_x1_byte = x1 as usize * 4;
+
+    match img.content {
+        cosmic_text::SwashContent::Mask => {
+            let base_a = if opacity < 1.0 {
+                (f32::from(color.a()) * opacity).round() as u32
+            } else {
+                u32::from(color.a())
+            };
+            if base_a == 0 {
+                return;
+            }
+            let gr = u32::from(color.r());
+            let gg = u32::from(color.g());
+            let gb = u32::from(color.b());
+            if base_a == 255 {
+                let opaque_px = [color.r(), color.g(), color.b(), 255];
+                for yy in y0..y1 {
+                    let src_row_off = (yy - gy) as usize * img_w + src_x0;
+                    let src_row = &img.data[src_row_off..src_row_off + span_w];
+                    let dst_off = yy as usize * dst_stride;
+                    let dst_row = dst[dst_off + dst_x0_byte..dst_off + dst_x1_byte]
+                        .as_chunks_mut::<4>()
+                        .0;
+                    for (&cov, d) in src_row.iter().zip(dst_row) {
+                        if cov == 0 {
+                            continue;
+                        }
+                        if cov == 255 {
+                            *d = opaque_px;
+                            continue;
+                        }
+                        let sa = u32::from(cov);
+                        let inv = 255 - sa;
+                        d[0] = (div255(gr * sa) + div255(u32::from(d[0]) * inv)).min(255) as u8;
+                        d[1] = (div255(gg * sa) + div255(u32::from(d[1]) * inv)).min(255) as u8;
+                        d[2] = (div255(gb * sa) + div255(u32::from(d[2]) * inv)).min(255) as u8;
+                        d[3] = (sa + div255(u32::from(d[3]) * inv)).min(255) as u8;
+                    }
+                }
+            } else {
+                for yy in y0..y1 {
+                    let src_row_off = (yy - gy) as usize * img_w + src_x0;
+                    let src_row = &img.data[src_row_off..src_row_off + span_w];
+                    let dst_off = yy as usize * dst_stride;
+                    let dst_row = dst[dst_off + dst_x0_byte..dst_off + dst_x1_byte]
+                        .as_chunks_mut::<4>()
+                        .0;
+                    for (&cov, d) in src_row.iter().zip(dst_row) {
+                        if cov == 0 {
+                            continue;
+                        }
+                        let sa = div255(u32::from(cov) * base_a);
+                        if sa == 0 {
+                            continue;
+                        }
+                        let inv = 255 - sa;
+                        d[0] = (div255(gr * sa) + div255(u32::from(d[0]) * inv)).min(255) as u8;
+                        d[1] = (div255(gg * sa) + div255(u32::from(d[1]) * inv)).min(255) as u8;
+                        d[2] = (div255(gb * sa) + div255(u32::from(d[2]) * inv)).min(255) as u8;
+                        d[3] = (sa + div255(u32::from(d[3]) * inv)).min(255) as u8;
+                    }
+                }
+            }
+        }
+        cosmic_text::SwashContent::Color => {
+            let op_255 = if opacity < 1.0 {
+                (opacity * 255.0).round() as u32
+            } else {
+                255
+            };
+            if op_255 == 0 {
+                return;
+            }
+            for yy in y0..y1 {
+                let src_row_off = ((yy - gy) as usize * img_w + src_x0) * 4;
+                let src_row = img.data[src_row_off..src_row_off + span_w * 4]
+                    .as_chunks::<4>()
+                    .0;
+                let dst_off = yy as usize * dst_stride;
+                let dst_row = dst[dst_off + dst_x0_byte..dst_off + dst_x1_byte]
+                    .as_chunks_mut::<4>()
+                    .0;
+                for (s, d) in src_row.iter().zip(dst_row) {
+                    if s[3] == 0 {
+                        continue;
+                    }
+                    let sa = if op_255 == 255 {
+                        u32::from(s[3])
+                    } else {
+                        div255(u32::from(s[3]) * op_255)
+                    };
+                    if sa == 0 {
+                        continue;
+                    }
+                    if sa == 255 {
+                        *d = [s[0], s[1], s[2], 255];
+                        continue;
+                    }
+                    let inv = 255 - sa;
+                    d[0] = (div255(u32::from(s[0]) * sa) + div255(u32::from(d[0]) * inv)).min(255)
+                        as u8;
+                    d[1] = (div255(u32::from(s[1]) * sa) + div255(u32::from(d[1]) * inv)).min(255)
+                        as u8;
+                    d[2] = (div255(u32::from(s[2]) * sa) + div255(u32::from(d[2]) * inv)).min(255)
+                        as u8;
+                    d[3] = (sa + div255(u32::from(d[3]) * inv)).min(255) as u8;
+                }
+            }
+        }
+        cosmic_text::SwashContent::SubpixelMask => {
+            let base_a = if opacity < 1.0 {
+                (f32::from(color.a()) * opacity).round() as u32
+            } else {
+                u32::from(color.a())
+            };
+            if base_a == 0 {
+                return;
+            }
+            let gr = u32::from(color.r());
+            let gg = u32::from(color.g());
+            let gb = u32::from(color.b());
+            for yy in y0..y1 {
+                let src_row_off = ((yy - gy) as usize * img_w + src_x0) * 3;
+                let src_row = img.data[src_row_off..src_row_off + span_w * 3]
+                    .as_chunks::<3>()
+                    .0;
+                let dst_off = yy as usize * dst_stride;
+                let dst_row = dst[dst_off + dst_x0_byte..dst_off + dst_x1_byte]
+                    .as_chunks_mut::<4>()
+                    .0;
+                for (s, d) in src_row.iter().zip(dst_row) {
+                    let cov = (u32::from(s[0]) + u32::from(s[1]) + u32::from(s[2]) + 1) / 3;
+                    if cov == 0 {
+                        continue;
+                    }
+                    let sa = div255(cov * base_a);
+                    if sa == 0 {
+                        continue;
+                    }
+                    let inv = 255 - sa;
+                    d[0] = (div255(gr * sa) + div255(u32::from(d[0]) * inv)).min(255) as u8;
+                    d[1] = (div255(gg * sa) + div255(u32::from(d[1]) * inv)).min(255) as u8;
+                    d[2] = (div255(gb * sa) + div255(u32::from(d[2]) * inv)).min(255) as u8;
+                    d[3] = (sa + div255(u32::from(d[3]) * inv)).min(255) as u8;
+                }
+            }
+        }
     }
 }
 
@@ -919,13 +1350,25 @@ mod tests {
             spans: None,
         };
 
-        let m_empty = engine.measure_text_cursor(&SharedStr::EMPTY, style, 0, 1);
+        let m_empty = engine.measure_text_cursor(&SharedStr::EMPTY, style, 0, ScaleFactor::ONE, 1);
         assert_eq!(m_empty.cursor_x, LogicalPx::ZERO);
         assert_eq!(m_empty.cursor_y, LogicalPx::ZERO);
         assert!(m_empty.line_height.0 > 16.0);
 
-        let narrow = engine.measure_text_cursor(&SharedStr::from("iii"), style, 3, 2);
-        let wide = engine.measure_text_cursor(&SharedStr::from("WWW"), style, 3, 3);
+        let narrow = engine.measure_text_cursor(
+            &SharedStr::from("iii"),
+            style,
+            3,
+            ScaleFactor::ONE,
+            2,
+        );
+        let wide = engine.measure_text_cursor(
+            &SharedStr::from("WWW"),
+            style,
+            3,
+            ScaleFactor::ONE,
+            3,
+        );
         assert!(
             narrow.cursor_x.0 > 0.0 && narrow.cursor_x.0 < wide.cursor_x.0,
             "proportional sans font must measure `iii` ({:?}) narrower than `WWW` ({:?})",
@@ -934,9 +1377,9 @@ mod tests {
         );
 
         let mixed = SharedStr::from("iiWW");
-        let start = engine.measure_text_cursor(&mixed, style, 0, 4);
-        let mid = engine.measure_text_cursor(&mixed, style, 2, 4);
-        let end = engine.measure_text_cursor(&mixed, style, 4, 4);
+        let start = engine.measure_text_cursor(&mixed, style, 0, ScaleFactor::ONE, 4);
+        let mid = engine.measure_text_cursor(&mixed, style, 2, ScaleFactor::ONE, 4);
+        let end = engine.measure_text_cursor(&mixed, style, 4, ScaleFactor::ONE, 4);
         assert_eq!(start.cursor_x, LogicalPx::ZERO);
         assert!(mid.cursor_x.0 > 0.0 && mid.cursor_x.0 < end.cursor_x.0);
         // First half ("ii") must take strictly less than half the width of "iiWW".
@@ -944,8 +1387,9 @@ mod tests {
 
         // Unaligned byte offset into multi-byte UTF-8 and multiline newline increments cursor_y.
         let multi = SharedStr::from("a\n日本");
-        let line1 = engine.measure_text_cursor(&multi, style, 3, 5); // lands inside '日' -> snaps to line 1 col 0
-        let line1_end = engine.measure_text_cursor(&multi, style, multi.len(), 5);
+        let line1 = engine.measure_text_cursor(&multi, style, 3, ScaleFactor::ONE, 5); // lands inside '日' -> snaps to line 1 col 0
+        let line1_end =
+            engine.measure_text_cursor(&multi, style, multi.len(), ScaleFactor::ONE, 5);
         assert!(line1.cursor_y.0 >= line1.line_height.0 - 0.01);
         assert_eq!(line1.cursor_x, LogicalPx::ZERO);
         assert!(line1_end.cursor_x.0 > 0.0);
@@ -1236,13 +1680,14 @@ mod tests {
             max_width: None,
             ..full_style
         };
-        let sel = engine.measure_text_selection(&sample, sel_style, 0, 5, 4);
+        let sel = engine.measure_text_selection(&sample, sel_style, 0, 5, ScaleFactor::ONE, 4);
         assert_eq!(sel.rects.len(), 1);
         assert!(sel.rects[0].width.0 > 0.0);
         let hit_end = engine.hit_test_text_byte(
             &sample,
             sel_style,
             Point::new(LogicalPx(500.0), LogicalPx(8.0)),
+            ScaleFactor::ONE,
             4,
         );
         assert_eq!(hit_end, sample.len());
@@ -1250,6 +1695,7 @@ mod tests {
             &sample,
             sel_style,
             Point::new(LogicalPx(0.0), LogicalPx(8.0)),
+            ScaleFactor::ONE,
             4,
         );
         assert_eq!(hit_start, 0);

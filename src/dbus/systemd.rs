@@ -746,10 +746,8 @@ impl SystemdUnitsWorker {
                         let Some(Some(Ok(_))) = next else {
                             break;
                         };
-                        while futures_lite::future::poll_once(stream.next())
-                            .await
-                            .is_some()
-                        {}
+                        let stream_closed =
+                            super::worker::drain_ready_signals(&mut stream).await;
                         if stop.is_stopped() {
                             break;
                         }
@@ -758,6 +756,9 @@ impl SystemdUnitsWorker {
                         {
                             last = Some(snap.clone());
                             let _ = sender.send(snap);
+                        }
+                        if stream_closed {
+                            break;
                         }
                     }
                 }

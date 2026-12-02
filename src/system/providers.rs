@@ -19,7 +19,6 @@ use super::network::{self, NetworkSnapshot};
 use super::os::{self, LoadAverage, OsInfo, UptimeSnapshot};
 use super::privacy::{self, PrivacyMonitor, PrivacySnapshot};
 use super::time::{self, TimeSnapshot};
-use super::units::DataRate;
 
 struct SharedSubscriber<T, M> {
     key: SubscriptionKey,
@@ -148,6 +147,7 @@ pub struct SystemProviders {
     cpu_sampler: cpu::CpuSampler,
     disk_sampler: disk::DiskSampler,
     network_sampler: network::NetworkSampler,
+    gpu_sampler: gpu::GpuSampler,
     ddc_worker: DdcWorker,
     ddc_subscribed: bool,
     privacy_monitor: PrivacyMonitor,
@@ -166,6 +166,7 @@ impl SystemProviders {
             cpu_sampler: cpu::CpuSampler::new(),
             disk_sampler: disk::DiskSampler::new(),
             network_sampler: network::NetworkSampler::new(),
+            gpu_sampler: gpu::GpuSampler::new(),
             ddc_worker: DdcWorker::new(),
             ddc_subscribed: false,
             privacy_monitor: PrivacyMonitor::new(),
@@ -176,69 +177,50 @@ impl SystemProviders {
     ///
     /// The first call records the counter baseline (`0.0%` utilization); subsequent calls report
     /// utilization deltas since the previous read.
-    pub fn sample_cpu(&mut self) -> CpuSnapshot {
+    pub fn sample_cpu(&mut self) -> Result<CpuSnapshot> {
         self.cpu_sampler.sample_snapshot()
     }
 
     /// Reads current Linux RAM, swap, and optional memory PSI metrics from `/proc/meminfo`.
-    #[must_use]
-    pub fn sample_memory(&self) -> MemorySnapshot {
-        memory::read_proc_meminfo().unwrap_or_default()
+    pub fn sample_memory(&self) -> Result<MemorySnapshot> {
+        memory::read_proc_meminfo()
     }
 
     /// Enumerates thermal sensors exposed under `/sys/class/hwmon`.
-    #[must_use]
-    pub fn sample_temperatures(&self) -> ThermalSnapshot {
-        hardware::read_sensors().unwrap_or_default()
+    pub fn sample_sensors(&self) -> Result<ThermalSnapshot> {
+        hardware::read_sensors()
     }
 
     /// Enumerates battery and power-supply devices from `/sys/class/power_supply`.
-    #[must_use]
-    pub fn sample_battery(&self) -> BatterySnapshot {
-        hardware::read_batteries().unwrap_or_default()
+    pub fn sample_battery(&self) -> Result<BatterySnapshot> {
+        hardware::read_batteries()
     }
 
     /// Samples local disk mounts (`statvfs`) and `/proc/diskstats` block I/O throughput.
-    pub fn sample_disk(&mut self) -> DiskSnapshot {
-        self.disk_sampler.sample().unwrap_or_else(|_| DiskSnapshot {
-            mounts: Vec::new(),
-            io: Vec::new(),
-            total_read_rate: DataRate::ZERO,
-            total_write_rate: DataRate::ZERO,
-            timestamp: Instant::now(),
-        })
+    pub fn sample_disk(&mut self) -> Result<DiskSnapshot> {
+        self.disk_sampler.sample()
     }
 
     /// Samples network link status and `/proc/net/dev` Rx/Tx throughput.
-    pub fn sample_network(&mut self) -> NetworkSnapshot {
-        self.network_sampler
-            .sample()
-            .unwrap_or_else(|_| NetworkSnapshot {
-                interfaces: Vec::new(),
-                total_rx_bytes_per_sec: 0.0,
-                total_tx_bytes_per_sec: 0.0,
-                timestamp: Instant::now(),
-            })
+    pub fn sample_network(&mut self) -> Result<NetworkSnapshot> {
+        self.network_sampler.sample()
     }
 
     /// Reads internal panel backlights and the latest cached DDC/CI external monitor luminance,
     /// scheduling an async background refresh.
-    pub fn sample_brightness(&mut self) -> BrightnessSnapshot {
-        let backlights = hardware::read_backlights().unwrap_or_default();
+    pub fn sample_brightness(&mut self) -> Result<BrightnessSnapshot> {
+        let backlights = hardware::read_backlights()?;
         let external_monitors = self.ddc_worker.snapshot_and_request_refresh();
-        BrightnessSnapshot {
+        Ok(BrightnessSnapshot {
             backlights,
             external_monitors,
-        }
+        })
     }
 
-    /// Reads current Linux DRM/hwmon GPU metrics without spawning subprocesses.
-    #[must_use]
-    pub fn sample_gpu(&self) -> GpuSnapshot {
-        gpu::read_gpus().unwrap_or_else(|_| GpuSnapshot {
-            gpus: Vec::new(),
-            timestamp: Instant::now(),
-        })
+    /// Reads current Linux DRM/hwmon GPU metrics without spawning subprocesses, reusing cached
+    /// DRM/hwmon topology across reads.
+    pub fn sample_gpu(&mut self) -> Result<GpuSnapshot> {
+        self.gpu_sampler.sample()
     }
 
     /// Performs a stateless one-shot privacy scan of `/proc/<pid>/fd` without spawning or joining
@@ -249,9 +231,8 @@ impl SystemProviders {
     }
 
     /// Enumerates attached USB hardware devices from `/sys/bus/usb/devices`.
-    #[must_use]
-    pub fn sample_usb(&self) -> Vec<UsbDevice> {
-        hardware::read_usb_devices().unwrap_or_default()
+    pub fn sample_usb(&self) -> Result<Vec<UsbDevice>> {
+        hardware::read_usb_devices()
     }
 
     /// Sets laptop backlight brightness (`0.0..=100.0` %) directly via sysfs.
@@ -312,6 +293,7 @@ impl SystemProviders {
         self.cpu_sampler.reset();
         self.disk_sampler.reset();
         self.network_sampler.reset();
+        self.gpu_sampler.reset();
     }
 
     pub(crate) fn set_privacy_subscribed(&mut self, active: bool) {
@@ -477,7 +459,7 @@ impl<M> SystemSamplers<M> {
         self.time
             .collect_due(now, || Some(time::now_snapshot()), &mut out);
         self.gpu
-            .collect_due(now, || gpu::read_gpus().ok(), &mut out);
+            .collect_due(now, || providers.sample_gpu().ok(), &mut out);
         self.disk
             .collect_due(now, || providers.disk_sampler.sample().ok(), &mut out);
         self.network
@@ -489,7 +471,7 @@ impl<M> SystemSamplers<M> {
         self.uptime
             .collect_due(now, || os::read_uptime().ok(), &mut out);
         self.brightness
-            .collect_due(now, || Some(providers.sample_brightness()), &mut out);
+            .collect_due(now, || providers.sample_brightness().ok(), &mut out);
         self.privacy.collect_due(
             now,
             || Some(providers.sample_privacy_subscribed()),
@@ -600,16 +582,16 @@ mod tests {
     #[test]
     fn imperative_system_providers_sample_cleanly_without_spawning_privacy_threads() {
         let mut providers = SystemProviders::new();
-        let _cpu0 = providers.sample_cpu();
-        let _cpu1 = providers.sample_cpu();
-        let mem = providers.sample_memory();
+        let _cpu0 = providers.sample_cpu().expect("cpu baseline");
+        let _cpu1 = providers.sample_cpu().expect("cpu delta");
+        let mem = providers.sample_memory().expect("memory snapshot");
         assert!(mem.used <= mem.total);
-        let _temps = providers.sample_temperatures();
-        let _bat = providers.sample_battery();
-        let _disk = providers.sample_disk();
-        let _net = providers.sample_network();
-        let _gpu = providers.sample_gpu();
-        let _usb = providers.sample_usb();
+        let _temps = providers.sample_sensors().expect("sensors snapshot");
+        let _bat = providers.sample_battery().expect("battery snapshot");
+        let _disk = providers.sample_disk().expect("disk snapshot");
+        let _net = providers.sample_network().expect("network snapshot");
+        let _gpu = providers.sample_gpu().expect("gpu snapshot");
+        let _usb = providers.sample_usb().expect("usb snapshot");
         let _priv = providers.sample_privacy();
         assert!(!providers.privacy_monitor.is_subscribed());
         providers.stop_idle_workers();

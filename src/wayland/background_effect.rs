@@ -16,11 +16,16 @@ use crate::geometry::LogicalSize;
 use crate::surface::BackgroundBlur;
 use crate::wayland::connection::WaylandState;
 
+struct SurfaceBlurEntry {
+    proxy: ExtBackgroundEffectSurfaceV1,
+    applied: (BackgroundBlur, LogicalSize),
+}
+
 /// Manages declarative `ext_background_effect_surface_v1` blur regions tied to live `wl_surface`s.
 pub(crate) struct WaylandBackgroundEffectState {
     manager: Option<ExtBackgroundEffectManagerV1>,
     blur_supported: bool,
-    surfaces: HashMap<ObjectId, ExtBackgroundEffectSurfaceV1>,
+    surfaces: HashMap<ObjectId, SurfaceBlurEntry>,
 }
 
 impl Drop for WaylandBackgroundEffectState {
@@ -61,23 +66,36 @@ impl WaylandBackgroundEffectState {
         let id = surface.id();
         match blur {
             BackgroundBlur::None => {
-                if let Some(effect) = self.surfaces.remove(&id) {
-                    effect.set_blur_region(None);
-                    effect.destroy();
+                if let Some(entry) = self.surfaces.remove(&id) {
+                    entry.proxy.set_blur_region(None);
+                    entry.proxy.destroy();
                 }
             }
             BackgroundBlur::Full | BackgroundBlur::Region(_) => {
                 if !self.is_supported() {
                     return;
                 }
-                let effect = if let Some(existing) = self.surfaces.get(&id) {
-                    existing.clone()
+                let desired_key = (blur, logical_size);
+                if let Some(existing) = self.surfaces.get(&id)
+                    && existing.applied == desired_key
+                {
+                    return;
+                }
+                let effect = if let Some(existing) = self.surfaces.get_mut(&id) {
+                    existing.applied = desired_key;
+                    existing.proxy.clone()
                 } else {
                     let Some(ref mgr) = self.manager else {
                         return;
                     };
                     let created = mgr.get_background_effect(surface, qh, ());
-                    self.surfaces.insert(id, created.clone());
+                    self.surfaces.insert(
+                        id,
+                        SurfaceBlurEntry {
+                            proxy: created.clone(),
+                            applied: desired_key,
+                        },
+                    );
                     created
                 };
                 if let Ok(region) = Region::new(compositor) {
@@ -104,14 +122,14 @@ impl WaylandBackgroundEffectState {
 
     /// Must be called BEFORE `wl_surface` is destroyed (`surface_destroyed` protocol error otherwise).
     pub(crate) fn clear_surface(&mut self, wl_id: &ObjectId) {
-        if let Some(effect) = self.surfaces.remove(wl_id) {
-            effect.destroy();
+        if let Some(entry) = self.surfaces.remove(wl_id) {
+            entry.proxy.destroy();
         }
     }
 
     pub(crate) fn clear_all(&mut self) {
-        for (_, effect) in self.surfaces.drain() {
-            effect.destroy();
+        for (_, entry) in self.surfaces.drain() {
+            entry.proxy.destroy();
         }
     }
 }

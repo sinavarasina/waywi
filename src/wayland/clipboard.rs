@@ -9,9 +9,7 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 use std::time::Duration;
 
-use calloop::generic::Generic;
-use calloop::timer::{TimeoutAction, Timer};
-use calloop::{Interest, LoopHandle, Mode, PostAction, RegistrationToken};
+use calloop::LoopHandle;
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_seat;
@@ -35,6 +33,7 @@ use crate::clipboard::{
 };
 use crate::error::{Result, WaywiError};
 use crate::wayland::connection::WaylandState;
+use crate::wayland::pipe_io::{OverflowPolicy, PipeIoTracker, PipeReadOutcome, sanitize_mime};
 use crate::wayland::surface_state::WaylandEvent;
 
 const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
@@ -114,23 +113,14 @@ struct ActiveSource {
     payloads: HashMap<String, Arc<[u8]>>,
 }
 
-struct PendingClipRead {
+struct ClipReadMeta {
     selection: ClipboardSelection,
     mime_types: Vec<String>,
     primary_mime: String,
-    buf: Vec<u8>,
-    fd_token: Option<RegistrationToken>,
-    timer_token: Option<RegistrationToken>,
-}
-
-struct PendingClipWrite {
-    payload: Arc<[u8]>,
-    offset: usize,
-    fd_token: Option<RegistrationToken>,
-    timer_token: Option<RegistrationToken>,
 }
 
 /// Manages Wayland clipboard / primary-selection watches and outbound data sources on `calloop`.
+#[derive(Default)]
 pub(crate) struct WaylandClipboardState {
     manager: Option<ManagerProxy>,
     device: Option<DeviceProxy>,
@@ -139,28 +129,8 @@ pub(crate) struct WaylandClipboardState {
     active_clipboard_offer: Option<OfferProxy>,
     active_primary_offer: Option<OfferProxy>,
     active_sources: HashMap<ObjectId, ActiveSource>,
-    loop_handle: Option<LoopHandle<'static, WaylandState>>,
-    next_io_id: u64,
-    pending_reads: HashMap<u64, PendingClipRead>,
-    pending_writes: HashMap<u64, PendingClipWrite>,
-}
-
-impl Default for WaylandClipboardState {
-    fn default() -> Self {
-        Self {
-            manager: None,
-            device: None,
-            watching: false,
-            pending_offers: HashMap::new(),
-            active_clipboard_offer: None,
-            active_primary_offer: None,
-            active_sources: HashMap::new(),
-            loop_handle: None,
-            next_io_id: 1,
-            pending_reads: HashMap::new(),
-            pending_writes: HashMap::new(),
-        }
-    }
+    pipe_io: PipeIoTracker<ClipReadMeta>,
+    device_finished: bool,
 }
 
 impl Drop for WaylandClipboardState {
@@ -203,55 +173,20 @@ impl WaylandClipboardState {
     }
 
     pub(crate) fn is_supported(&self) -> bool {
-        self.manager.is_some()
+        self.manager.is_some() && !self.device_finished
     }
 
     pub(crate) fn set_loop_handle(&mut self, handle: LoopHandle<'static, WaylandState>) {
-        self.loop_handle = Some(handle);
-    }
-
-    fn alloc_io_id(&mut self) -> u64 {
-        let id = self.next_io_id;
-        self.next_io_id = self.next_io_id.wrapping_add(1).max(1);
-        id
+        self.pipe_io.set_loop_handle(handle);
     }
 
     fn cancel_all_pending_reads(&mut self) {
-        for (_, mut read) in self.pending_reads.drain() {
-            if let Some(ref h) = self.loop_handle {
-                if let Some(tok) = read.fd_token.take() {
-                    h.remove(tok);
-                }
-                if let Some(tok) = read.timer_token.take() {
-                    h.remove(tok);
-                }
-            }
-        }
+        let _ = self.pipe_io.cancel_all_reads();
     }
 
     /// Unregisters all in-flight non-blocking clipboard pipe sources and timers cleanly.
     pub(crate) fn cleanup(&mut self) {
-        let handle = self.loop_handle.take();
-        for (_, mut read) in self.pending_reads.drain() {
-            if let Some(ref h) = handle {
-                if let Some(tok) = read.fd_token.take() {
-                    h.remove(tok);
-                }
-                if let Some(tok) = read.timer_token.take() {
-                    h.remove(tok);
-                }
-            }
-        }
-        for (_, mut write) in self.pending_writes.drain() {
-            if let Some(ref h) = handle {
-                if let Some(tok) = write.fd_token.take() {
-                    h.remove(tok);
-                }
-                if let Some(tok) = write.timer_token.take() {
-                    h.remove(tok);
-                }
-            }
-        }
+        let _ = self.pipe_io.cleanup();
     }
 
     pub(crate) fn set_watching(
@@ -422,7 +357,16 @@ impl WaylandClipboardState {
     }
 
     fn on_device_finished(&mut self) {
-        self.device = None;
+        self.device_finished = true;
+        if let Some(dev) = self.device.take() {
+            dev.destroy();
+        }
+        if let Some(offer) = self.active_clipboard_offer.take() {
+            offer.destroy();
+        }
+        if let Some(offer) = self.active_primary_offer.take() {
+            offer.destroy();
+        }
         self.cancel_all_pending_reads();
         for (_, (offer, _)) in self.pending_offers.drain() {
             offer.destroy();
@@ -514,32 +458,26 @@ fn handle_selection(
     register_clipboard_pipe_reader(state, read_fd, selection, mime_types, target_mime);
 }
 
-fn finish_clipboard_read(
-    state: &mut WaylandState,
-    io_id: u64,
-    result: std::result::Result<(), String>,
-) {
-    let Some(mut entry) = state.clipboard.pending_reads.remove(&io_id) else {
-        return;
-    };
-    if let Some(ref handle) = state.clipboard.loop_handle
-        && let Some(tok) = entry.timer_token.take()
-    {
-        handle.remove(tok);
-    }
-    let event = match result {
-        Ok(()) => {
-            let text = decode_text_for_mime(&entry.primary_mime, &entry.buf);
+fn on_clipboard_read_done(state: &mut WaylandState, meta: ClipReadMeta, outcome: PipeReadOutcome) {
+    let event = match outcome {
+        PipeReadOutcome::Complete(buf) => {
+            let text = decode_text_for_mime(&meta.primary_mime, &buf);
             ClipboardEvent::Changed(ClipboardSnapshot {
-                selection: entry.selection,
-                mime_types: entry.mime_types,
+                selection: meta.selection,
+                mime_types: meta.mime_types,
                 text,
-                bytes: entry.buf,
-                primary_mime: Some(entry.primary_mime),
+                bytes: buf,
+                primary_mime: Some(meta.primary_mime),
                 cleared: false,
             })
         }
-        Err(msg) => ClipboardEvent::Error(msg),
+        PipeReadOutcome::Overflow => {
+            ClipboardEvent::Error("clipboard payload exceeded limit".to_owned())
+        }
+        PipeReadOutcome::IoError(e) => ClipboardEvent::Error(format!("clipboard read failed: {e}")),
+        PipeReadOutcome::TimedOut => ClipboardEvent::Error(
+            "clipboard read timed out waiting for source application".to_owned(),
+        ),
     };
     state.events.push_back(WaylandEvent::Clipboard(event));
 }
@@ -551,99 +489,26 @@ fn register_clipboard_pipe_reader(
     mime_types: Vec<String>,
     primary_mime: String,
 ) {
-    let _ = rustix::fs::fcntl_setfl(&read_fd, rustix::fs::OFlags::NONBLOCK);
-    let Some(handle) = state.clipboard.loop_handle.clone() else {
+    let meta = ClipReadMeta {
+        selection,
+        mime_types,
+        primary_mime,
+    };
+    if let Err((_, reason)) = PipeIoTracker::start_read(
+        state,
+        |wl| &mut wl.clipboard.pipe_io,
+        read_fd,
+        meta,
+        MAX_CLIPBOARD_BYTES,
+        OverflowPolicy::Truncate,
+        PIPE_IO_TIMEOUT,
+        on_clipboard_read_done,
+    ) {
         state
             .events
-            .push_back(WaylandEvent::Clipboard(ClipboardEvent::Error(
-                "clipboard event loop handle unavailable".to_owned(),
-            )));
-        return;
-    };
-
-    let io_id = state.clipboard.alloc_io_id();
-    let file = std::fs::File::from(read_fd);
-    let fd_source = Generic::new(file, Interest::READ, Mode::Level);
-    let fd_tok = match handle.insert_source(fd_source, move |_, file_ref, wl| {
-        let mut chunk = [0u8; 8192];
-        loop {
-            match rustix::io::read(file_ref.as_fd(), &mut chunk) {
-                Ok(0) => {
-                    finish_clipboard_read(wl, io_id, Ok(()));
-                    return Ok(PostAction::Remove);
-                }
-                Ok(n) => {
-                    let Some(entry) = wl.clipboard.pending_reads.get_mut(&io_id) else {
-                        return Ok(PostAction::Remove);
-                    };
-                    let remaining = MAX_CLIPBOARD_BYTES.saturating_sub(entry.buf.len());
-                    if remaining == 0 {
-                        finish_clipboard_read(wl, io_id, Ok(()));
-                        return Ok(PostAction::Remove);
-                    }
-                    let take = n.min(remaining);
-                    entry.buf.extend_from_slice(&chunk[..take]);
-                    if take < n {
-                        finish_clipboard_read(wl, io_id, Ok(()));
-                        return Ok(PostAction::Remove);
-                    }
-                }
-                Err(rustix::io::Errno::AGAIN) => return Ok(PostAction::Continue),
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(e) => {
-                    finish_clipboard_read(wl, io_id, Err(format!("clipboard read failed: {e}")));
-                    return Ok(PostAction::Remove);
-                }
-            }
-        }
-    }) {
-        Ok(tok) => tok,
-        Err(e) => {
-            state
-                .events
-                .push_back(WaylandEvent::Clipboard(ClipboardEvent::Error(format!(
-                    "clipboard reader registration failed: {e}"
-                ))));
-            return;
-        }
-    };
-
-    let timer_tok = handle
-        .insert_source(Timer::from_duration(PIPE_IO_TIMEOUT), move |_, _, wl| {
-            if let Some(mut entry) = wl.clipboard.pending_reads.remove(&io_id) {
-                if let Some(ref h) = wl.clipboard.loop_handle
-                    && let Some(ftok) = entry.fd_token.take()
-                {
-                    h.remove(ftok);
-                }
-                wl.events
-                    .push_back(WaylandEvent::Clipboard(ClipboardEvent::Error(
-                        "clipboard read timed out waiting for source application".to_owned(),
-                    )));
-            }
-            TimeoutAction::Drop
-        })
-        .ok();
-
-    state.clipboard.pending_reads.insert(
-        io_id,
-        PendingClipRead {
-            selection,
-            mime_types,
-            primary_mime,
-            buf: Vec::new(),
-            fd_token: Some(fd_tok),
-            timer_token: timer_tok,
-        },
-    );
-}
-
-fn finish_clipboard_write(state: &mut WaylandState, io_id: u64) {
-    if let Some(mut entry) = state.clipboard.pending_writes.remove(&io_id)
-        && let Some(ref handle) = state.clipboard.loop_handle
-        && let Some(tok) = entry.timer_token.take()
-    {
-        handle.remove(tok);
+            .push_back(WaylandEvent::Clipboard(ClipboardEvent::Error(format!(
+                "clipboard {reason}"
+            ))));
     }
 }
 
@@ -662,85 +527,12 @@ fn handle_source_send(
     else {
         return;
     };
-
-    let _ = rustix::fs::fcntl_setfl(&fd, rustix::fs::OFlags::NONBLOCK);
-    let mut offset = 0usize;
-
-    // Fast path: small clipboard payloads fit inside the kernel pipe buffer and complete
-    // synchronously without registering a calloop source.
-    while offset < payload.len() {
-        match rustix::io::write(fd.as_fd(), &payload[offset..]) {
-            Ok(0) => return,
-            Ok(n) => offset += n,
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(rustix::io::Errno::AGAIN) => break,
-            Err(_) => return,
-        }
-    }
-    if offset >= payload.len() {
-        return;
-    }
-
-    let Some(handle) = state.clipboard.loop_handle.clone() else {
-        return;
-    };
-
-    let io_id = state.clipboard.alloc_io_id();
-    let file = std::fs::File::from(fd);
-    let fd_source = Generic::new(file, Interest::WRITE, Mode::Level);
-    let Ok(fd_tok) = handle.insert_source(fd_source, move |_, file_ref, wl| {
-        loop {
-            let Some(entry) = wl.clipboard.pending_writes.get_mut(&io_id) else {
-                return Ok(PostAction::Remove);
-            };
-            if entry.offset >= entry.payload.len() {
-                finish_clipboard_write(wl, io_id);
-                return Ok(PostAction::Remove);
-            }
-            match rustix::io::write(file_ref.as_fd(), &entry.payload[entry.offset..]) {
-                Ok(0) => {
-                    finish_clipboard_write(wl, io_id);
-                    return Ok(PostAction::Remove);
-                }
-                Ok(n) => {
-                    entry.offset += n;
-                    if entry.offset >= entry.payload.len() {
-                        finish_clipboard_write(wl, io_id);
-                        return Ok(PostAction::Remove);
-                    }
-                }
-                Err(rustix::io::Errno::AGAIN) => return Ok(PostAction::Continue),
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => {
-                    finish_clipboard_write(wl, io_id);
-                    return Ok(PostAction::Remove);
-                }
-            }
-        }
-    }) else {
-        return;
-    };
-
-    let timer_tok = handle
-        .insert_source(Timer::from_duration(PIPE_IO_TIMEOUT), move |_, _, wl| {
-            if let Some(mut entry) = wl.clipboard.pending_writes.remove(&io_id)
-                && let Some(ref h) = wl.clipboard.loop_handle
-                && let Some(ftok) = entry.fd_token.take()
-            {
-                h.remove(ftok);
-            }
-            TimeoutAction::Drop
-        })
-        .ok();
-
-    state.clipboard.pending_writes.insert(
-        io_id,
-        PendingClipWrite {
-            payload,
-            offset,
-            fd_token: Some(fd_tok),
-            timer_token: timer_tok,
-        },
+    PipeIoTracker::start_write(
+        state,
+        |wl| &mut wl.clipboard.pipe_io,
+        fd,
+        payload,
+        PIPE_IO_TIMEOUT,
     );
 }
 
@@ -751,12 +543,6 @@ pub(crate) fn decode_text_for_mime(mime: &str, bytes: &[u8]) -> Option<String> {
         return None;
     }
     std::str::from_utf8(bytes).ok().map(str::to_owned)
-}
-
-fn sanitize_mime(mime: &str) -> String {
-    mime.chars()
-        .filter(|&c| c != '\0' && c != '\n' && c != '\r')
-        .collect()
 }
 
 macro_rules! impl_data_control_dispatch {
@@ -816,6 +602,7 @@ macro_rules! impl_data_control_dispatch {
                     }
                     $dev_mod::Event::Finished => {
                         state.clipboard.on_device_finished();
+                        state.events.push_back(WaylandEvent::CapabilitiesChanged);
                     }
                     _ => {}
                 }

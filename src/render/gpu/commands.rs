@@ -4,7 +4,7 @@ use femtovg::renderer::WGPURenderer;
 use femtovg::{Canvas, Color as FemtoColor, Paint, Path, Transform2D};
 
 use crate::geometry::{Affine2D, Bounds, LogicalPx, LogicalSize};
-use crate::image::ImageFit;
+use crate::image::{ImageFilter, ImageFit};
 use crate::render::backend::FrameScene;
 use crate::render::canvas::{CanvasOp, PathOp};
 use crate::render::retained::{DrawCommand, PaintPayload};
@@ -34,34 +34,32 @@ fn build_femto_fill_paint(fill: &Fill, rect: Bounds, opacity: f32) -> Option<Pai
             if !g.is_visible() {
                 return None;
             }
-            let x0 = rect.x.0 + g.start.x.0 * rect.width.0;
-            let y0 = rect.y.0 + g.start.y.0 * rect.height.0;
-            let mut x1 = rect.x.0 + g.end.x.0 * rect.width.0;
-            let y1 = rect.y.0 + g.end.y.0 * rect.height.0;
+            let x0 = rect.x.0 + g.start.x * rect.width.0;
+            let y0 = rect.y.0 + g.start.y * rect.height.0;
+            let mut x1 = rect.x.0 + g.end.x * rect.width.0;
+            let y1 = rect.y.0 + g.end.y * rect.height.0;
             if (x1 - x0).abs() < 1e-4 && (y1 - y0).abs() < 1e-4 {
                 x1 += 1.0;
             }
-            let mut stops: Vec<(f32, FemtoColor)> = g
+            let stops: Vec<(f32, FemtoColor)> = g
                 .stops
                 .iter()
                 .map(|s| (s.offset.clamp(0.0, 1.0), to_femto_color(s.color, opacity)))
                 .collect();
-            stops.sort_by(|a, b| a.0.total_cmp(&b.0));
             Paint::linear_gradient_stops(x0, y0, x1, y1, stops)
         }
         Fill::Radial(g) => {
             if !g.is_visible() {
                 return None;
             }
-            let cx = rect.x.0 + g.center.x.0 * rect.width.0;
-            let cy = rect.y.0 + g.center.y.0 * rect.height.0;
+            let cx = rect.x.0 + g.center.x * rect.width.0;
+            let cy = rect.y.0 + g.center.y * rect.height.0;
             let radius = (g.radius * rect.width.0.max(rect.height.0)).max(0.5);
-            let mut stops: Vec<(f32, FemtoColor)> = g
+            let stops: Vec<(f32, FemtoColor)> = g
                 .stops
                 .iter()
                 .map(|s| (s.offset.clamp(0.0, 1.0), to_femto_color(s.color, opacity)))
                 .collect();
-            stops.sort_by(|a, b| a.0.total_cmp(&b.0));
             Paint::radial_gradient_stops(cx, cy, 0.0, radius, stops)
         }
     };
@@ -89,7 +87,8 @@ fn draw_femto_box_shadow(
     if sw <= 0.0 || sh <= 0.0 {
         return;
     }
-    let [tl, tr, br, bl] = corner_radius.clamped(rect.width.0, rect.height.0, 1.0);
+    let [tl, tr, br, bl] =
+        corner_radius.clamped(LogicalSize::new(rect.width, rect.height), 1.0);
     let uniform_r = (tl.max(tr).max(br).max(bl) + spread).max(0.0);
     if blur <= 0.5 {
         let p = build_rounded_rect(
@@ -139,9 +138,14 @@ pub(crate) fn encode_commands(
                 canvas.reset_transform();
                 canvas.set_transform(&to_femto_transform(cmd.affine, scale_f));
                 let r = &cmd.local_rect;
-                let [tl, tr, br, bl] = corner_radius.clamped(r.width.0, r.height.0, 1.0);
+                let [tl, tr, br, bl] =
+                    corner_radius.clamped(LogicalSize::new(r.width, r.height), 1.0);
                 let uniform_r = tl.max(tr).max(br).max(bl);
-                canvas.rounded_scissor(r.x.0, r.y.0, r.width.0, r.height.0, uniform_r);
+                if uniform_r <= 0.0 && cmd.affine.is_axis_aligned_unscaled() {
+                    canvas.intersect_scissor(r.x.0, r.y.0, r.width.0, r.height.0);
+                } else {
+                    canvas.rounded_scissor(r.x.0, r.y.0, r.width.0, r.height.0, uniform_r);
+                }
             }
             PaintPayload::ClipPop => {
                 canvas.restore();
@@ -197,6 +201,30 @@ pub(crate) fn encode_commands(
                 filter,
                 source_rect,
             } => {
+                if let Some(sr) = source_rect
+                    && *filter == ImageFilter::Nearest
+                {
+                    let Some(atlas) = textures.resolve_asset_image(
+                        canvas,
+                        assets,
+                        asset,
+                        *asset_revision,
+                        *filter,
+                        frame_seq,
+                    ) else {
+                        continue;
+                    };
+                    draw_textured_subrect(
+                        canvas,
+                        cmd,
+                        scale_f,
+                        atlas.id,
+                        (atlas.width, atlas.height),
+                        sr.as_tuple(),
+                        *fit,
+                    );
+                    continue;
+                }
                 let img = match source_rect {
                     Some(sr) => textures.resolve_sprite_cell(
                         canvas,
@@ -298,14 +326,23 @@ pub(crate) fn encode_commands(
             PaintPayload::Canvas { cache_key, draw } => {
                 canvas.save();
                 canvas.reset_transform();
+                let dx = cmd.local_rect.x.0;
+                let dy = cmd.local_rect.y.0;
                 let mut offset_affine = cmd.affine;
-                offset_affine.tx += cmd.local_rect.x.0;
-                offset_affine.ty += cmd.local_rect.y.0;
+                offset_affine.tx += cmd.affine.a * dx + cmd.affine.c * dy;
+                offset_affine.ty += cmd.affine.b * dx + cmd.affine.d * dy;
                 canvas.set_transform(&to_femto_transform(offset_affine, scale_f));
+                canvas.intersect_scissor(0.0, 0.0, cmd.local_rect.width.0, cmd.local_rect.height.0);
                 let logical_size = LogicalSize::new(cmd.local_rect.width, cmd.local_rect.height);
                 if let Some(key) = *cache_key {
-                    let ops =
-                        textures.resolve_canvas_ops(cmd.node_id, key, logical_size, scale_f, draw);
+                    let ops = textures.resolve_canvas_ops(
+                        cmd.node_id,
+                        key,
+                        logical_size,
+                        scale_f,
+                        draw,
+                        frame_seq,
+                    );
                     replay_canvas_ops(canvas, ops, cmd.local_rect, cmd.opacity, scale_f);
                 } else {
                     let ops = textures.record_uncached_ops(logical_size, scale_f, draw);
@@ -342,9 +379,65 @@ fn draw_textured_rect(
     canvas.save();
     canvas.reset_transform();
     canvas.set_transform(&to_femto_transform(cmd.affine, scale_f));
+    if matches!(fit, ImageFit::Cover | ImageFit::Original) {
+        canvas.intersect_scissor(r.x.0, r.y.0, r.width.0, r.height.0);
+    }
     let mut path = Path::new();
     path.rect(dx, dy, dw, dh);
     let paint = Paint::image(image_id, dx, dy, dw, dh, 0.0, cmd.opacity.clamp(0.0, 1.0));
+    canvas.fill_path(&path, &paint);
+    canvas.restore();
+}
+
+fn draw_textured_subrect(
+    canvas: &mut Canvas<WGPURenderer>,
+    cmd: &DrawCommand,
+    scale_f: f32,
+    atlas_id: femtovg::ImageId,
+    atlas_size: (u32, u32),
+    src_rect: (u32, u32, u32, u32),
+    fit: ImageFit,
+) {
+    let r = cmd.local_rect;
+    let (full_w, full_h) = atlas_size;
+    let (sx, sy, sw, sh) = src_rect;
+    let cw = sw.min(full_w.saturating_sub(sx));
+    let ch = sh.min(full_h.saturating_sub(sy));
+    if r.width.0 <= 0.0 || r.height.0 <= 0.0 || cw == 0 || ch == 0 {
+        return;
+    }
+    let (dx, dy, dw, dh) = fit.resolve_rect(
+        r.x.0,
+        r.y.0,
+        r.width.0,
+        r.height.0,
+        cw as f32,
+        ch as f32,
+    );
+    let scale_x = dw / cw as f32;
+    let scale_y = dh / ch as f32;
+    let paint_x = dx - (sx as f32) * scale_x;
+    let paint_y = dy - (sy as f32) * scale_y;
+    let paint_w = (full_w as f32) * scale_x;
+    let paint_h = (full_h as f32) * scale_y;
+
+    canvas.save();
+    canvas.reset_transform();
+    canvas.set_transform(&to_femto_transform(cmd.affine, scale_f));
+    if matches!(fit, ImageFit::Cover | ImageFit::Original) {
+        canvas.intersect_scissor(r.x.0, r.y.0, r.width.0, r.height.0);
+    }
+    let mut path = Path::new();
+    path.rect(dx, dy, dw, dh);
+    let paint = Paint::image(
+        atlas_id,
+        paint_x,
+        paint_y,
+        paint_w,
+        paint_h,
+        0.0,
+        cmd.opacity.clamp(0.0, 1.0),
+    );
     canvas.fill_path(&path, &paint);
     canvas.restore();
 }
@@ -475,7 +568,7 @@ fn replay_canvas_ops(
 
 fn build_rounded_rect(r: Bounds, rad: CornerRadius) -> Path {
     let mut path = Path::new();
-    let [tl, tr, br, bl] = rad.clamped(r.width.0, r.height.0, 1.0);
+    let [tl, tr, br, bl] = rad.clamped(LogicalSize::new(r.width, r.height), 1.0);
     if tl <= 0.0 && tr <= 0.0 && br <= 0.0 && bl <= 0.0 {
         path.rect(r.x.0, r.y.0, r.width.0, r.height.0);
     } else {

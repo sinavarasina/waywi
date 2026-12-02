@@ -14,14 +14,16 @@ use crate::image::ImageAsset;
 
 pub(crate) type AssetCallback<M> = Box<dyn FnOnce(Result<ImageAsset>) -> M>;
 pub(crate) type ActivationCallback<M> = Box<dyn FnOnce(Result<String>) -> M>;
+#[cfg(feature = "screencopy")]
 pub(crate) type ScreencopyCallback<M> =
     Box<dyn FnOnce(Result<crate::wayland_ext::ScreencopyFrame>) -> M>;
 pub(crate) type BlockingTaskJob = Box<dyn FnOnce() -> Box<dyn Any + Send> + Send>;
 pub(crate) type BlockingTaskCallback<M> = Box<dyn FnOnce(Box<dyn Any + Send>) -> M>;
 
 /// Imperative foreign-toplevel control action queued from [`EffectCtx`](super::EffectCtx).
-#[derive(Debug, Clone)]
-pub(crate) enum ForeignToplevelAction {
+#[cfg(feature = "foreign-toplevel")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForeignToplevelAction {
     Activate(crate::wayland_ext::ForeignToplevelId),
     Close(crate::wayland_ext::ForeignToplevelId),
     SetMinimized(crate::wayland_ext::ForeignToplevelId, bool),
@@ -34,8 +36,9 @@ pub(crate) enum ForeignToplevelAction {
 }
 
 /// Imperative `ext_workspace_v1` mutation queued from [`EffectCtx`](super::EffectCtx).
-#[derive(Debug, Clone)]
-pub(crate) enum ExtWorkspaceAction {
+#[cfg(feature = "ext-workspace")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtWorkspaceAction {
     Activate(crate::wayland_ext::ExtWorkspaceId),
     Deactivate(crate::wayland_ext::ExtWorkspaceId),
     Create {
@@ -46,8 +49,9 @@ pub(crate) enum ExtWorkspaceAction {
 }
 
 /// Imperative `zwp_virtual_keyboard_v1` action queued from [`EffectCtx`](super::EffectCtx).
-#[derive(Debug, Clone)]
-pub(crate) enum VirtualKeyboardAction {
+#[cfg(feature = "virtual-keyboard")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VirtualKeyboardAction {
     Key {
         keycode: u32,
         state: crate::input::VirtualKeyState,
@@ -62,16 +66,17 @@ pub(crate) enum VirtualKeyboardAction {
 }
 
 /// Imperative outgoing `wl_data_device.start_drag` request queued from [`EffectCtx`](super::EffectCtx).
-#[derive(Debug, Clone)]
-pub(crate) struct DragStartRequest {
-    pub(crate) surface_key: crate::surface::SurfaceKey,
-    pub(crate) entries: Vec<(String, Vec<u8>)>,
-    pub(crate) actions: crate::input::DndAction,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DragStartRequest {
+    pub surface_key: crate::surface::SurfaceKey,
+    pub entries: Vec<(String, Vec<u8>)>,
+    pub actions: crate::input::DndAction,
 }
 
 /// Imperative `zwlr_gamma_control_manager_v1` action queued from [`EffectCtx`](super::EffectCtx).
-#[derive(Debug, Clone)]
-pub(crate) enum GammaAction {
+#[cfg(feature = "gamma-control")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum GammaAction {
     SetRamp {
         output: crate::display::Output,
         ramp: crate::wayland_ext::GammaRamp,
@@ -173,10 +178,10 @@ impl AsyncAssetWorker {
         }
     }
 
-    fn ensure_started(&self) {
+    fn ensure_started(&self) -> bool {
         let mut handle_guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         if handle_guard.is_some() {
-            return;
+            return true;
         }
         let shared = Arc::clone(&self.shared);
         let tx = self.tx_done.clone();
@@ -231,30 +236,46 @@ impl AsyncAssetWorker {
 
         if let Ok(h) = spawned {
             *handle_guard = Some(h);
+            true
+        } else {
+            false
         }
     }
 
     pub(crate) fn submit(&self, job_id: u64, path: PathBuf) {
-        self.ensure_started();
+        if !self.ensure_started() {
+            let _ = self.tx_done.send(AsyncAssetCompletion {
+                job_id,
+                path,
+                format: None,
+                content_hash: 0,
+                decoded: Err(WaywiError::AssetDecode(
+                    "failed to spawn async asset loader thread".to_owned(),
+                )),
+            });
+            notify_wakeup(&self.wakeup);
+            return;
+        }
+        let mut dropped_job = None;
         let (lock, cvar) = &*self.shared;
         if let Ok(mut guard) = lock.lock() {
             if guard.queue.len() >= MAX_PENDING_ASYNC_JOBS {
-                let dropped = guard.queue.pop_front();
-                if let Some(d) = dropped {
-                    let _ = self.tx_done.send(AsyncAssetCompletion {
-                        job_id: d.job_id,
-                        path: d.path,
-                        format: None,
-                        content_hash: 0,
-                        decoded: Err(WaywiError::AssetDecode(
-                            "async asset decode queue capacity reached".to_owned(),
-                        )),
-                    });
-                    notify_wakeup(&self.wakeup);
-                }
+                dropped_job = guard.queue.pop_front();
             }
             guard.queue.push_back(AsyncAssetJob { job_id, path });
             cvar.notify_one();
+        }
+        if let Some(d) = dropped_job {
+            let _ = self.tx_done.send(AsyncAssetCompletion {
+                job_id: d.job_id,
+                path: d.path,
+                format: None,
+                content_hash: 0,
+                decoded: Err(WaywiError::AssetDecode(
+                    "async asset decode queue capacity reached".to_owned(),
+                )),
+            });
+            notify_wakeup(&self.wakeup);
         }
     }
 
@@ -269,7 +290,8 @@ impl AsyncAssetWorker {
 
 pub(crate) struct AsyncTaskCompletion {
     pub(crate) job_id: u64,
-    pub(crate) payload: Box<dyn Any + Send>,
+    /// `None` if the user task panicked, was evicted on queue overflow, or thread spawn failed.
+    pub(crate) payload: Option<Box<dyn Any + Send>>,
 }
 
 struct AsyncTaskEntry {
@@ -340,10 +362,10 @@ impl AsyncTaskWorker {
         }
     }
 
-    fn ensure_started(&self) {
+    fn ensure_started(&self) -> bool {
         let mut handle_guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
         if handle_guard.is_some() {
-            return;
+            return true;
         }
         let shared = Arc::clone(&self.shared);
         let tx = self.tx_done.clone();
@@ -374,7 +396,8 @@ impl AsyncTaskWorker {
                     let Some(entry) = entry else {
                         continue;
                     };
-                    let payload = (entry.job)();
+                    let payload =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(entry.job)).ok();
                     let _ = tx.send(AsyncTaskCompletion {
                         job_id: entry.job_id,
                         payload,
@@ -385,15 +408,36 @@ impl AsyncTaskWorker {
 
         if let Ok(h) = spawned {
             *handle_guard = Some(h);
+            true
+        } else {
+            false
         }
     }
 
     pub(crate) fn submit(&self, job_id: u64, job: BlockingTaskJob) {
-        self.ensure_started();
+        if !self.ensure_started() {
+            let _ = self.tx_done.send(AsyncTaskCompletion {
+                job_id,
+                payload: None,
+            });
+            notify_wakeup(&self.wakeup);
+            return;
+        }
+        let mut dropped_id = None;
         let (lock, cvar) = &*self.shared;
         if let Ok(mut guard) = lock.lock() {
+            if guard.queue.len() >= MAX_PENDING_ASYNC_JOBS {
+                dropped_id = guard.queue.pop_front().map(|e| e.job_id);
+            }
             guard.queue.push_back(AsyncTaskEntry { job_id, job });
             cvar.notify_one();
+        }
+        if let Some(old_id) = dropped_id {
+            let _ = self.tx_done.send(AsyncTaskCompletion {
+                job_id: old_id,
+                payload: None,
+            });
+            notify_wakeup(&self.wakeup);
         }
     }
 
@@ -403,5 +447,39 @@ impl AsyncTaskWorker {
             out.push(item);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn async_task_worker_survives_user_task_panic() {
+        let worker = AsyncTaskWorker::new();
+        worker.submit(
+            1,
+            Box::new(|| {
+                panic!("simulated user task panic");
+            }),
+        );
+        worker.submit(2, Box::new(|| Box::new(99u32)));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut got_panic_cleanup = false;
+        let mut got_second = None;
+        while std::time::Instant::now() < deadline && (!got_panic_cleanup || got_second.is_none()) {
+            for done in worker.drain_completed() {
+                if done.job_id == 1 {
+                    assert!(done.payload.is_none());
+                    got_panic_cleanup = true;
+                } else if done.job_id == 2 {
+                    got_second = done.payload.and_then(|p| p.downcast::<u32>().ok()).map(|v| *v);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(got_panic_cleanup);
+        assert_eq!(got_second, Some(99));
     }
 }

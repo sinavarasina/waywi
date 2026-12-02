@@ -57,6 +57,13 @@ impl Dbus {
 pub struct ScreenSaverClient<'a>(pub(super) &'a DbusClient);
 
 impl ScreenSaverClient<'_> {
+    /// Returns the latest cached `org.freedesktop.ScreenSaver` snapshot observed by an active
+    /// [`Dbus::screensaver`] subscription, or `None` if unsubscribed.
+    #[must_use]
+    pub fn cached_snapshot(&self) -> Option<ScreenSaverSnapshot> {
+        self.0.cache.screensaver.read().ok().and_then(|g| *g)
+    }
+
     /// Queries synchronously whether `org.freedesktop.ScreenSaver` reports active lock/blanking.
     pub fn active_blocking(&self) -> Result<bool> {
         let conn = self.0.async_connection(DbusBus::Session)?;
@@ -129,9 +136,16 @@ impl ScreenSaverClient<'_> {
 pub struct GeoClueClient<'a>(pub(super) &'a DbusClient);
 
 impl GeoClueClient<'_> {
+    /// Returns the latest cached `org.freedesktop.GeoClue2` snapshot observed by an active
+    /// [`Dbus::geoclue`] subscription, or `None` if unsubscribed.
+    #[must_use]
+    pub fn cached_snapshot(&self) -> Option<GeoClueSnapshot> {
+        self.0.cache.geoclue.read().ok().and_then(|g| *g)
+    }
+
     /// Reads `org.freedesktop.GeoClue2.Manager.InUse` synchronously from the system bus.
     pub fn in_use_blocking(&self) -> Result<bool> {
-        let val = self.0.get_property(
+        let val = self.0.get_property_blocking(
             DbusBus::System,
             GEOCLUE_DEST,
             GEOCLUE_PATH,

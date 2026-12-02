@@ -180,6 +180,76 @@ fn sway_ipc_framing_and_mock_socket_roundtrip() {
     let _ = srv.join();
 }
 
+#[cfg(feature = "sway-ipc")]
+#[test]
+fn sway_input_event_and_persistent_connection_reconnect() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    use waywi::compositor::sway::{SwayClient, SwayEvent};
+
+    fn make_i3_frame(msg_type: u32, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::with_capacity(14 + payload.len());
+        frame.extend_from_slice(b"i3-ipc");
+        frame.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
+        frame.extend_from_slice(&msg_type.to_ne_bytes());
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    // Sway EVT_INPUT (0x8000_0015) parses xkb_layout change & active layout name cleanly.
+    let ev = SwayEvent::parse_frame(
+        0x8000_0015,
+        br#"{"change":"xkb_layout","input":{"xkb_active_layout_name":"English (US)"}}"#,
+    )
+    .expect("parse Sway input event");
+    assert!(matches!(
+        ev,
+        SwayEvent::Input {
+            ref change,
+            ref xkb_active_layout_name,
+            ..
+        } if change == "xkb_layout" && xkb_active_layout_name.as_deref() == Some("English (US)")
+    ));
+
+    // Persistent connection: first connection serves 2 requests then closes; 3rd request reconnects.
+    let dir = temp_dir::TestTempDir::new("sway-persist");
+    let sock = dir.path().join("sway-persist.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+
+    let srv = std::thread::spawn(move || {
+        let mut accepts = 0usize;
+        // Connection 1: handle 2 sequential requests on the same persistent stream, then drop.
+        if let Ok((mut stream, _)) = listener.accept() {
+            accepts += 1;
+            for _ in 0..2 {
+                let mut hdr = [0u8; 14];
+                if stream.read_exact(&mut hdr).is_err() {
+                    break;
+                }
+                let body = br#"[{"id":1,"num":1,"name":"1","visible":true,"focused":true,"urgent":false,"output":"DP-1"}]"#;
+                let _ = stream.write_all(&make_i3_frame(1, body));
+            }
+        }
+        // Connection 2: transparent reconnect after EOF.
+        if let Ok((mut stream, _)) = listener.accept() {
+            accepts += 1;
+            let mut hdr = [0u8; 14];
+            if stream.read_exact(&mut hdr).is_ok() {
+                let body = br#"[{"id":2,"num":2,"name":"2","visible":true,"focused":true,"urgent":false,"output":"DP-2"}]"#;
+                let _ = stream.write_all(&make_i3_frame(1, body));
+            }
+        }
+        accepts
+    });
+
+    let client = SwayClient::with_socket(&sock);
+    assert_eq!(client.workspaces().unwrap()[0].output, "DP-1");
+    assert_eq!(client.workspaces().unwrap()[0].output, "DP-1");
+    assert_eq!(client.workspaces().unwrap()[0].output, "DP-2");
+    assert_eq!(srv.join().unwrap(), 2, "expected 1 reused connection + 1 reconnect");
+}
+
 #[cfg(feature = "control-ipc")]
 #[test]
 fn control_ipc_socket_roundtrip() {

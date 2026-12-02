@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use femtovg::renderer::WGPURenderer;
-use femtovg::rgb::RGBA8;
+use femtovg::rgb::FromSlice;
 use femtovg::{Canvas, ImageFlags, ImageId, ImageSource};
 
 use crate::asset::{AssetCache, AssetId};
@@ -27,7 +27,10 @@ const MAX_ASSET_IMAGES: usize = 256;
 const MAX_SPRITE_IMAGES: usize = 256;
 #[cfg(feature = "text")]
 const MAX_TEXT_IMAGES: usize = 512;
+const MAX_CACHED_CANVASES: usize = 256;
 const DEFAULT_STALE_IMAGE_AGE_FRAMES: u64 = 120;
+#[cfg(feature = "text")]
+const MAX_TEXT_SCRATCH_RETAIN_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CachedImageMeta<I = ImageId> {
@@ -51,15 +54,16 @@ pub(crate) struct CachedCanvasOps {
     pub(crate) cache_key: u64,
     pub(crate) width_px: u32,
     pub(crate) height_px: u32,
+    pub(crate) last_used_frame: u64,
     pub(crate) ops: Vec<CanvasOp>,
 }
 
 #[derive(Clone, Copy)]
-enum ImageBucket {
-    Asset,
-    Sprite,
+enum OldestCandidate {
+    Asset(AssetCacheKey),
+    Sprite(SpriteCacheKey),
     #[cfg(feature = "text")]
-    Text,
+    Text(u64),
 }
 
 type AssetCacheKey = (AssetId, u64, ImageFilter);
@@ -197,37 +201,34 @@ impl<I: Copy> GpuImageStore<I> {
     }
 
     fn evict_oldest_global(&mut self) -> Option<I> {
-        let mut best: Option<(ImageBucket, u64)> = None;
-        if let Some((_, f)) = Self::oldest_key_in(&self.assets) {
-            best = Some((ImageBucket::Asset, f));
+        let mut best: Option<(OldestCandidate, u64)> = None;
+        if let Some((k, f)) = Self::oldest_key_in(&self.assets) {
+            best = Some((OldestCandidate::Asset(k), f));
         }
-        if let Some((_, f)) = Self::oldest_key_in(&self.sprites)
+        if let Some((k, f)) = Self::oldest_key_in(&self.sprites)
             && best.is_none_or(|(_, bf)| f < bf)
         {
-            best = Some((ImageBucket::Sprite, f));
+            best = Some((OldestCandidate::Sprite(k), f));
         }
         #[cfg(feature = "text")]
-        if let Some((_, f)) = Self::oldest_key_in(&self.texts)
+        if let Some((k, f)) = Self::oldest_key_in(&self.texts)
             && best.is_none_or(|(_, bf)| f < bf)
         {
-            best = Some((ImageBucket::Text, f));
+            best = Some((OldestCandidate::Text(k), f));
         }
-        match best? {
-            (ImageBucket::Asset, _) => {
-                let (k, _) = Self::oldest_key_in(&self.assets)?;
+        match best?.0 {
+            OldestCandidate::Asset(k) => {
                 let old = self.assets.remove(&k)?;
                 self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
                 Some(old.id)
             }
-            (ImageBucket::Sprite, _) => {
-                let (k, _) = Self::oldest_key_in(&self.sprites)?;
+            OldestCandidate::Sprite(k) => {
                 let old = self.sprites.remove(&k)?;
                 self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
                 Some(old.id)
             }
             #[cfg(feature = "text")]
-            (ImageBucket::Text, _) => {
-                let (k, _) = Self::oldest_key_in(&self.texts)?;
+            OldestCandidate::Text(k) => {
                 let old = self.texts.remove(&k)?;
                 self.total_bytes = self.total_bytes.saturating_sub(old.byte_size());
                 Some(old.id)
@@ -369,6 +370,8 @@ fn gpu_cache_filter_and_flags(filter: ImageFilter) -> (ImageFilter, ImageFlags) 
 pub(crate) struct GpuTextureCache {
     images: GpuImageStore<ImageId>,
     canvases: HashMap<NodeId, CachedCanvasOps>,
+    #[cfg(feature = "text")]
+    text_scratch_rgba: Vec<u8>,
 }
 
 impl GpuTextureCache {
@@ -376,6 +379,8 @@ impl GpuTextureCache {
         Self {
             images: GpuImageStore::with_limits(max_bytes, stale_age_frames),
             canvases: HashMap::new(),
+            #[cfg(feature = "text")]
+            text_scratch_rgba: Vec::new(),
         }
     }
 
@@ -397,6 +402,11 @@ impl GpuTextureCache {
         }
         self.canvases.clear();
         self.canvases.shrink_to_fit();
+        #[cfg(feature = "text")]
+        {
+            self.text_scratch_rgba.clear();
+            self.text_scratch_rgba.shrink_to_fit();
+        }
     }
 
     pub(crate) fn resolve_asset_image(
@@ -543,9 +553,11 @@ impl GpuTextureCache {
             return Some(*entry);
         }
 
-        let mut rgba = vec![0u8; (tex_w as usize) * (tex_h as usize) * 4];
+        let needed = (tex_w as usize) * (tex_h as usize) * 4;
+        self.text_scratch_rgba.clear();
+        self.text_scratch_rgba.resize(needed, 0);
         let mut target = TextRasterTarget {
-            dst: &mut rgba,
+            dst: &mut self.text_scratch_rgba,
             width: tex_w,
             height: tex_h,
             clip: crate::geometry::BufferRect {
@@ -566,11 +578,18 @@ impl GpuTextureCache {
         );
         let id = upload_premultiplied_rgba_with_flags(
             canvas,
-            &rgba,
+            &self.text_scratch_rgba,
             tex_w,
             tex_h,
             ImageFlags::PREMULTIPLIED | ImageFlags::NEAREST,
-        )?;
+        );
+        if self.text_scratch_rgba.capacity() > MAX_TEXT_SCRATCH_RETAIN_BYTES
+            && needed <= MAX_TEXT_SCRATCH_RETAIN_BYTES
+        {
+            self.text_scratch_rgba.clear();
+            self.text_scratch_rgba.shrink_to(MAX_TEXT_SCRATCH_RETAIN_BYTES);
+        }
+        let id = id?;
         let entry = CachedGpuImage {
             id,
             width: tex_w,
@@ -602,25 +621,39 @@ impl GpuTextureCache {
         logical_size: LogicalSize,
         scale_f: f32,
         draw: &CanvasDrawHandle,
+        frame_seq: u64,
     ) -> &[CanvasOp] {
         let px_w = (logical_size.width.0 * scale_f).ceil().max(1.0) as u32;
         let px_h = (logical_size.height.0 * scale_f).ceil().max(1.0) as u32;
-        let hit = self
-            .canvases
-            .get(&node_id)
-            .is_some_and(|c| c.cache_key == cache_key && c.width_px == px_w && c.height_px == px_h);
-        if !hit {
-            let ops = self.record_uncached_ops(logical_size, scale_f, draw);
-            self.canvases.insert(
-                node_id,
-                CachedCanvasOps {
-                    cache_key,
-                    width_px: px_w,
-                    height_px: px_h,
-                    ops,
-                },
-            );
+        if let Some(cached) = self.canvases.get_mut(&node_id)
+            && cached.cache_key == cache_key
+            && cached.width_px == px_w
+            && cached.height_px == px_h
+        {
+            cached.last_used_frame = frame_seq;
+            return &self.canvases[&node_id].ops;
         }
+        if !self.canvases.contains_key(&node_id)
+            && self.canvases.len() >= MAX_CACHED_CANVASES
+            && let Some(oldest_id) = self
+                .canvases
+                .iter()
+                .min_by_key(|(_, c)| c.last_used_frame)
+                .map(|(k, _)| *k)
+        {
+            self.canvases.remove(&oldest_id);
+        }
+        let ops = self.record_uncached_ops(logical_size, scale_f, draw);
+        self.canvases.insert(
+            node_id,
+            CachedCanvasOps {
+                cache_key,
+                width_px: px_w,
+                height_px: px_h,
+                last_used_frame: frame_seq,
+                ops,
+            },
+        );
         &self.canvases[&node_id].ops
     }
 }
@@ -632,11 +665,10 @@ fn upload_premultiplied_rgba_with_flags(
     h: u32,
     flags: ImageFlags,
 ) -> Option<ImageId> {
-    let mut pixels = Vec::with_capacity((w as usize) * (h as usize));
-    for &[r, g, b, a] in rgba_bytes.as_chunks::<4>().0 {
-        pixels.push(RGBA8::new(r, g, b, a));
-    }
-    let img = femtovg::imgref::Img::new(pixels.as_slice(), w as usize, h as usize);
+    let pixel_count = (w as usize).checked_mul(h as usize)?;
+    let byte_len = pixel_count.checked_mul(4)?;
+    let slice = rgba_bytes.get(..byte_len)?;
+    let img = femtovg::imgref::Img::new(slice.as_rgba(), w as usize, h as usize);
     canvas.create_image(ImageSource::Rgba(img), flags).ok()
 }
 

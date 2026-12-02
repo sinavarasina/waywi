@@ -39,8 +39,8 @@ pub use crate::input::{
 };
 pub use crate::render::{
     Align, Border, BoxShadow, Canvas, Clip, Color, Column, CornerRadius, Element, Fill,
-    GradientStop, Group, Justify, LinearGradient, Painter, PathBuilder, RadialGradient, Rect,
-    RendererPreference, Row,
+    GradientStop, Group, Justify, LinearGradient, NormalizedPoint, Painter, PathBuilder,
+    RadialGradient, Rect, RendererPreference, Row,
 };
 pub use crate::sprite::{Fps, FpsExt, Frames, PlaybackMode, Sprite, SpriteFrame, SpriteSheet};
 pub use crate::subscription::{IntoSubscriptionKey, Subscription, SubscriptionKey, Subscriptions};
@@ -61,12 +61,22 @@ pub use crate::text::{
     TextLayoutOptions, TextOverflow, TextSelectionMetrics, TextSpan,
 };
 pub use crate::timer::Timer;
+#[cfg(feature = "ext-workspace")]
 pub use crate::wayland_ext::{
     ExtWorkspace, ExtWorkspaceCapabilities, ExtWorkspaceGroupId, ExtWorkspaceGroupInfo,
-    ExtWorkspaceId, ExtWorkspaceInfo, ExtWorkspaceSnapshot, ExtWorkspaceState, ForeignToplevel,
-    ForeignToplevelId, ForeignToplevelInfo, ForeignToplevelSnapshot, ForeignToplevelState,
-    GammaRamp, OutputColorInfo, ScreencopyFrame, ScreencopyTarget, SessionLock, SessionLockEvent,
+    ExtWorkspaceId, ExtWorkspaceInfo, ExtWorkspaceSnapshot, ExtWorkspaceState,
 };
+#[cfg(feature = "foreign-toplevel")]
+pub use crate::wayland_ext::{
+    ForeignToplevel, ForeignToplevelId, ForeignToplevelInfo, ForeignToplevelSnapshot,
+    ForeignToplevelState,
+};
+#[cfg(feature = "gamma-control")]
+pub use crate::wayland_ext::GammaRamp;
+#[cfg(feature = "screencopy")]
+pub use crate::wayland_ext::{ScreencopyFrame, ScreencopyTarget};
+#[cfg(feature = "session-lock")]
+pub use crate::wayland_ext::{SessionLock, SessionLockEvent};
 
 #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
 pub use crate::audio::{

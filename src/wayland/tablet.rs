@@ -28,6 +28,7 @@ use crate::wayland::connection::WaylandState;
 use crate::wayland::surface_state::WaylandEvent;
 
 struct TabletRecord {
+    seat_obj: ObjectId,
     id: TabletId,
     proxy: ZwpTabletV2,
 }
@@ -45,6 +46,7 @@ struct PendingToolFrame {
 }
 
 struct ToolRecord {
+    seat_obj: ObjectId,
     id: TabletToolId,
     proxy: ZwpTabletToolV2,
     tool_type: TabletToolType,
@@ -59,6 +61,7 @@ struct ToolRecord {
 }
 
 struct PadRecord {
+    seat_obj: ObjectId,
     id: TabletPadId,
     proxy: ZwpTabletPadV2,
     focused_surface: Option<ObjectId>,
@@ -170,12 +173,47 @@ impl WaylandTabletState {
         if self.seats.contains_key(&sid) {
             return;
         }
-        let tablet_seat = mgr.get_tablet_seat(seat, qh, ());
+        let tablet_seat = mgr.get_tablet_seat(seat, qh, sid.clone());
         self.seats.insert(sid, tablet_seat);
     }
 
     pub(crate) fn remove_seat(&mut self, seat: &wl_seat::WlSeat) {
-        if let Some(ts) = self.seats.remove(&seat.id()) {
+        let sid = seat.id();
+        let pad_ids: Vec<ObjectId> = self
+            .pads
+            .iter()
+            .filter(|(_, p)| p.seat_obj == sid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in pad_ids {
+            self.destroy_pad_children(&id);
+            if let Some(p) = self.pads.remove(&id) {
+                p.proxy.destroy();
+            }
+        }
+        let tool_ids: Vec<ObjectId> = self
+            .tools
+            .iter()
+            .filter(|(_, t)| t.seat_obj == sid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in tool_ids {
+            if let Some(t) = self.tools.remove(&id) {
+                t.proxy.destroy();
+            }
+        }
+        let tablet_ids: Vec<ObjectId> = self
+            .tablets
+            .iter()
+            .filter(|(_, t)| t.seat_obj == sid)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in tablet_ids {
+            if let Some(t) = self.tablets.remove(&id) {
+                t.proxy.destroy();
+            }
+        }
+        if let Some(ts) = self.seats.remove(&sid) {
             ts.destroy();
         }
     }
@@ -297,7 +335,7 @@ impl Dispatch<ZwpTabletManagerV2, ()> for WaylandState {
     }
 }
 
-impl Dispatch<ZwpTabletSeatV2, ()> for WaylandState {
+impl Dispatch<ZwpTabletSeatV2, ObjectId> for WaylandState {
     event_created_child!(WaylandState, ZwpTabletSeatV2, [
         zwp_tablet_seat_v2::EVT_TABLET_ADDED_OPCODE => (ZwpTabletV2, ()),
         zwp_tablet_seat_v2::EVT_TOOL_ADDED_OPCODE => (ZwpTabletToolV2, ()),
@@ -308,23 +346,28 @@ impl Dispatch<ZwpTabletSeatV2, ()> for WaylandState {
         state: &mut Self,
         _proxy: &ZwpTabletSeatV2,
         event: zwp_tablet_seat_v2::Event,
-        _data: &(),
+        seat_obj: &ObjectId,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
         match event {
             zwp_tablet_seat_v2::Event::TabletAdded { id } => {
                 let tid = TabletId(state.tablet.alloc_id());
-                state
-                    .tablet
-                    .tablets
-                    .insert(id.id(), TabletRecord { id: tid, proxy: id });
+                state.tablet.tablets.insert(
+                    id.id(),
+                    TabletRecord {
+                        seat_obj: seat_obj.clone(),
+                        id: tid,
+                        proxy: id,
+                    },
+                );
             }
             zwp_tablet_seat_v2::Event::ToolAdded { id } => {
                 let tid = TabletToolId(state.tablet.alloc_id());
                 state.tablet.tools.insert(
                     id.id(),
                     ToolRecord {
+                        seat_obj: seat_obj.clone(),
                         id: tid,
                         proxy: id,
                         tool_type: TabletToolType::Pen,
@@ -344,6 +387,7 @@ impl Dispatch<ZwpTabletSeatV2, ()> for WaylandState {
                 state.tablet.pads.insert(
                     id.id(),
                     PadRecord {
+                        seat_obj: seat_obj.clone(),
                         id: pid,
                         proxy: id,
                         focused_surface: None,
@@ -530,71 +574,87 @@ impl Dispatch<ZwpTabletToolV2, ()> for WaylandState {
             }
             zwp_tablet_tool_v2::Event::Frame { .. } => {
                 let modifiers = state.modifiers;
-                let (key, emitted) = {
-                    let Some(tool) = state.tablet.tools.get_mut(&obj_id) else {
-                        return;
-                    };
-                    let pending = std::mem::take(&mut tool.pending);
-                    let mut axes = tool.axes;
-                    axes.wheel_degrees = pending.wheel_degrees;
-                    axes.wheel_clicks = pending.wheel_clicks;
-
-                    let target_key = tool
-                        .focused_surface
-                        .as_ref()
-                        .and_then(|sid| state.surface_by_obj.get(sid))
-                        .copied();
-
-                    let make_ev = |kind: TabletToolEventKind| TabletToolEvent {
-                        tool_id: tool.id,
-                        tablet_id: tool.tablet_id,
-                        tool_type: tool.tool_type,
-                        hardware_serial: tool.hardware_serial,
-                        hardware_id_wacom: tool.hardware_id_wacom,
-                        kind,
-                        position: tool.position,
-                        local_position: tool.position,
-                        axes,
-                        tip_down: tool.tip_down,
-                        modifiers,
-                    };
-
-                    let mut batch = Vec::new();
-                    if pending.proximity_in {
-                        batch.push(make_ev(TabletToolEventKind::ProximityIn));
-                    }
-                    if pending.down {
-                        batch.push(make_ev(TabletToolEventKind::Down));
-                    }
-                    if pending.motion
-                        && (!pending.proximity_in && !pending.down && !pending.up
-                            || pending.wheel_clicks != 0
-                            || pending.wheel_degrees != 0.0)
-                    {
-                        batch.push(make_ev(TabletToolEventKind::Motion));
-                    }
-                    for (button, pressed) in pending.buttons {
-                        batch.push(make_ev(TabletToolEventKind::Button { button, pressed }));
-                    }
-                    if pending.up {
-                        batch.push(make_ev(TabletToolEventKind::Up));
-                    }
-                    if pending.proximity_out {
-                        batch.push(make_ev(TabletToolEventKind::ProximityOut));
-                        tool.focused_surface = None;
-                        tool.tip_down = false;
-                        tool.axes = TabletToolAxes::default();
-                    }
-                    (target_key, batch)
+                let Some(tool) = state.tablet.tools.get_mut(&obj_id) else {
+                    return;
                 };
+                let proximity_in = std::mem::replace(&mut tool.pending.proximity_in, false);
+                let proximity_out = std::mem::replace(&mut tool.pending.proximity_out, false);
+                let down = std::mem::replace(&mut tool.pending.down, false);
+                let up = std::mem::replace(&mut tool.pending.up, false);
+                let motion = std::mem::replace(&mut tool.pending.motion, false);
+                let wheel_degrees = std::mem::replace(&mut tool.pending.wheel_degrees, 0.0);
+                let wheel_clicks = std::mem::replace(&mut tool.pending.wheel_clicks, 0);
 
-                if let Some(key) = key {
-                    for ev in emitted {
-                        state.events.push_back(WaylandEvent::Tablet {
+                let mut axes = tool.axes;
+                axes.wheel_degrees = wheel_degrees;
+                axes.wheel_clicks = wheel_clicks;
+
+                let target_key = tool
+                    .focused_surface
+                    .as_ref()
+                    .and_then(|sid| state.surface_by_obj.get(sid))
+                    .copied();
+
+                if let Some(key) = target_key {
+                    let tool_id = tool.id;
+                    let tablet_id = tool.tablet_id;
+                    let tool_type = tool.tool_type;
+                    let hardware_serial = tool.hardware_serial;
+                    let hardware_id_wacom = tool.hardware_id_wacom;
+                    let position = tool.position;
+                    let tip_down = tool.tip_down;
+
+                    let push_ev = |events: &mut std::collections::VecDeque<WaylandEvent>,
+                                   kind: TabletToolEventKind| {
+                        events.push_back(WaylandEvent::Tablet {
                             key,
-                            event: TabletEvent::Tool(ev),
+                            event: TabletEvent::Tool(TabletToolEvent {
+                                tool_id,
+                                tablet_id,
+                                tool_type,
+                                hardware_serial,
+                                hardware_id_wacom,
+                                kind,
+                                position,
+                                local_position: position,
+                                axes,
+                                tip_down,
+                                modifiers,
+                            }),
                         });
+                    };
+
+                    if proximity_in {
+                        push_ev(&mut state.events, TabletToolEventKind::ProximityIn);
                     }
+                    if down {
+                        push_ev(&mut state.events, TabletToolEventKind::Down);
+                    }
+                    if motion
+                        && (!proximity_in && !down && !up
+                            || wheel_clicks != 0
+                            || wheel_degrees != 0.0)
+                    {
+                        push_ev(&mut state.events, TabletToolEventKind::Motion);
+                    }
+                    for &(button, pressed) in &tool.pending.buttons {
+                        push_ev(
+                            &mut state.events,
+                            TabletToolEventKind::Button { button, pressed },
+                        );
+                    }
+                    if up {
+                        push_ev(&mut state.events, TabletToolEventKind::Up);
+                    }
+                    if proximity_out {
+                        push_ev(&mut state.events, TabletToolEventKind::ProximityOut);
+                    }
+                }
+                tool.pending.buttons.clear();
+                if proximity_out {
+                    tool.focused_surface = None;
+                    tool.tip_down = false;
+                    tool.axes = TabletToolAxes::default();
                 }
             }
             zwp_tablet_tool_v2::Event::Removed => {

@@ -51,17 +51,16 @@ pub(crate) fn detect_format(bytes: &[u8], path: Option<&Path>) -> Result<ImageFo
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
         return Ok(ImageFormat::Webp);
     }
-    let trimmed = bytes
+    let start = bytes
         .iter()
-        .copied()
-        .skip_while(|b| b.is_ascii_whitespace())
-        .take(256)
-        .collect::<Vec<u8>>();
-    if let Ok(head) = std::str::from_utf8(&trimmed) {
-        let lower = head.to_ascii_lowercase();
-        if lower.contains("<svg") || (lower.starts_with("<?xml") && lower.contains("svg")) {
-            return Ok(ImageFormat::Svg);
-        }
+        .position(|b| !b.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    let head = &bytes[start..(start + 256).min(bytes.len())];
+    if contains_ascii_case_insensitive(head, b"<svg")
+        || (starts_with_ascii_case_insensitive(head, b"<?xml")
+            && contains_ascii_case_insensitive(head, b"svg"))
+    {
+        return Ok(ImageFormat::Svg);
     }
     if let Some(ext) = path.and_then(|p| p.extension()).and_then(|e| e.to_str()) {
         match ext.to_ascii_lowercase().as_str() {
@@ -160,6 +159,37 @@ pub(crate) fn premultiply_rgb_or_rgba(
         }
     }
     Ok(out)
+}
+
+#[inline]
+fn starts_with_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.len() >= needle.len() && haystack[..needle.len()].eq_ignore_ascii_case(needle)
+}
+
+#[inline]
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+#[cfg(any(feature = "image-png", feature = "image-webp"))]
+pub(crate) fn premultiply_rgba_in_place(buf: &mut [u8]) {
+    for px in buf.as_chunks_mut::<4>().0.iter_mut() {
+        let a = px[3];
+        if a == 255 {
+            continue;
+        }
+        if a == 0 {
+            *px = [0, 0, 0, 0];
+            continue;
+        }
+        let aa = u16::from(a);
+        px[0] = ((u16::from(px[0]) * aa + 127) / 255) as u8;
+        px[1] = ((u16::from(px[1]) * aa + 127) / 255) as u8;
+        px[2] = ((u16::from(px[2]) * aa + 127) / 255) as u8;
+    }
 }
 
 #[inline]

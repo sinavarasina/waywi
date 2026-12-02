@@ -577,16 +577,17 @@ async fn read_kdeconnect_snapshot(conn: &zbus::Connection) -> Result<KdeConnectS
         .deserialize()
         .map_err(|e| WaywiError::DbusError(e.to_string()))?;
 
-    let mut devices = Vec::with_capacity(ids.len());
-    for id in ids.into_iter().take(32) {
+    let ids: Vec<String> = ids.into_iter().take(32).collect();
+    let mut devices = super::worker::map_bounded_concurrent(ids, 8, |id| async move {
         let dev_path = format!("/modules/kdeconnect/devices/{id}");
-        let props = get_all(conn, KDEC_DEST, &dev_path, KDEC_DEVICE_IFACE)
-            .await
-            .unwrap_or_default();
         let bat_path = format!("{dev_path}/battery");
-        let bat_props = get_all(conn, KDEC_DEST, &bat_path, KDEC_BATTERY_IFACE)
-            .await
-            .ok();
+        let (props_res, bat_res) = futures_lite::future::zip(
+            get_all(conn, KDEC_DEST, &dev_path, KDEC_DEVICE_IFACE),
+            get_all(conn, KDEC_DEST, &bat_path, KDEC_BATTERY_IFACE),
+        )
+        .await;
+        let props = props_res.unwrap_or_default();
+        let bat_props = bat_res.ok();
         let battery_charge = bat_props
             .as_ref()
             .and_then(|p| dict_i32(p, "charge"))
@@ -595,7 +596,7 @@ async fn read_kdeconnect_snapshot(conn: &zbus::Connection) -> Result<KdeConnectS
             .as_ref()
             .and_then(|p| dict_bool(p, "isCharging"))
             .unwrap_or(false);
-        devices.push(KdeConnectDevice {
+        KdeConnectDevice {
             id,
             name: dict_str(&props, "name").unwrap_or_default(),
             device_type: dict_str(&props, "type").unwrap_or_default(),
@@ -605,8 +606,9 @@ async fn read_kdeconnect_snapshot(conn: &zbus::Connection) -> Result<KdeConnectS
                 .unwrap_or(false),
             battery_charge,
             battery_charging,
-        });
-    }
+        }
+    })
+    .await;
     devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
     Ok(KdeConnectSnapshot { devices })
 }
@@ -627,51 +629,63 @@ pub(crate) fn spawn_kdeconnect_worker(
 }
 
 async fn read_colord_snapshot(conn: &zbus::Connection) -> Result<ColordSnapshot> {
-    let dev_reply = conn
-        .call_method(
+    let (dev_reply, prof_reply) = futures_lite::future::zip(
+        conn.call_method(
             Some(COLORD_DEST),
             COLORD_PATH,
             Some(COLORD_IFACE),
             "GetDevices",
             &(),
-        )
-        .await
-        .map_err(|e| WaywiError::DbusError(format!("ColorManager.GetDevices failed: {e}")))?;
-    let dev_paths: Vec<OwnedObjectPath> = dev_reply
-        .body()
-        .deserialize()
-        .map_err(|e| WaywiError::DbusError(e.to_string()))?;
-
-    let mut devices = Vec::new();
-    for path in dev_paths.into_iter().take(64) {
-        if let Ok(props) = get_all(conn, COLORD_DEST, path.as_str(), COLORD_DEVICE_IFACE).await {
-            devices.push(parse_colord_device(path.to_string(), &props));
-        }
-    }
-
-    let prof_reply = conn
-        .call_method(
+        ),
+        conn.call_method(
             Some(COLORD_DEST),
             COLORD_PATH,
             Some(COLORD_IFACE),
             "GetProfiles",
             &(),
-        )
-        .await
-        .ok();
-    let mut profiles = Vec::new();
-    if let Some(reply) = prof_reply
-        && let Ok(prof_paths) = reply.body().deserialize::<Vec<OwnedObjectPath>>()
-    {
-        for path in prof_paths.into_iter().take(128) {
-            if let Ok(props) = get_all(conn, COLORD_DEST, path.as_str(), COLORD_PROFILE_IFACE).await
-            {
-                profiles.push(parse_colord_profile(path.to_string(), &props));
-            }
-        }
-    }
+        ),
+    )
+    .await;
+    let dev_reply =
+        dev_reply.map_err(|e| WaywiError::DbusError(format!("ColorManager.GetDevices failed: {e}")))?;
+    let dev_paths: Vec<OwnedObjectPath> = dev_reply
+        .body()
+        .deserialize()
+        .map_err(|e| WaywiError::DbusError(e.to_string()))?;
 
-    Ok(ColordSnapshot { devices, profiles })
+    let prof_paths: Vec<OwnedObjectPath> = prof_reply
+        .ok()
+        .and_then(|r| r.body().deserialize::<Vec<OwnedObjectPath>>().ok())
+        .unwrap_or_default();
+
+    let (devices_raw, profiles_raw) = futures_lite::future::zip(
+        super::worker::map_bounded_concurrent(
+            dev_paths.into_iter().take(64).collect(),
+            8,
+            |path| async move {
+                let props = get_all(conn, COLORD_DEST, path.as_str(), COLORD_DEVICE_IFACE)
+                    .await
+                    .ok()?;
+                Some(parse_colord_device(path.to_string(), &props))
+            },
+        ),
+        super::worker::map_bounded_concurrent(
+            prof_paths.into_iter().take(128).collect(),
+            8,
+            |path| async move {
+                let props = get_all(conn, COLORD_DEST, path.as_str(), COLORD_PROFILE_IFACE)
+                    .await
+                    .ok()?;
+                Some(parse_colord_profile(path.to_string(), &props))
+            },
+        ),
+    )
+    .await;
+
+    Ok(ColordSnapshot {
+        devices: devices_raw.into_iter().flatten().collect(),
+        profiles: profiles_raw.into_iter().flatten().collect(),
+    })
 }
 
 pub(crate) fn spawn_colord_worker(

@@ -13,7 +13,7 @@ use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 #[cfg(feature = "fractional-scale")]
 use crate::geometry::ScaleFactor;
 #[cfg(feature = "fractional-scale")]
-use crate::reconcile::RetainedSurfaceKey;
+use crate::display::RetainedSurfaceKey;
 use crate::wayland::connection::WaylandState;
 use crate::wayland::shm_pool::BufferSlotUserData;
 use crate::wayland::surface_state::WaylandEvent;

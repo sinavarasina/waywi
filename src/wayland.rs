@@ -23,6 +23,7 @@ pub(crate) mod idle_inhibit;
 pub(crate) mod ime;
 pub(crate) mod layer_shell;
 pub(crate) mod output;
+pub(crate) mod pipe_io;
 #[cfg(feature = "pointer-constraints")]
 pub(crate) mod pointer_constraints;
 #[cfg(feature = "pointer-gestures")]

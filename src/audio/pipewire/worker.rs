@@ -2,8 +2,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use pipewire as pw;
@@ -1379,6 +1378,7 @@ impl WorkerState {
 pub(crate) fn run_worker_loop(
     shared: Arc<Mutex<SharedAudioState>>,
     stop_flag: Arc<AtomicBool>,
+    stop_cv: Arc<(Mutex<bool>, Condvar)>,
     rx_slot: &mut Option<pw_channel::Receiver<AudioCommand>>,
     sender_slot: &Arc<Mutex<Option<pw_channel::Sender<AudioCommand>>>>,
 ) {
@@ -1416,12 +1416,15 @@ pub(crate) fn run_worker_loop(
             backoff = (backoff * 2).min(Duration::from_secs(5));
         }
 
-        let mut slept = Duration::ZERO;
-        while slept < backoff && !stop_flag.load(Ordering::Acquire) {
-            let chunk = Duration::from_millis(20).min(backoff - slept);
-            thread::sleep(chunk);
-            slept += chunk;
+        let guard = stop_cv.0.lock().unwrap_or_else(|e| e.into_inner());
+        if *guard || stop_flag.load(Ordering::Acquire) {
+            break;
         }
+        let _ = stop_cv
+            .1
+            .wait_timeout_while(guard, backoff, |stopped| {
+                !*stopped && !stop_flag.load(Ordering::Acquire)
+            });
     }
 }
 

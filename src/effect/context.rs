@@ -1,24 +1,42 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::app::MemoryConfig;
 use crate::asset::{AssetCache, AssetId, AssetRetention};
 use crate::capabilities::{Capabilities, Capability};
-use crate::display::{Output, OutputId, OutputInfo};
+#[cfg(feature = "foreign-toplevel")]
+use crate::display::OutputId;
+#[cfg(feature = "gamma-control")]
+use crate::display::Output;
+use crate::display::OutputInfo;
 use crate::error::{Result, WaywiError};
 use crate::image::ImageAsset;
-use crate::input::{DndAction, VirtualKeyState};
+use crate::input::DndAction;
+#[cfg(feature = "virtual-keyboard")]
+use crate::input::VirtualKeyState;
+use crate::memory::MemoryConfig;
 use crate::surface::{IntoSurfaceKey, SurfaceKey};
 use crate::system::SystemProviders;
-use crate::wayland_ext::{
-    ExtWorkspaceGroupId, ExtWorkspaceId, ForeignToplevelId, GammaRamp, ScreencopyFrame,
-    ScreencopyTarget,
-};
+#[cfg(feature = "ext-workspace")]
+use crate::wayland_ext::{ExtWorkspaceGroupId, ExtWorkspaceId};
+#[cfg(feature = "foreign-toplevel")]
+use crate::wayland_ext::ForeignToplevelId;
+#[cfg(feature = "gamma-control")]
+use crate::wayland_ext::GammaRamp;
+#[cfg(feature = "screencopy")]
+use crate::wayland_ext::{ScreencopyFrame, ScreencopyTarget};
 
+#[cfg(feature = "ext-workspace")]
+use super::worker::ExtWorkspaceAction;
+#[cfg(feature = "foreign-toplevel")]
+use super::worker::ForeignToplevelAction;
+#[cfg(feature = "gamma-control")]
+use super::worker::GammaAction;
+#[cfg(feature = "screencopy")]
+use super::worker::ScreencopyCallback;
+#[cfg(feature = "virtual-keyboard")]
+use super::worker::VirtualKeyboardAction;
 use super::worker::{
     ActivationCallback, AssetCallback, BlockingTaskCallback, BlockingTaskJob, DragStartRequest,
-    ExtWorkspaceAction, ForeignToplevelAction, GammaAction, ScreencopyCallback,
-    VirtualKeyboardAction,
 };
 
 #[cfg(feature = "clipboard")]
@@ -45,12 +63,17 @@ pub struct EffectCtx<'a, M> {
     pub(crate) evicted_assets: &'a mut Vec<AssetId>,
     pub(crate) pending_activation_requests: &'a mut Vec<(Option<String>, ActivationCallback<M>)>,
     pub(crate) pending_surface_activations: &'a mut Vec<(SurfaceKey, String)>,
+    #[cfg(feature = "screencopy")]
     pub(crate) pending_screencopy_requests:
         &'a mut Vec<(ScreencopyTarget, bool, ScreencopyCallback<M>)>,
+    #[cfg(feature = "foreign-toplevel")]
     pub(crate) pending_toplevel_actions: &'a mut Vec<ForeignToplevelAction>,
+    #[cfg(feature = "ext-workspace")]
     pub(crate) pending_ext_workspace_actions: &'a mut Vec<ExtWorkspaceAction>,
+    #[cfg(feature = "virtual-keyboard")]
     pub(crate) pending_virtual_keyboard_actions: &'a mut Vec<VirtualKeyboardAction>,
     pub(crate) pending_drag_starts: &'a mut Vec<DragStartRequest>,
+    #[cfg(feature = "gamma-control")]
     pub(crate) pending_gamma_actions: &'a mut Vec<GammaAction>,
 
     #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
@@ -301,6 +324,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     /// falls back to `zwlr_screencopy_manager_v1`. Delivers `map(Ok(ScreencopyFrame))` normalized
     /// to top-to-bottom RGBA8, or `map(Err(WaywiError::UnsupportedCapability(Capability::Screencopy)))`
     /// when unsupported.
+    #[cfg(feature = "screencopy")]
     pub fn capture_screen(
         &mut self,
         target: ScreencopyTarget,
@@ -312,6 +336,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Activates/focuses a foreign toplevel window (`zwlr_foreign_toplevel_management_v1`).
+    #[cfg(feature = "foreign-toplevel")]
     pub fn activate_toplevel(&mut self, id: ForeignToplevelId) -> Result<()> {
         self.capabilities
             .require(Capability::ForeignToplevelControl)?;
@@ -321,6 +346,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Requests closing a foreign toplevel window (`zwlr_foreign_toplevel_management_v1`).
+    #[cfg(feature = "foreign-toplevel")]
     pub fn close_toplevel(&mut self, id: ForeignToplevelId) -> Result<()> {
         self.capabilities
             .require(Capability::ForeignToplevelControl)?;
@@ -331,6 +357,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
 
     /// Uploads a custom hardware RGB [`GammaRamp`] to matching Wayland output(s) via
     /// `zwlr_gamma_control_manager_v1`.
+    #[cfg(feature = "gamma-control")]
     pub fn set_output_gamma(&mut self, output: Output, ramp: GammaRamp) -> Result<()> {
         self.capabilities.require(Capability::GammaControl)?;
         ramp.validate()?;
@@ -341,6 +368,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
 
     /// Applies a night-light / color-temperature ramp (`kelvin` in `1000..=25000`, `brightness`
     /// in `0.05..=1.0`) to matching Wayland output(s) via `zwlr_gamma_control_manager_v1`.
+    #[cfg(feature = "gamma-control")]
     pub fn set_output_color_temperature(
         &mut self,
         output: Output,
@@ -363,6 +391,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Restores the compositor's default hardware gamma table for matching Wayland output(s).
+    #[cfg(feature = "gamma-control")]
     pub fn reset_output_gamma(&mut self, output: Output) -> Result<()> {
         self.capabilities.require(Capability::GammaControl)?;
         self.pending_gamma_actions
@@ -371,6 +400,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Minimizes or unminimizes a foreign toplevel window (`zwlr_foreign_toplevel_management_v1`).
+    #[cfg(feature = "foreign-toplevel")]
     pub fn set_toplevel_minimized(&mut self, id: ForeignToplevelId, minimized: bool) -> Result<()> {
         self.capabilities
             .require(Capability::ForeignToplevelControl)?;
@@ -380,6 +410,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Maximizes or unmaximizes a foreign toplevel window (`zwlr_foreign_toplevel_management_v1`).
+    #[cfg(feature = "foreign-toplevel")]
     pub fn set_toplevel_maximized(&mut self, id: ForeignToplevelId, maximized: bool) -> Result<()> {
         self.capabilities
             .require(Capability::ForeignToplevelControl)?;
@@ -389,6 +420,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Fullscreens or unfullscreens a foreign toplevel window (`zwlr_foreign_toplevel_management_v1`).
+    #[cfg(feature = "foreign-toplevel")]
     pub fn set_toplevel_fullscreen(
         &mut self,
         id: ForeignToplevelId,
@@ -403,6 +435,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Activates an `ext_workspace_v1` workspace and commits the manager transaction.
+    #[cfg(feature = "ext-workspace")]
     pub fn activate_ext_workspace(&mut self, id: ExtWorkspaceId) -> Result<()> {
         self.capabilities.require(Capability::ExtWorkspace)?;
         self.pending_ext_workspace_actions
@@ -411,6 +444,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Deactivates an `ext_workspace_v1` workspace and commits the manager transaction.
+    #[cfg(feature = "ext-workspace")]
     pub fn deactivate_ext_workspace(&mut self, id: ExtWorkspaceId) -> Result<()> {
         self.capabilities.require(Capability::ExtWorkspace)?;
         self.pending_ext_workspace_actions
@@ -419,6 +453,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Creates a named workspace in an `ext_workspace_v1` workspace group and commits.
+    #[cfg(feature = "ext-workspace")]
     pub fn create_ext_workspace(
         &mut self,
         group: ExtWorkspaceGroupId,
@@ -434,6 +469,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Removes an `ext_workspace_v1` workspace and commits the manager transaction.
+    #[cfg(feature = "ext-workspace")]
     pub fn remove_ext_workspace(&mut self, id: ExtWorkspaceId) -> Result<()> {
         self.capabilities.require(Capability::ExtWorkspace)?;
         self.pending_ext_workspace_actions
@@ -465,6 +501,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
 
     /// Injects a Linux evdev keycode press or release via `zwp_virtual_keyboard_v1` (uploading a
     /// default US XKB keymap automatically on first use if [`Self::virtual_keymap`] was not called).
+    #[cfg(feature = "virtual-keyboard")]
     pub fn virtual_key(&mut self, keycode: u32, state: VirtualKeyState) -> Result<()> {
         self.capabilities.require(Capability::VirtualKeyboard)?;
         self.pending_virtual_keyboard_actions
@@ -473,6 +510,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Updates virtual keyboard XKB modifier masks (`zwp_virtual_keyboard_v1.modifiers`).
+    #[cfg(feature = "virtual-keyboard")]
     pub fn virtual_modifiers(
         &mut self,
         depressed: u32,
@@ -492,6 +530,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Uploads a custom XKB keymap string to the virtual keyboard (`zwp_virtual_keyboard_v1.keymap`).
+    #[cfg(feature = "virtual-keyboard")]
     pub fn virtual_keymap(&mut self, xkb_keymap: impl Into<String>) -> Result<()> {
         self.capabilities.require(Capability::VirtualKeyboard)?;
         let km = xkb_keymap.into();
@@ -599,7 +638,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     /// Sets laptop backlight brightness (`0.0..=100.0` %), trying direct `/sys/class/backlight`
     /// first and falling back to the shared non-blocking `systemd-logind` D-Bus client when
     /// `dbus` is enabled and available.
-    pub fn set_backlight_percent(&self, device_name: &str, percent: f32) -> Result<()> {
+    pub fn set_backlight_percent(&mut self, device_name: &str, percent: f32) -> Result<()> {
         let raw = crate::system::hardware::backlight_percent_to_raw(device_name, percent)?;
         match crate::system::hardware::write_backlight_sysfs_raw(device_name, raw) {
             Ok(()) => Ok(()),
@@ -713,8 +752,13 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
             spans: None,
         };
         let shared = crate::text::SharedStr::from_str_inline_or_arc(text);
-        self.text_engine
-            .measure_text_cursor(&shared, style, cursor_byte, self.frame_seq)
+        self.text_engine.measure_text_cursor(
+            &shared,
+            style,
+            cursor_byte,
+            crate::geometry::ScaleFactor::ONE,
+            self.frame_seq,
+        )
     }
 
     /// Measures shaped text bounds and exact cursor `(x, y)` coordinates with full [`crate::text::TextLayoutOptions`].
@@ -727,8 +771,13 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     ) -> crate::text::TextCursorMetrics {
         let shared = crate::text::SharedStr::from_str_inline_or_arc(text);
         let style = crate::text::TextMeasureStyle::from_options(options);
-        self.text_engine
-            .measure_text_cursor(&shared, style, cursor_byte, self.frame_seq)
+        self.text_engine.measure_text_cursor(
+            &shared,
+            style,
+            cursor_byte,
+            options.scale,
+            self.frame_seq,
+        )
     }
 
     /// Measures visual highlight rectangles covering `start_byte..end_byte` in shaped text.
@@ -747,6 +796,7 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
             style,
             start_byte,
             end_byte,
+            options.scale,
             self.frame_seq,
         )
     }
@@ -762,7 +812,12 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     ) -> usize {
         let shared = crate::text::SharedStr::from_str_inline_or_arc(text);
         let style = crate::text::TextMeasureStyle::from_options(options);
-        self.text_engine
-            .hit_test_text_byte(&shared, style, point, self.frame_seq)
+        self.text_engine.hit_test_text_byte(
+            &shared,
+            style,
+            point,
+            options.scale,
+            self.frame_seq,
+        )
     }
 }

@@ -13,9 +13,9 @@ use wgpu::rwh::{
     WaylandWindowHandle,
 };
 
-use crate::app::GpuMemoryPolicy;
+use crate::display::RetainedSurfaceKey;
 use crate::error::{Result, WaywiError};
-use crate::reconcile::RetainedSurfaceKey;
+use crate::memory::GpuMemoryPolicy;
 
 #[derive(Debug)]
 struct OwnedWaylandDisplay {
@@ -54,6 +54,7 @@ pub(crate) struct GpuContext {
     pub(crate) device: wgpu::Device,
     pub(crate) queue: wgpu::Queue,
     pub(crate) canvas: Canvas<WGPURenderer>,
+    offscreen_format: wgpu::TextureFormat,
     offscreen_tex: Option<(u32, u32, wgpu::Texture)>,
     staging_buf: Option<(u64, wgpu::Buffer)>,
     surfaces: HashMap<RetainedSurfaceKey, WaylandGpuTarget>,
@@ -101,6 +102,16 @@ impl GpuContext {
 
         let renderer = WGPURenderer::new(device.clone(), queue.clone());
         let canvas = Canvas::new(renderer).ok()?;
+        let bgra_usages = adapter
+            .get_texture_format_features(wgpu::TextureFormat::Bgra8Unorm)
+            .allowed_usages;
+        let offscreen_format = if bgra_usages
+            .contains(wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC)
+        {
+            wgpu::TextureFormat::Bgra8Unorm
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
 
         Some(Self {
             instance,
@@ -108,6 +119,7 @@ impl GpuContext {
             device,
             queue,
             canvas,
+            offscreen_format,
             offscreen_tex: None,
             staging_buf: None,
             surfaces: HashMap::new(),
@@ -140,7 +152,7 @@ impl GpuContext {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
+                format: self.offscreen_format,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
@@ -229,21 +241,30 @@ impl GpuContext {
             .get_mapped_range()
             .map_err(|e| WaywiError::RenderError(format!("GPU mapped range failed: {e}")))?;
         let row_bytes = (width as usize) * 4;
-        for row in 0..(height as usize) {
-            let src_off = row * (padded_bpr as usize);
-            let dst_off = row * row_bytes;
-            let src_row = &mapped[src_off..src_off + row_bytes];
-            let dst_row = &mut dst[dst_off..dst_off + row_bytes];
-            for (s, d) in src_row
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(dst_row.as_chunks_mut::<4>().0)
-            {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = s[3];
+        if self.offscreen_format == wgpu::TextureFormat::Bgra8Unorm {
+            for row in 0..(height as usize) {
+                let src_off = row * (padded_bpr as usize);
+                let dst_off = row * row_bytes;
+                dst[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&mapped[src_off..src_off + row_bytes]);
+            }
+        } else {
+            for row in 0..(height as usize) {
+                let src_off = row * (padded_bpr as usize);
+                let dst_off = row * row_bytes;
+                let src_row = &mapped[src_off..src_off + row_bytes];
+                let dst_row = &mut dst[dst_off..dst_off + row_bytes];
+                for (s, d) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0)
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = s[3];
+                }
             }
         }
         drop(mapped);

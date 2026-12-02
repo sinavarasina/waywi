@@ -5,10 +5,10 @@ use wayland_client::Connection;
 use wayland_client::protocol::wl_surface::WlSurface;
 
 use crate::asset::{AssetCache, AssetId};
+use crate::display::RetainedSurfaceKey;
 use crate::error::Result;
 use crate::geometry::{BufferPx, BufferRect, LogicalSize, ScaleFactor};
 use crate::input::NodeId;
-use crate::reconcile::RetainedSurfaceKey;
 use crate::render::retained::DrawCommand;
 use crate::render::style::Color;
 use crate::text::{SharedStr, TextMeasureStyle};

@@ -9,10 +9,19 @@ use crate::capabilities::{Capabilities, Capability};
 use crate::display::OutputInfo;
 #[cfg(feature = "clipboard")]
 use crate::effect::context::ClipboardSetter;
+#[cfg(feature = "ext-workspace")]
+use crate::effect::ExtWorkspaceAction;
+#[cfg(feature = "foreign-toplevel")]
+use crate::effect::ForeignToplevelAction;
+#[cfg(feature = "gamma-control")]
+use crate::effect::GammaAction;
+#[cfg(feature = "screencopy")]
+use crate::effect::ScreencopyCallback;
+#[cfg(feature = "virtual-keyboard")]
+use crate::effect::VirtualKeyboardAction;
 use crate::effect::{
     ActivationCallback, AssetCallback, AsyncAssetWorker, AsyncTaskWorker, BlockingTaskCallback,
-    DragStartRequest, EffectCtx, ExtWorkspaceAction, ForeignToplevelAction, GammaAction,
-    ScreencopyCallback, VirtualKeyboardAction,
+    DragStartRequest, EffectCtx,
 };
 use crate::error::Result;
 use crate::geometry::{LogicalSize, Point, ScaleFactor};
@@ -37,15 +46,20 @@ use super::memory::MemoryConfig;
 pub(crate) struct EffectPostWork<M> {
     pub(crate) activation_requests: Vec<(Option<String>, ActivationCallback<M>)>,
     pub(crate) surface_activations: Vec<(SurfaceKey, String)>,
+    #[cfg(feature = "screencopy")]
     pub(crate) screencopy_requests: Vec<(
         crate::wayland_ext::ScreencopyTarget,
         bool,
         ScreencopyCallback<M>,
     )>,
+    #[cfg(feature = "foreign-toplevel")]
     pub(crate) toplevel_actions: Vec<ForeignToplevelAction>,
+    #[cfg(feature = "ext-workspace")]
     pub(crate) ext_workspace_actions: Vec<ExtWorkspaceAction>,
+    #[cfg(feature = "virtual-keyboard")]
     pub(crate) virtual_keyboard_actions: Vec<VirtualKeyboardAction>,
     pub(crate) drag_starts: Vec<DragStartRequest>,
+    #[cfg(feature = "gamma-control")]
     pub(crate) gamma_actions: Vec<GammaAction>,
     pub(crate) inline_messages: Vec<M>,
     pub(crate) trim_requested: bool,
@@ -205,11 +219,16 @@ impl<M: Clone + 'static> CoreEngine<M> {
         let mut evicted_assets: Vec<AssetId> = Vec::new();
         let mut activation_requests = Vec::new();
         let mut surface_activations = Vec::new();
+        #[cfg(feature = "screencopy")]
         let mut screencopy_requests = Vec::new();
+        #[cfg(feature = "foreign-toplevel")]
         let mut toplevel_actions = Vec::new();
+        #[cfg(feature = "ext-workspace")]
         let mut ext_workspace_actions = Vec::new();
+        #[cfg(feature = "virtual-keyboard")]
         let mut virtual_keyboard_actions = Vec::new();
         let mut drag_starts = Vec::new();
+        #[cfg(feature = "gamma-control")]
         let mut gamma_actions = Vec::new();
 
         #[cfg(feature = "clipboard")]
@@ -243,11 +262,16 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 evicted_assets: &mut evicted_assets,
                 pending_activation_requests: &mut activation_requests,
                 pending_surface_activations: &mut surface_activations,
+                #[cfg(feature = "screencopy")]
                 pending_screencopy_requests: &mut screencopy_requests,
+                #[cfg(feature = "foreign-toplevel")]
                 pending_toplevel_actions: &mut toplevel_actions,
+                #[cfg(feature = "ext-workspace")]
                 pending_ext_workspace_actions: &mut ext_workspace_actions,
+                #[cfg(feature = "virtual-keyboard")]
                 pending_virtual_keyboard_actions: &mut virtual_keyboard_actions,
                 pending_drag_starts: &mut drag_starts,
+                #[cfg(feature = "gamma-control")]
                 pending_gamma_actions: &mut gamma_actions,
                 #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
                 audio: &self.audio_client,
@@ -314,11 +338,16 @@ impl<M: Clone + 'static> CoreEngine<M> {
             EffectPostWork {
                 activation_requests,
                 surface_activations,
+                #[cfg(feature = "screencopy")]
                 screencopy_requests,
+                #[cfg(feature = "foreign-toplevel")]
                 toplevel_actions,
+                #[cfg(feature = "ext-workspace")]
                 ext_workspace_actions,
+                #[cfg(feature = "virtual-keyboard")]
                 virtual_keyboard_actions,
                 drag_starts,
+                #[cfg(feature = "gamma-control")]
                 gamma_actions,
                 inline_messages,
                 trim_requested,
@@ -351,6 +380,15 @@ impl<M: Clone + 'static> CoreEngine<M> {
         now: Instant,
         out_msgs: &mut VecDeque<M>,
     ) -> Vec<RetainedSurfaceKey> {
+        self.collect_core_due_with_scope(now, crate::reconcile::AnimationTickScope::All, out_msgs)
+    }
+
+    pub(crate) fn collect_core_due_with_scope(
+        &mut self,
+        now: Instant,
+        anim_scope: crate::reconcile::AnimationTickScope,
+        out_msgs: &mut VecDeque<M>,
+    ) -> Vec<RetainedSurfaceKey> {
         out_msgs.extend(self.timers.collect_due(now));
         out_msgs.extend(self.system_samplers.collect_due(now, &mut self.system));
 
@@ -369,12 +407,14 @@ impl<M: Clone + 'static> CoreEngine<M> {
         }
 
         for done in self.task_worker.drain_completed() {
-            if let Some(cb) = self.pending_task_callbacks.remove(&done.job_id) {
-                out_msgs.push_back(cb(done.payload));
+            if let Some(cb) = self.pending_task_callbacks.remove(&done.job_id)
+                && let Some(payload) = done.payload
+            {
+                out_msgs.push_back(cb(payload));
             }
         }
 
-        let (anim_dirty, _, anim_msgs) = self.reconciler.tick_animations(now);
+        let (anim_dirty, _, anim_msgs) = self.reconciler.tick_animations_scoped(anim_scope, now);
         out_msgs.extend(anim_msgs);
         anim_dirty
     }

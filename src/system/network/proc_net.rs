@@ -1,11 +1,13 @@
 //! `/proc/net/dev` delta bandwidth sampler + `/sys/class/net/*` link status inspection.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
 use crate::error::Result;
-use crate::system::sysfs::{read_sysfs_string, read_sysfs_u32};
+use crate::system::sysfs::{read_sysfs_i64, read_sysfs_stack, read_sysfs_u32};
 use crate::system::units::ByteSize;
 
 use super::types::{NetInterfaceKind, NetInterfaceSnapshot, NetLinkState, NetworkSnapshot};
@@ -28,20 +30,17 @@ pub fn parse_proc_net_dev(contents: &str) -> Vec<NetDevCounters> {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
         };
-        let cols: Vec<&str> = rest.split_whitespace().collect();
-        if cols.len() < 10 {
-            continue;
-        }
-        let Ok(rx_bytes) = cols[0].parse::<u64>() else {
+        let mut cols = rest.split_whitespace();
+        let Some(Ok(rx_bytes)) = cols.next().map(str::parse::<u64>) else {
             continue;
         };
-        let Ok(rx_packets) = cols[1].parse::<u64>() else {
+        let Some(Ok(rx_packets)) = cols.next().map(str::parse::<u64>) else {
             continue;
         };
-        let Ok(tx_bytes) = cols[8].parse::<u64>() else {
+        let Some(Ok(tx_bytes)) = cols.nth(6).map(str::parse::<u64>) else {
             continue;
         };
-        let Ok(tx_packets) = cols[9].parse::<u64>() else {
+        let Some(Ok(tx_packets)) = cols.next().map(str::parse::<u64>) else {
             continue;
         };
         out.push(NetDevCounters {
@@ -151,6 +150,8 @@ pub fn classify_interface(name: &str, iface_sys_dir: Option<&Path>) -> NetInterf
 #[derive(Debug, Default)]
 pub struct NetworkSampler {
     prev: HashMap<String, NetDevCounters>,
+    prev_scratch: HashMap<String, NetDevCounters>,
+    read_buf: String,
     prev_time: Option<Instant>,
 }
 
@@ -163,14 +164,21 @@ impl NetworkSampler {
     pub fn reset(&mut self) {
         self.prev.clear();
         self.prev.shrink_to_fit();
+        self.prev_scratch.clear();
+        self.prev_scratch.shrink_to_fit();
+        self.read_buf.clear();
+        self.read_buf.shrink_to_fit();
         self.prev_time = None;
     }
 
     /// Reads live `/proc/net/dev`, `/sys/class/net/*`, `/proc/net/route`, `/proc/net/wireless`,
     /// and interface IP addresses.
     pub fn sample(&mut self) -> Result<NetworkSnapshot> {
-        let raw = std::fs::read_to_string("/proc/net/dev")?;
-        let mut snap = self.feed_proc_net_dev(&raw, Path::new("/sys/class/net"), Instant::now());
+        self.read_buf.clear();
+        File::open("/proc/net/dev")?.read_to_string(&mut self.read_buf)?;
+        let buf = std::mem::take(&mut self.read_buf);
+        let mut snap = self.feed_proc_net_dev(&buf, Path::new("/sys/class/net"), Instant::now());
+        self.read_buf = buf;
         enrich_live_interfaces(&mut snap.interfaces);
         Ok(snap)
     }
@@ -191,16 +199,17 @@ impl NetworkSampler {
         let mut interfaces = Vec::with_capacity(counters.len());
         let mut total_rx_bytes_per_sec = 0.0;
         let mut total_tx_bytes_per_sec = 0.0;
-        let mut next_prev = HashMap::with_capacity(counters.len());
+        self.prev_scratch.clear();
 
+        let mut oper_buf = [0u8; 64];
         for cur in counters {
             let sys_dir = sys_class_net.join(&cur.name);
             let sys_opt = sys_dir.is_dir().then_some(sys_dir.as_path());
             let kind = classify_interface(&cur.name, sys_opt);
 
             let link_state = sys_opt
-                .and_then(|d| read_sysfs_string(&d.join("operstate")))
-                .map_or(NetLinkState::Unknown, |s| match s.as_str() {
+                .and_then(|d| read_sysfs_stack(&d.join("operstate"), &mut oper_buf))
+                .map_or(NetLinkState::Unknown, |s| match s {
                     "up" => NetLinkState::Up,
                     "down" => NetLinkState::Down,
                     _ => NetLinkState::Unknown,
@@ -209,10 +218,9 @@ impl NetworkSampler {
                 .and_then(|d| read_sysfs_u32(&d.join("carrier")))
                 .map(|v| v != 0);
             let link_speed_mbps = sys_opt
-                .and_then(|d| read_sysfs_string(&d.join("speed")))
-                .and_then(|s| s.parse::<i32>().ok())
+                .and_then(|d| read_sysfs_i64(&d.join("speed")))
                 .filter(|&mbps| mbps > 0)
-                .map(|mbps| mbps as u32);
+                .and_then(|mbps| u32::try_from(mbps).ok());
 
             let (rx_bps, tx_bps, rx_pps, tx_pps) = match (dt_secs, self.prev.get(&cur.name)) {
                 (Some(dt), Some(prev)) => (
@@ -247,10 +255,11 @@ impl NetworkSampler {
                 rx_packets_per_sec: rx_pps,
                 tx_packets_per_sec: tx_pps,
             });
-            next_prev.insert(cur.name.clone(), cur);
+            self.prev_scratch.insert(cur.name.clone(), cur);
         }
 
-        self.prev = next_prev;
+        std::mem::swap(&mut self.prev, &mut self.prev_scratch);
+        self.prev_scratch.clear();
         self.prev_time = Some(now);
 
         NetworkSnapshot {
@@ -311,9 +320,9 @@ fn read_wireless_signals() -> HashMap<String, i32> {
         let Some((iface, rest)) = line.split_once(':') else {
             continue;
         };
-        let cols: Vec<&str> = rest.split_whitespace().collect();
-        if let Some(level) = cols
-            .get(2)
+        if let Some(level) = rest
+            .split_whitespace()
+            .nth(2)
             .and_then(|s| s.trim_end_matches('.').parse::<f32>().ok())
         {
             map.insert(iface.trim().to_owned(), level.round() as i32);

@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use super::ime::{ImeEvent, ImePreedit};
 use super::keys::{Key, KeyEvent, Modifiers};
 
@@ -219,7 +221,11 @@ impl TextInputState {
     /// Replaces the entire buffer contents, resets selection, clears preedit, and moves the cursor
     /// to the end.
     pub fn set_text(&mut self, text: impl Into<String>) {
-        self.text = sanitize_single_line(&text.into());
+        let raw = text.into();
+        self.text = match sanitize_single_line(&raw) {
+            Cow::Borrowed(_) => raw,
+            Cow::Owned(cleaned) => cleaned,
+        };
         self.truncate_to_max_chars();
         self.cursor = self.text.len();
         self.anchor = None;
@@ -294,7 +300,7 @@ impl TextInputState {
                 .map_or(clean.len(), |(idx, _)| idx);
             &clean[..end_byte]
         } else {
-            clean.as_str()
+            clean.as_ref()
         };
 
         if to_insert.is_empty() {
@@ -365,7 +371,7 @@ impl TextInputState {
         if !extend_selection && let Some((start, _)) = self.selection_range() {
             self.anchor = None;
             self.cursor = start;
-            return true;
+            return self.finish_external_edit(true);
         }
         let target = prev_char_boundary(&self.text, self.cursor);
         self.apply_cursor_move(target, extend_selection)
@@ -376,7 +382,7 @@ impl TextInputState {
         if !extend_selection && let Some((_, end)) = self.selection_range() {
             self.anchor = None;
             self.cursor = end;
-            return true;
+            return self.finish_external_edit(true);
         }
         let target = next_char_boundary(&self.text, self.cursor);
         self.apply_cursor_move(target, extend_selection)
@@ -565,7 +571,7 @@ impl TextInputState {
                         ImePreedit {
                             cursor_begin: p.cursor_begin.map(|b| snap_char_boundary(&clean, b)),
                             cursor_end: p.cursor_end.map(|e| snap_char_boundary(&clean, e)),
-                            text: clean,
+                            text: clean.into_owned(),
                         }
                     })
                     .filter(|p| !p.text.is_empty());
@@ -640,8 +646,12 @@ impl TextInputState {
     }
 }
 
-fn sanitize_single_line(raw: &str) -> String {
-    raw.chars().filter(|c| !c.is_control()).collect()
+fn sanitize_single_line(raw: &str) -> Cow<'_, str> {
+    if !raw.chars().any(char::is_control) {
+        Cow::Borrowed(raw)
+    } else {
+        Cow::Owned(raw.chars().filter(|c| !c.is_control()).collect())
+    }
 }
 
 pub(crate) fn snap_char_boundary(s: &str, idx: usize) -> usize {

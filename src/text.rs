@@ -31,9 +31,9 @@ pub struct TextSelectionMetrics {
     pub rects: Vec<crate::geometry::Bounds>,
 }
 
-/// Optional typography parameters passed to [`EffectCtx::measure_text_cursor_with`](crate::effect::EffectCtx::measure_text_cursor_with),
-/// [`EffectCtx::measure_text_selection`](crate::effect::EffectCtx::measure_text_selection), and
-/// [`EffectCtx::hit_test_text_byte`](crate::effect::EffectCtx::hit_test_text_byte).
+/// Optional typography parameters passed to `EffectCtx::measure_text_cursor_with`,
+/// `EffectCtx::measure_text_selection`, and `EffectCtx::hit_test_text_byte` (requires the `text`
+/// feature).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextLayoutOptions {
     /// Font specification (default: sans-serif normal).
@@ -52,6 +52,8 @@ pub struct TextLayoutOptions {
     pub overflow: TextOverflow,
     /// Optional maximum number of visual lines (`None` = unlimited).
     pub max_lines: Option<usize>,
+    /// Display scale factor used when shaping cursor/selection metrics (default: `1.0`).
+    pub scale: crate::geometry::ScaleFactor,
 }
 
 impl Default for TextLayoutOptions {
@@ -65,6 +67,7 @@ impl Default for TextLayoutOptions {
             bounds_mode: TextBoundsMode::Typographic,
             overflow: TextOverflow::Clip,
             max_lines: None,
+            scale: crate::geometry::ScaleFactor::ONE,
         }
     }
 }
@@ -87,10 +90,17 @@ impl TextLayoutOptions {
         self
     }
 
-    /// Sets the optional wrap width in logical pixels.
+    /// Sets the wrap width in logical pixels.
     #[must_use]
-    pub fn max_width(mut self, width: Option<crate::geometry::LogicalPx>) -> Self {
-        self.max_width = width;
+    pub fn max_width(mut self, width: crate::geometry::LogicalPx) -> Self {
+        self.max_width = Some(width);
+        self
+    }
+
+    /// Removes any wrap width constraint (single-line unless `\n`).
+    #[must_use]
+    pub fn no_max_width(mut self) -> Self {
+        self.max_width = None;
         self
     }
 
@@ -124,8 +134,22 @@ impl TextLayoutOptions {
 
     /// Limits visible visual lines (`>= 1`).
     #[must_use]
-    pub fn max_lines(mut self, lines: Option<usize>) -> Self {
-        self.max_lines = lines.map(|n| n.max(1));
+    pub fn max_lines(mut self, lines: usize) -> Self {
+        self.max_lines = Some(lines.max(1));
+        self
+    }
+
+    /// Removes any maximum visual line limit.
+    #[must_use]
+    pub fn no_max_lines(mut self) -> Self {
+        self.max_lines = None;
+        self
+    }
+
+    /// Sets the display scale factor used when shaping text metrics.
+    #[must_use]
+    pub fn scale(mut self, scale: crate::geometry::ScaleFactor) -> Self {
+        self.scale = scale;
         self
     }
 }

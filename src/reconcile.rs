@@ -5,7 +5,7 @@ pub(crate) mod node_id;
 pub(crate) mod surface;
 pub(crate) mod tree;
 
-pub(crate) use diff::{ReconcileTargets, Reconciler};
+pub(crate) use diff::{AnimationTickScope, ReconcileTargets, Reconciler};
 #[cfg(feature = "accessibility")]
 pub(crate) use surface::RetainedSurface;
-pub(crate) use surface::{PointerDispatch, RetainedSurfaceKey, SurfaceSpec};
+pub(crate) use surface::{PointerDispatch, RetainedSurfaceKey};

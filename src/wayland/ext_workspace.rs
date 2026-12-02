@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::GlobalList;
-use wayland_client::protocol::wl_output;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, event_created_child};
 use wayland_protocols::ext::workspace::v1::client::{
     ext_workspace_group_handle_v1::{self, ExtWorkspaceGroupHandleV1, GroupCapabilities},
@@ -93,9 +92,10 @@ impl WaylandExtWorkspaceState {
         std::mem::replace(&mut self.dirty, false)
     }
 
+    #[allow(clippy::mutable_key_type)]
     pub(crate) fn snapshot(
         &self,
-        output_handles: &HashMap<OutputId, wl_output::WlOutput>,
+        output_by_obj: &HashMap<ObjectId, OutputId>,
     ) -> ExtWorkspaceSnapshot {
         let mut ws_to_group: HashMap<u64, ExtWorkspaceGroupId> = HashMap::new();
         let mut groups_out = Vec::with_capacity(self.groups.len());
@@ -103,12 +103,7 @@ impl WaylandExtWorkspaceState {
             let outputs: Vec<OutputId> = g
                 .outputs
                 .iter()
-                .filter_map(|oid| {
-                    output_handles
-                        .iter()
-                        .find(|(_, o)| o.id() == *oid)
-                        .map(|(&id, _)| id)
-                })
+                .filter_map(|oid| output_by_obj.get(oid).copied())
                 .collect();
             let mut ws_ids = Vec::with_capacity(g.workspaces.len());
             for ws_oid in &g.workspaces {

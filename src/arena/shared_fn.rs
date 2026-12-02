@@ -1,17 +1,21 @@
 use std::ptr::NonNull;
 use std::rc::Rc;
 
-/// Reference-counted closure / mapper handle using a zero-allocation static vtable for
-/// non-capturing ZST closures (`size_of::<F>() == 0 && !needs_drop::<F>()`) and `Rc<F>` for
-/// capturing closures so retained nodes never pin per-frame bump arena slabs.
-pub(crate) struct FrameSharedFn<Arg, Out> {
-    data: NonNull<u8>,
+struct SharedFnVTable<Arg, Out> {
     call: unsafe fn(NonNull<u8>, Arg) -> Out,
     clone_fn: unsafe fn(NonNull<u8>) -> NonNull<u8>,
     drop_fn: unsafe fn(NonNull<u8>),
 }
 
-impl<Arg, Out> FrameSharedFn<Arg, Out> {
+/// Compact 16-byte reference-counted closure / mapper handle using a static vtable for
+/// non-capturing ZST closures (`size_of::<F>() == 0 && !needs_drop::<F>()`) and `Rc<F>` for
+/// capturing closures so retained nodes never pin per-frame bump arena slabs.
+pub(crate) struct FrameSharedFn<Arg, Out> {
+    data: NonNull<u8>,
+    vtable: *const SharedFnVTable<Arg, Out>,
+}
+
+impl<Arg: 'static, Out: 'static> FrameSharedFn<Arg, Out> {
     pub(crate) fn new<F>(func: F) -> Self
     where
         F: Fn(Arg) -> Out + 'static,
@@ -30,11 +34,16 @@ impl<Arg, Out> FrameSharedFn<Arg, Out> {
                 // `!needs_drop::<F>()` was checked at construction; nothing to drop on clones.
             }
             std::mem::forget(func);
+            let vtable: &'static SharedFnVTable<Arg, Out> = const {
+                &SharedFnVTable {
+                    call: call_zst::<F, Arg, Out>,
+                    clone_fn: clone_zst,
+                    drop_fn: drop_zst,
+                }
+            };
             return Self {
                 data: NonNull::dangling(),
-                call: call_zst::<F, Arg, Out>,
-                clone_fn: clone_zst,
-                drop_fn: drop_zst,
+                vtable,
             };
         }
 
@@ -60,39 +69,56 @@ impl<Arg, Out> FrameSharedFn<Arg, Out> {
             }
         }
 
-        Self {
-            data: raw,
-            call: call_rc::<F, Arg, Out>,
-            clone_fn: clone_rc::<F>,
-            drop_fn: drop_rc::<F>,
-        }
+        let vtable: &'static SharedFnVTable<Arg, Out> = const {
+            &SharedFnVTable {
+                call: call_rc::<F, Arg, Out>,
+                clone_fn: clone_rc::<F>,
+                drop_fn: drop_rc::<F>,
+            }
+        };
+        Self { data: raw, vtable }
     }
+}
 
+impl<Arg, Out> FrameSharedFn<Arg, Out> {
     #[inline]
     pub(crate) fn call(&self, arg: Arg) -> Out {
-        // SAFETY: Function pointer matches concrete stored type `F`.
-        unsafe { (self.call)(self.data, arg) }
+        // SAFETY: `self.vtable` points to a `'static` const `SharedFnVTable` matching `F`.
+        unsafe { ((*self.vtable).call)(self.data, arg) }
     }
 }
 
 impl<Arg, Out> Clone for FrameSharedFn<Arg, Out> {
+    #[inline]
     fn clone(&self) -> Self {
-        // SAFETY: `self.clone_fn` matches the concrete representation backing `self.data`.
-        let data = unsafe { (self.clone_fn)(self.data) };
+        // SAFETY: `self.vtable` points to a `'static` const `SharedFnVTable` matching `self.data`.
+        let data = unsafe { ((*self.vtable).clone_fn)(self.data) };
         Self {
             data,
-            call: self.call,
-            clone_fn: self.clone_fn,
-            drop_fn: self.drop_fn,
+            vtable: self.vtable,
         }
     }
 }
 
 impl<Arg, Out> Drop for FrameSharedFn<Arg, Out> {
+    #[inline]
     fn drop(&mut self) {
-        // SAFETY: `self.drop_fn` matches `self.data`.
+        // SAFETY: `self.vtable` points to a `'static` const `SharedFnVTable` matching `self.data`.
         unsafe {
-            (self.drop_fn)(self.data);
+            ((*self.vtable).drop_fn)(self.data);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FrameSharedFn;
+
+    #[test]
+    fn frame_shared_fn_is_two_pointers_wide() {
+        assert_eq!(
+            size_of::<FrameSharedFn<u32, u32>>(),
+            2 * size_of::<usize>()
+        );
     }
 }

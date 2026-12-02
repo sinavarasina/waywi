@@ -18,6 +18,12 @@ pub(crate) struct BlitSource<'a> {
     pub(crate) src_rect: (u32, u32, u32, u32),
 }
 
+#[inline]
+fn div255(v: u32) -> u32 {
+    let t = v + 128;
+    (t + (t >> 8)) >> 8
+}
+
 /// Direct axis-aligned solid rectangle fill clipped to `target.clip`.
 pub(crate) fn fast_fill_rect_rgba(
     target: &mut PixelTarget<'_>,
@@ -67,13 +73,13 @@ pub(crate) fn fast_fill_rect_rgba(
         let sg = u32::from(pm[1]);
         let sb = u32::from(pm[2]);
         for yy in y0..y1 {
-            let row = (yy as usize) * (dst_w as usize) * 4;
-            for xx in x0..x1 {
-                let idx = row + (xx as usize) * 4;
-                dst[idx] = (sr + (u32::from(dst[idx]) * inv + 127) / 255).min(255) as u8;
-                dst[idx + 1] = (sg + (u32::from(dst[idx + 1]) * inv + 127) / 255).min(255) as u8;
-                dst[idx + 2] = (sb + (u32::from(dst[idx + 2]) * inv + 127) / 255).min(255) as u8;
-                dst[idx + 3] = (sa + (u32::from(dst[idx + 3]) * inv + 127) / 255).min(255) as u8;
+            let row_start = (yy as usize) * (dst_w as usize) * 4 + (x0 as usize) * 4;
+            let row_end = (yy as usize) * (dst_w as usize) * 4 + (x1 as usize) * 4;
+            for px in dst[row_start..row_end].as_chunks_mut::<4>().0 {
+                px[0] = (sr + div255(u32::from(px[0]) * inv)).min(255) as u8;
+                px[1] = (sg + div255(u32::from(px[1]) * inv)).min(255) as u8;
+                px[2] = (sb + div255(u32::from(px[2]) * inv)).min(255) as u8;
+                px[3] = (sa + div255(u32::from(px[3]) * inv)).min(255) as u8;
             }
         }
     }
@@ -107,43 +113,57 @@ pub(crate) fn fast_blit_premultiplied_1to1(
 
     let dst = &mut *target.dst;
     let op_255 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-    for yy in y0..y1 {
-        let src_y = (sy as i32 + (yy - dy)) as usize;
-        let dst_row = (yy as usize) * (dst_w as usize) * 4;
-        let src_row = src_y * (src_w as usize) * 4;
-        for xx in x0..x1 {
-            let src_x = (sx as i32 + (xx - dx)) as usize;
-            let s_idx = src_row + src_x * 4;
-            let d_idx = dst_row + (xx as usize) * 4;
+    if op_255 == 0 {
+        return;
+    }
+    let span_px = (x1 - x0) as usize;
+    let span_bytes = span_px * 4;
+    let src_x0 = (sx as i32 + (x0 - dx)) as usize;
+    let dst_x0 = x0 as usize;
 
-            let mut sr = u32::from(src[s_idx]);
-            let mut sg = u32::from(src[s_idx + 1]);
-            let mut sb = u32::from(src[s_idx + 2]);
-            let mut sa = u32::from(src[s_idx + 3]);
-
-            if op_255 < 255 {
-                sr = (sr * op_255 + 127) / 255;
-                sg = (sg * op_255 + 127) / 255;
-                sb = (sb * op_255 + 127) / 255;
-                sa = (sa * op_255 + 127) / 255;
+    if op_255 == 255 {
+        for yy in y0..y1 {
+            let src_y = (sy as i32 + (yy - dy)) as usize;
+            let s_start = (src_y * (src_w as usize) + src_x0) * 4;
+            let d_start = ((yy as usize) * (dst_w as usize) + dst_x0) * 4;
+            let src_chunks = src[s_start..s_start + span_bytes].as_chunks::<4>().0;
+            let dst_chunks = dst[d_start..d_start + span_bytes].as_chunks_mut::<4>().0;
+            for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                let sa = u32::from(s[3]);
+                if sa == 0 {
+                    continue;
+                }
+                if sa == 255 {
+                    *d = *s;
+                } else {
+                    let inv = 255 - sa;
+                    d[0] = (u32::from(s[0]) + div255(u32::from(d[0]) * inv)).min(255) as u8;
+                    d[1] = (u32::from(s[1]) + div255(u32::from(d[1]) * inv)).min(255) as u8;
+                    d[2] = (u32::from(s[2]) + div255(u32::from(d[2]) * inv)).min(255) as u8;
+                    d[3] = (sa + div255(u32::from(d[3]) * inv)).min(255) as u8;
+                }
             }
-            if sa == 0 {
-                continue;
-            }
-            if sa == 255 {
-                dst[d_idx] = sr as u8;
-                dst[d_idx + 1] = sg as u8;
-                dst[d_idx + 2] = sb as u8;
-                dst[d_idx + 3] = 255;
-            } else {
+        }
+    } else {
+        for yy in y0..y1 {
+            let src_y = (sy as i32 + (yy - dy)) as usize;
+            let s_start = (src_y * (src_w as usize) + src_x0) * 4;
+            let d_start = ((yy as usize) * (dst_w as usize) + dst_x0) * 4;
+            let src_chunks = src[s_start..s_start + span_bytes].as_chunks::<4>().0;
+            let dst_chunks = dst[d_start..d_start + span_bytes].as_chunks_mut::<4>().0;
+            for (s, d) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+                let sa = div255(u32::from(s[3]) * op_255);
+                if sa == 0 {
+                    continue;
+                }
+                let sr = div255(u32::from(s[0]) * op_255);
+                let sg = div255(u32::from(s[1]) * op_255);
+                let sb = div255(u32::from(s[2]) * op_255);
                 let inv = 255 - sa;
-                dst[d_idx] = (sr + (u32::from(dst[d_idx]) * inv + 127) / 255).min(255) as u8;
-                dst[d_idx + 1] =
-                    (sg + (u32::from(dst[d_idx + 1]) * inv + 127) / 255).min(255) as u8;
-                dst[d_idx + 2] =
-                    (sb + (u32::from(dst[d_idx + 2]) * inv + 127) / 255).min(255) as u8;
-                dst[d_idx + 3] =
-                    (sa + (u32::from(dst[d_idx + 3]) * inv + 127) / 255).min(255) as u8;
+                d[0] = (sr + div255(u32::from(d[0]) * inv)).min(255) as u8;
+                d[1] = (sg + div255(u32::from(d[1]) * inv)).min(255) as u8;
+                d[2] = (sb + div255(u32::from(d[2]) * inv)).min(255) as u8;
+                d[3] = (sa + div255(u32::from(d[3]) * inv)).min(255) as u8;
             }
         }
     }

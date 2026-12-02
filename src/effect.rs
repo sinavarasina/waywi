@@ -2,8 +2,17 @@ pub mod context;
 pub(crate) mod worker;
 
 pub use context::EffectCtx;
+#[cfg(feature = "ext-workspace")]
+pub use worker::ExtWorkspaceAction;
+#[cfg(feature = "foreign-toplevel")]
+pub use worker::ForeignToplevelAction;
+#[cfg(feature = "gamma-control")]
+pub use worker::GammaAction;
+#[cfg(feature = "screencopy")]
+pub(crate) use worker::ScreencopyCallback;
+#[cfg(feature = "virtual-keyboard")]
+pub use worker::VirtualKeyboardAction;
+pub use worker::DragStartRequest;
 pub(crate) use worker::{
     ActivationCallback, AssetCallback, AsyncAssetWorker, AsyncTaskWorker, BlockingTaskCallback,
-    DragStartRequest, ExtWorkspaceAction, ForeignToplevelAction, GammaAction, ScreencopyCallback,
-    VirtualKeyboardAction,
 };

@@ -6,8 +6,8 @@ use crate::error::{Result, WaywiError};
 use crate::render::retained::{DrawCommand, PaintPayload};
 
 use super::decode::{
-    decode_image_bytes, decode_image_bytes_sized, detect_format, hash_bytes, premultiply_into,
-    read_bounded_file, validate_dimensions,
+    decode_image_bytes_sized, detect_format, hash_bytes, premultiply_into, read_bounded_file,
+    validate_dimensions,
 };
 use super::types::{
     AssetId, AssetRetention, AssetSource, CacheEntry, DecodedImage, ImageAsset, ImageFormat,
@@ -55,45 +55,58 @@ impl AssetCache {
         self.load_file_sized(path, 0)
     }
 
-    pub(crate) fn load_file_sized(
-        &mut self,
-        path: impl AsRef<Path>,
-        min_svg_px: u32,
-    ) -> Result<ImageAsset> {
-        let path_ref = path.as_ref();
-        let canonical = std::fs::canonicalize(path_ref).unwrap_or_else(|_| path_ref.to_path_buf());
-
+    fn lookup_cached_path(&self, path: &Path, min_svg_px: u32) -> Option<ImageAsset> {
         if min_svg_px == 0 {
-            if let Some(&existing_id) = self.path_index.get(&canonical)
+            if let Some(&existing_id) = self.path_index.get(path)
                 && let Some(entry) = self.entries.get(&existing_id)
             {
-                return Ok(ImageAsset {
+                return Some(ImageAsset {
                     id: existing_id,
                     width: entry.width,
                     height: entry.height,
                 });
             }
         } else {
-            if let Some(&existing_id) = self.sized_path_index.get(&(canonical.clone(), min_svg_px))
+            if let Some(&existing_id) = self.sized_path_index.get(&(path.to_path_buf(), min_svg_px))
                 && let Some(entry) = self.entries.get(&existing_id)
             {
-                return Ok(ImageAsset {
+                return Some(ImageAsset {
                     id: existing_id,
                     width: entry.width,
                     height: entry.height,
                 });
             }
-            if let Some(&existing_id) = self.path_index.get(&canonical)
+            if let Some(&existing_id) = self.path_index.get(path)
                 && let Some(entry) = self.entries.get(&existing_id)
                 && (entry.format != Some(ImageFormat::Svg)
                     || entry.width.max(entry.height) >= min_svg_px)
             {
-                return Ok(ImageAsset {
+                return Some(ImageAsset {
                     id: existing_id,
                     width: entry.width,
                     height: entry.height,
                 });
             }
+        }
+        None
+    }
+
+    pub(crate) fn load_file_sized(
+        &mut self,
+        path: impl AsRef<Path>,
+        min_svg_px: u32,
+    ) -> Result<ImageAsset> {
+        let path_ref = path.as_ref();
+        // Fast path: check already-cached path before paying a `canonicalize` filesystem syscall.
+        if let Some(hit) = self.lookup_cached_path(path_ref, min_svg_px) {
+            return Ok(hit);
+        }
+
+        let canonical = std::fs::canonicalize(path_ref).unwrap_or_else(|_| path_ref.to_path_buf());
+        if canonical != path_ref
+            && let Some(hit) = self.lookup_cached_path(&canonical, min_svg_px)
+        {
+            return Ok(hit);
         }
 
         let bytes = read_bounded_file(&canonical)?;
@@ -388,30 +401,39 @@ impl AssetCache {
         let format = detect_format(&bytes, Some(&canonical))?;
         let new_hash = hash_bytes(&bytes);
         let revision = self.alloc_revision();
-        let decoded = decode_image_bytes(&bytes, format, revision)?;
+        let mut preserved_retention = AssetRetention::KeepDecoded;
+        let mut preserved_min_svg_px = 0u32;
+        if let Some(old_entry) = self.entries.get(&asset.id) {
+            preserved_retention = old_entry.retention;
+            preserved_min_svg_px = match old_entry.source {
+                AssetSource::Path { min_svg_px, .. }
+                | AssetSource::EncodedBytes { min_svg_px, .. }
+                | AssetSource::StaticBytes { min_svg_px, .. } => min_svg_px,
+                AssetSource::RawPixels => 0,
+            };
+        }
+        let decoded = decode_image_bytes_sized(&bytes, format, preserved_min_svg_px, revision)?;
         let updated = ImageAsset {
             id: asset.id,
             width: decoded.width,
             height: decoded.height,
         };
 
-        let mut preserved_retention = AssetRetention::KeepDecoded;
         if let Some(old_entry) = self.entries.get(&asset.id) {
-            preserved_retention = old_entry.retention;
             if old_entry.image.is_none() {
                 self.evicted_count = self.evicted_count.saturating_sub(1);
             }
             self.hash_index.remove(&old_entry.content_hash);
-            if let AssetSource::Path {
-                path: ref old_path, ..
-            } = old_entry.source
-            {
-                self.path_index.remove(old_path);
-            }
         }
+        self.path_index.retain(|_, &mut cached| cached != asset.id);
         self.sized_path_index
             .retain(|_, &mut cached| cached != asset.id);
-        self.path_index.insert(canonical.clone(), asset.id);
+        if preserved_min_svg_px == 0 {
+            self.path_index.insert(canonical.clone(), asset.id);
+        } else {
+            self.sized_path_index
+                .insert((canonical.clone(), preserved_min_svg_px), asset.id);
+        }
         self.hash_index.insert(new_hash, asset.id);
         self.entries.insert(
             asset.id,
@@ -423,7 +445,7 @@ impl AssetCache {
                 image: Some(decoded),
                 source: AssetSource::Path {
                     path: canonical,
-                    min_svg_px: 0,
+                    min_svg_px: preserved_min_svg_px,
                 },
                 content_hash: new_hash,
                 retention: preserved_retention,
@@ -442,9 +464,7 @@ impl AssetCache {
                 self.reclaimable_count = self.reclaimable_count.saturating_sub(1);
             }
             self.hash_index.remove(&entry.content_hash);
-            if let AssetSource::Path { path, .. } = entry.source {
-                self.path_index.remove(&path);
-            }
+            self.path_index.retain(|_, &mut cached| cached != id);
             self.sized_path_index.retain(|_, &mut cached| cached != id);
             true
         } else {
@@ -660,7 +680,8 @@ impl AssetCache {
             let id = asset.id;
             if self.entries.get(&id).is_some_and(|e| {
                 e.retention == AssetRetention::ReclaimAfterPresent && e.image.is_some()
-            }) {
+            }) && !out.contains(&id)
+            {
                 out.push(id);
             }
         }

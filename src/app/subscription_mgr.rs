@@ -113,22 +113,23 @@ impl<Ev, W, M> BroadcastSlot<Ev, W, M> {
         self.subs.clear();
     }
 
-    pub(crate) fn is_active(&self) -> bool {
-        !self.subs.is_empty()
-    }
-
-    pub(crate) fn sync_worker(
+    pub(crate) fn sync_worker_lazy<F, OnEv, Spawn>(
         &mut self,
         loop_handle: &LoopHandle<'static, WaylandState>,
-        on_event: impl Fn(&Ev) + 'static,
-        spawn: impl FnOnce(calloop_channel::Sender<Ev>) -> W,
-    ) where
+        make_on_event: F,
+        spawn: Spawn,
+    ) -> bool
+    where
         Ev: 'static,
+        F: FnOnce() -> OnEv,
+        OnEv: Fn(&Ev) + 'static,
+        Spawn: FnOnce(calloop_channel::Sender<Ev>) -> W,
     {
         if !self.subs.is_empty() {
             if self.worker.is_none() {
                 let (tx, rx) = calloop_channel::channel();
                 let queue_cl = Rc::clone(&self.queue);
+                let on_event = make_on_event();
                 if let Ok(token) = loop_handle.insert_source(rx, move |evt, _, _| {
                     if let calloop_channel::Event::Msg(ev) = evt {
                         on_event(&ev);
@@ -138,24 +139,33 @@ impl<Ev, W, M> BroadcastSlot<Ev, W, M> {
                     self.worker = Some((spawn(tx), token));
                 }
             }
+            false
         } else if let Some((worker, token)) = self.worker.take() {
             drop(worker);
             loop_handle.remove(token);
             self.queue.borrow_mut().clear();
+            true
+        } else {
+            false
         }
     }
 
-    pub(crate) fn sync_shared_worker(
+    pub(crate) fn sync_shared_worker_lazy<F, OnEv, Spawn>(
         &mut self,
         loop_handle: &LoopHandle<'static, WaylandState>,
         shared: &crate::dbus::DbusSharedBus,
-        on_event: impl Fn(&Ev) + 'static,
-        spawn: impl FnOnce(calloop_channel::Sender<Ev>, crate::dbus::DbusSharedBus) -> W,
-    ) where
+        make_on_event: F,
+        spawn: Spawn,
+    ) -> bool
+    where
         Ev: 'static,
+        F: FnOnce() -> OnEv,
+        OnEv: Fn(&Ev) + 'static,
+        Spawn: FnOnce(calloop_channel::Sender<Ev>, crate::dbus::DbusSharedBus) -> W,
     {
-        let shared = std::sync::Arc::clone(shared);
-        self.sync_worker(loop_handle, on_event, move |tx| spawn(tx, shared));
+        self.sync_worker_lazy(loop_handle, make_on_event, |tx| {
+            spawn(tx, std::sync::Arc::clone(shared))
+        })
     }
 
     pub(crate) fn drain_into(&self, out: &mut VecDeque<M>)
@@ -204,6 +214,14 @@ type GlobalShortcutSub<M> = (
     Vec<crate::dbus::GlobalShortcutDescriptor>,
     FrameSharedFn<crate::dbus::GlobalShortcutEvent, M>,
 );
+
+#[cfg(feature = "global-shortcuts")]
+struct GlobalShortcutWorkerEntry {
+    app_id: String,
+    shortcuts: Vec<crate::dbus::GlobalShortcutDescriptor>,
+    worker: crate::dbus::GlobalShortcutsWorker,
+    token: calloop::RegistrationToken,
+}
 
 pub(crate) struct SubscriptionClients<'a> {
     #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
@@ -272,6 +290,7 @@ pub(crate) struct SubscriptionManager<M> {
         FrameSharedFn<crate::system::FileWatchEvent, M>,
     )>,
     file_watcher: Option<crate::system::watch::InotifyRegistration>,
+    last_watched_paths: Vec<PathBuf>,
     #[cfg(feature = "session-lock")]
     pub(crate) session_lock_subs: Vec<FrameSharedFn<crate::wayland_ext::SessionLockEvent, M>>,
     #[cfg(feature = "foreign-toplevel")]
@@ -420,13 +439,7 @@ pub(crate) struct SubscriptionManager<M> {
     #[cfg(feature = "global-shortcuts")]
     pub(crate) global_shortcut_subs: Vec<GlobalShortcutSub<M>>,
     #[cfg(feature = "global-shortcuts")]
-    global_shortcut_workers: HashMap<
-        SubscriptionKey,
-        (
-            crate::dbus::GlobalShortcutsWorker,
-            calloop::RegistrationToken,
-        ),
-    >,
+    global_shortcut_workers: HashMap<SubscriptionKey, GlobalShortcutWorkerEntry>,
 
     #[cfg(feature = "control-ipc")]
     pub(crate) control_signal_subs: Vec<(crate::control::Signal, M)>,
@@ -446,6 +459,7 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             keyboard_layout_subs: Vec::new(),
             file_watch_subs: Vec::new(),
             file_watcher: None,
+            last_watched_paths: Vec::new(),
             #[cfg(feature = "session-lock")]
             session_lock_subs: Vec::new(),
             #[cfg(feature = "foreign-toplevel")]
@@ -689,14 +703,13 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     self.audio_event_subs.push(map.clone());
                 }
                 #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
-                SubscriptionSpec::AudioCapture {
-                    key,
-                    target,
-                    config,
-                    map,
-                } => {
-                    self.audio_capture_subs
-                        .push((*key, target.clone(), *config, map.clone()));
+                SubscriptionSpec::AudioCapture(spec) => {
+                    self.audio_capture_subs.push((
+                        spec.key,
+                        spec.target.clone(),
+                        spec.config,
+                        spec.map.clone(),
+                    ));
                 }
                 #[cfg(feature = "hyprland-ipc")]
                 SubscriptionSpec::HyprlandEvent { map } => {
@@ -711,17 +724,15 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     self.compositor_subs.push(map.clone());
                 }
                 #[cfg(feature = "dbus")]
-                SubscriptionSpec::DbusSignal {
-                    bus,
-                    interface,
-                    member,
-                    path,
-                    map,
-                    ..
-                } => {
+                SubscriptionSpec::DbusSignal(spec) => {
                     self.dbus_signal_subs.push((
-                        (*bus, interface.clone(), member.clone(), path.clone()),
-                        map.clone(),
+                        (
+                            spec.bus,
+                            spec.interface.clone(),
+                            spec.member.clone(),
+                            spec.path.clone(),
+                        ),
+                        spec.map.clone(),
                     ));
                 }
                 #[cfg(feature = "dbus")]
@@ -840,17 +851,12 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     self.dbus_colord.subs.push(map.clone());
                 }
                 #[cfg(feature = "global-shortcuts")]
-                SubscriptionSpec::GlobalShortcuts {
-                    key,
-                    app_id,
-                    shortcuts,
-                    map,
-                } => {
+                SubscriptionSpec::GlobalShortcuts(spec) => {
                     self.global_shortcut_subs.push((
-                        *key,
-                        app_id.clone(),
-                        shortcuts.clone(),
-                        map.clone(),
+                        spec.key,
+                        spec.app_id.clone(),
+                        spec.shortcuts.clone(),
+                        spec.map.clone(),
                     ));
                 }
                 #[cfg(feature = "control-ipc")]
@@ -880,65 +886,67 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 audio_client.stop_if_idle();
             }
 
-            let desired: HashSet<SubscriptionKey> = self
-                .audio_capture_subs
-                .iter()
-                .map(|(k, _, _, _)| *k)
-                .collect();
-            let existing: Vec<SubscriptionKey> =
-                self.audio_capture_workers.keys().copied().collect();
-            for key in existing {
-                if !desired.contains(&key)
-                    && let Some(entry) = self.audio_capture_workers.remove(&key)
-                {
-                    drop(entry.worker);
-                    loop_handle.remove(entry.token);
+            if !self.audio_capture_subs.is_empty() || !self.audio_capture_workers.is_empty() {
+                let desired: HashSet<SubscriptionKey> = self
+                    .audio_capture_subs
+                    .iter()
+                    .map(|(k, _, _, _)| *k)
+                    .collect();
+                let existing: Vec<SubscriptionKey> =
+                    self.audio_capture_workers.keys().copied().collect();
+                for key in existing {
+                    if !desired.contains(&key)
+                        && let Some(entry) = self.audio_capture_workers.remove(&key)
+                    {
+                        drop(entry.worker);
+                        loop_handle.remove(entry.token);
+                    }
                 }
-            }
-            for (key, target, config, _) in &self.audio_capture_subs {
-                let cfg_key = config.eq_key();
-                let needs_restart = self
-                    .audio_capture_workers
-                    .get(key)
-                    .is_some_and(|entry| entry.target != *target || entry.cfg_key != cfg_key);
-                if needs_restart && let Some(entry) = self.audio_capture_workers.remove(key) {
-                    drop(entry.worker);
-                    loop_handle.remove(entry.token);
-                }
-                if !self.audio_capture_workers.contains_key(key) {
-                    let (tx, rx) = calloop_channel::channel();
-                    let inbox_cl = Rc::clone(inbox);
-                    let k_for_cb = *key;
-                    if let Ok(token) = loop_handle.insert_source(rx, move |evt, _, _| {
-                        if let calloop_channel::Event::Msg(frame) = evt {
-                            let mut guard = inbox_cl.borrow_mut();
-                            // Coalesce stale buffered capture frames for the same key so UI
-                            // always sees the latest audio meter/spectrum without falling behind.
-                            if let Some(pos) = guard
-                                .audio_capture_frames
-                                .iter()
-                                .position(|(k, _)| *k == k_for_cb)
-                            {
-                                guard.audio_capture_frames[pos].1 = frame;
-                            } else {
-                                guard.audio_capture_frames.push_back((k_for_cb, frame));
+                for (key, target, config, _) in &self.audio_capture_subs {
+                    let cfg_key = config.eq_key();
+                    let needs_restart = self
+                        .audio_capture_workers
+                        .get(key)
+                        .is_some_and(|entry| entry.target != *target || entry.cfg_key != cfg_key);
+                    if needs_restart && let Some(entry) = self.audio_capture_workers.remove(key) {
+                        drop(entry.worker);
+                        loop_handle.remove(entry.token);
+                    }
+                    if !self.audio_capture_workers.contains_key(key) {
+                        let (tx, rx) = calloop_channel::channel();
+                        let inbox_cl = Rc::clone(inbox);
+                        let k_for_cb = *key;
+                        if let Ok(token) = loop_handle.insert_source(rx, move |evt, _, _| {
+                            if let calloop_channel::Event::Msg(frame) = evt {
+                                let mut guard = inbox_cl.borrow_mut();
+                                // Coalesce stale buffered capture frames for the same key so UI
+                                // always sees the latest audio meter/spectrum without falling behind.
+                                if let Some(pos) = guard
+                                    .audio_capture_frames
+                                    .iter()
+                                    .position(|(k, _)| *k == k_for_cb)
+                                {
+                                    guard.audio_capture_frames[pos].1 = frame;
+                                } else {
+                                    guard.audio_capture_frames.push_back((k_for_cb, frame));
+                                }
                             }
+                        }) {
+                            let worker = crate::audio::capture::AudioCaptureWorker::spawn(
+                                target.clone(),
+                                *config,
+                                tx,
+                            );
+                            self.audio_capture_workers.insert(
+                                *key,
+                                AudioCaptureWorkerEntry {
+                                    target: target.clone(),
+                                    cfg_key,
+                                    worker,
+                                    token,
+                                },
+                            );
                         }
-                    }) {
-                        let worker = crate::audio::capture::AudioCaptureWorker::spawn(
-                            target.clone(),
-                            *config,
-                            tx,
-                        );
-                        self.audio_capture_workers.insert(
-                            *key,
-                            AudioCaptureWorkerEntry {
-                                target: target.clone(),
-                                cfg_key,
-                                worker,
-                                token,
-                            },
-                        );
                     }
                 }
             }
@@ -1012,7 +1020,7 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         self.sync_dbus(loop_handle, inbox, dbus_client);
 
         #[cfg(feature = "global-shortcuts")]
-        {
+        if !self.global_shortcut_subs.is_empty() || !self.global_shortcut_workers.is_empty() {
             let desired: HashSet<SubscriptionKey> = self
                 .global_shortcut_subs
                 .iter()
@@ -1022,13 +1030,23 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 self.global_shortcut_workers.keys().copied().collect();
             for key in existing {
                 if !desired.contains(&key)
-                    && let Some((worker, token)) = self.global_shortcut_workers.remove(&key)
+                    && let Some(entry) = self.global_shortcut_workers.remove(&key)
                 {
-                    drop(worker);
-                    loop_handle.remove(token);
+                    drop(entry.worker);
+                    loop_handle.remove(entry.token);
                 }
             }
             for (key, app_id, shortcuts, _) in &self.global_shortcut_subs {
+                let needs_restart = self
+                    .global_shortcut_workers
+                    .get(key)
+                    .is_some_and(|e| e.app_id != *app_id || e.shortcuts != *shortcuts);
+                if needs_restart
+                    && let Some(old) = self.global_shortcut_workers.remove(key)
+                {
+                    drop(old.worker);
+                    loop_handle.remove(old.token);
+                }
                 if !self.global_shortcut_workers.contains_key(key) {
                     let (tx, rx) = calloop_channel::channel();
                     let inbox_cl = Rc::clone(inbox);
@@ -1045,8 +1063,17 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                             app_id.clone(),
                             shortcuts.clone(),
                             tx,
+                            dbus_client.shared_bus(crate::dbus::DbusBus::Session),
                         );
-                        self.global_shortcut_workers.insert(*key, (worker, token));
+                        self.global_shortcut_workers.insert(
+                            *key,
+                            GlobalShortcutWorkerEntry {
+                                app_id: app_id.clone(),
+                                shortcuts: shortcuts.clone(),
+                                worker,
+                                token,
+                            },
+                        );
                     }
                 }
             }
@@ -1067,17 +1094,20 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             if let Some(reg) = self.file_watcher.take() {
                 reg.remove(loop_handle);
             }
+            self.last_watched_paths.clear();
             return;
         }
+        let mut seen: std::collections::HashSet<&std::path::Path> =
+            std::collections::HashSet::new();
         let mut all_paths: Vec<PathBuf> = Vec::new();
         for (paths, _) in &self.file_watch_subs {
             for p in paths {
-                if !all_paths.contains(p) {
+                if seen.insert(p.as_path()) {
                     all_paths.push(p.clone());
                 }
             }
         }
-        if self.file_watcher.is_none() {
+        let just_created = if self.file_watcher.is_none() {
             let inbox_cl = Rc::clone(inbox);
             if let Ok(reg) =
                 crate::system::watch::InotifyRegistration::register(loop_handle, move |events| {
@@ -1085,10 +1115,18 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 })
             {
                 self.file_watcher = Some(reg);
+                true
+            } else {
+                false
             }
-        }
-        if let Some(reg) = &self.file_watcher {
+        } else {
+            false
+        };
+        if (just_created || self.last_watched_paths != all_paths)
+            && let Some(reg) = &self.file_watcher
+        {
             reg.sync_paths(&all_paths);
+            self.last_watched_paths = all_paths;
         }
     }
 
@@ -1099,45 +1137,47 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         inbox: &Rc<RefCell<LoopInbox<M>>>,
         dbus_client: &crate::dbus::DbusClient,
     ) {
-        let desired: HashSet<_> = self
-            .dbus_signal_subs
-            .iter()
-            .map(|(k, _)| k.clone())
-            .collect();
-        let existing: Vec<_> = self.dbus_signal_workers.keys().cloned().collect();
-        for key in existing {
-            if !desired.contains(&key)
-                && let Some((worker, token)) = self.dbus_signal_workers.remove(&key)
-            {
-                drop(worker);
-                loop_handle.remove(token);
+        if !self.dbus_signal_subs.is_empty() || !self.dbus_signal_workers.is_empty() {
+            let desired: HashSet<_> = self
+                .dbus_signal_subs
+                .iter()
+                .map(|(k, _)| k.clone())
+                .collect();
+            let existing: Vec<_> = self.dbus_signal_workers.keys().cloned().collect();
+            for key in existing {
+                if !desired.contains(&key)
+                    && let Some((worker, token)) = self.dbus_signal_workers.remove(&key)
+                {
+                    drop(worker);
+                    loop_handle.remove(token);
+                }
             }
-        }
-        for key in desired {
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                self.dbus_signal_workers.entry(key)
-            {
-                let (bus, interface, member, path) = entry.key().clone();
-                let (tx, rx) = calloop_channel::channel();
-                let inbox_cl = Rc::clone(inbox);
-                let k_for_cb = entry.key().clone();
-                if let Ok(token) = loop_handle.insert_source(rx, move |evt, _, _| {
-                    if let calloop_channel::Event::Msg(ev) = evt {
-                        inbox_cl
-                            .borrow_mut()
-                            .dbus_signal_events
-                            .push_back((k_for_cb.clone(), ev));
+            for key in desired {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.dbus_signal_workers.entry(key)
+                {
+                    let (bus, interface, member, path) = entry.key().clone();
+                    let (tx, rx) = calloop_channel::channel();
+                    let inbox_cl = Rc::clone(inbox);
+                    let k_for_cb = entry.key().clone();
+                    if let Ok(token) = loop_handle.insert_source(rx, move |evt, _, _| {
+                        if let calloop_channel::Event::Msg(ev) = evt {
+                            inbox_cl
+                                .borrow_mut()
+                                .dbus_signal_events
+                                .push_back((k_for_cb.clone(), ev));
+                        }
+                    }) {
+                        let worker = crate::dbus::DbusSignalWorker::spawn(
+                            bus,
+                            interface,
+                            member,
+                            path,
+                            tx,
+                            dbus_client.shared_bus(bus),
+                        );
+                        entry.insert((worker, token));
                     }
-                }) {
-                    let worker = crate::dbus::DbusSignalWorker::spawn(
-                        bus,
-                        interface,
-                        member,
-                        path,
-                        tx,
-                        dbus_client.shared_bus(bus),
-                    );
-                    entry.insert((worker, token));
                 }
             }
         }
@@ -1146,113 +1186,82 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         let sess_bus = dbus_client.shared_bus(crate::dbus::DbusBus::Session);
         let cache_enabled = dbus_client.cache_enabled();
 
-        {
-            let notif_state = std::sync::Arc::clone(&dbus_client.notifications_state);
-            self.dbus_notifications.sync_worker(
-                loop_handle,
-                |_| {},
-                move |tx| crate::dbus::NotificationServerWorker::spawn(tx, notif_state),
-            );
+        macro_rules! sync_cached_shared {
+            ($slot:expr, $bus:expr, $cache_field:ident, $spawn:expr) => {
+                if $slot.sync_shared_worker_lazy(
+                    loop_handle,
+                    &$bus,
+                    || {
+                        let cache = std::sync::Arc::clone(&dbus_client.cache);
+                        move |ev| {
+                            if cache_enabled && let Ok(mut g) = cache.$cache_field.write() {
+                                *g = Some(ev.clone());
+                            }
+                        }
+                    },
+                    $spawn,
+                ) && let Ok(mut g) = dbus_client.cache.$cache_field.write()
+                {
+                    *g = None;
+                }
+            };
         }
-        {
-            if !self.dbus_tray.is_active()
-                && let Ok(mut g) = dbus_client.cache.tray.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_tray.sync_worker(
-                loop_handle,
+
+        self.dbus_notifications.sync_worker_lazy(
+            loop_handle,
+            || |_| {},
+            |tx| {
+                crate::dbus::NotificationServerWorker::spawn(
+                    tx,
+                    std::sync::Arc::clone(&dbus_client.notifications_state),
+                )
+            },
+        );
+        if self.dbus_tray.sync_shared_worker_lazy(
+            loop_handle,
+            &sess_bus,
+            || {
+                let cache = std::sync::Arc::clone(&dbus_client.cache);
                 move |ev| {
                     if cache_enabled {
                         cache.apply_tray_event(ev);
                     }
-                },
-                crate::dbus::TrayWorker::spawn,
-            );
-        }
+                }
+            },
+            crate::dbus::TrayWorker::spawn,
+        ) && let Ok(mut g) = dbus_client.cache.tray.write()
         {
-            if !self.dbus_power_profiles.is_active()
-                && let Ok(mut g) = dbus_client.cache.power_profiles.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_power_profiles.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.power_profiles.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::PowerProfilesWorker::spawn,
-            );
+            *g = None;
         }
-        {
-            if !self.dbus_network_manager.is_active()
-                && let Ok(mut g) = dbus_client.cache.network_manager.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_network_manager.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.network_manager.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::NetworkManagerWorker::spawn,
-            );
-        }
-        {
-            if !self.dbus_upower.is_active()
-                && let Ok(mut g) = dbus_client.cache.upower.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_upower.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.upower.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::spawn_upower_worker,
-            );
-        }
-        {
-            if !self.dbus_udisks.is_active()
-                && let Ok(mut g) = dbus_client.cache.udisks.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_udisks.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.udisks.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::spawn_udisks_worker,
-            );
-        }
-        {
-            if !self.dbus_logind.is_active()
-                && let Ok(mut g) = dbus_client.cache.logind.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_logind.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
+        sync_cached_shared!(
+            self.dbus_power_profiles,
+            sys_bus,
+            power_profiles,
+            crate::dbus::PowerProfilesWorker::spawn
+        );
+        sync_cached_shared!(
+            self.dbus_network_manager,
+            sys_bus,
+            network_manager,
+            crate::dbus::NetworkManagerWorker::spawn
+        );
+        sync_cached_shared!(
+            self.dbus_upower,
+            sys_bus,
+            upower,
+            crate::dbus::spawn_upower_worker
+        );
+        sync_cached_shared!(
+            self.dbus_udisks,
+            sys_bus,
+            udisks,
+            crate::dbus::spawn_udisks_worker
+        );
+        if self.dbus_logind.sync_shared_worker_lazy(
+            loop_handle,
+            &sys_bus,
+            || {
+                let cache = std::sync::Arc::clone(&dbus_client.cache);
                 move |ev| {
                     if cache_enabled
                         && let crate::dbus::LogindEvent::Snapshot(ref snap) = *ev
@@ -1260,82 +1269,58 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     {
                         *g = Some(snap.clone());
                     }
-                },
-                crate::dbus::LogindWorker::spawn,
-            );
-        }
+                }
+            },
+            crate::dbus::LogindWorker::spawn,
+        ) && let Ok(mut g) = dbus_client.cache.logind.write()
         {
-            if !self.dbus_bluetooth.is_active()
-                && let Ok(mut g) = dbus_client.cache.bluetooth.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_bluetooth.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.bluetooth.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::spawn_bluetooth_worker,
-            );
+            *g = None;
         }
-        {
-            let bt_pending = std::sync::Arc::clone(&dbus_client.bluetooth_agent_pending);
-            self.dbus_bluetooth_agent.sync_worker(
-                loop_handle,
-                |_| {},
-                move |tx| crate::dbus::BluetoothAgentWorker::spawn(tx, bt_pending),
-            );
-        }
-        {
-            if !self.dbus_modem.is_active()
-                && let Ok(mut g) = dbus_client.cache.modem.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_modem.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.modem.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::spawn_modem_worker,
-            );
-        }
-        self.dbus_screensaver.sync_shared_worker(
+        sync_cached_shared!(
+            self.dbus_bluetooth,
+            sys_bus,
+            bluetooth,
+            crate::dbus::spawn_bluetooth_worker
+        );
+        self.dbus_bluetooth_agent.sync_worker_lazy(
+            loop_handle,
+            || |_| {},
+            |tx| {
+                crate::dbus::BluetoothAgentWorker::spawn(
+                    tx,
+                    std::sync::Arc::clone(&dbus_client.bluetooth_agent_pending),
+                )
+            },
+        );
+        sync_cached_shared!(
+            self.dbus_modem,
+            sys_bus,
+            modem,
+            crate::dbus::spawn_modem_worker
+        );
+        sync_cached_shared!(
+            self.dbus_screensaver,
+            sess_bus,
+            screensaver,
+            crate::dbus::spawn_screensaver_worker
+        );
+        sync_cached_shared!(
+            self.dbus_geoclue,
+            sys_bus,
+            geoclue,
+            crate::dbus::spawn_geoclue_worker
+        );
+        sync_cached_shared!(
+            self.dbus_portal_settings,
+            sess_bus,
+            portal_settings,
+            crate::dbus::spawn_portal_settings_worker
+        );
+        if self.dbus_mpris.sync_shared_worker_lazy(
             loop_handle,
             &sess_bus,
-            |_| {},
-            crate::dbus::spawn_screensaver_worker,
-        );
-        self.dbus_geoclue.sync_shared_worker(
-            loop_handle,
-            &sys_bus,
-            |_| {},
-            crate::dbus::spawn_geoclue_worker,
-        );
-        self.dbus_portal_settings.sync_shared_worker(
-            loop_handle,
-            &sess_bus,
-            |_| {},
-            crate::dbus::spawn_portal_settings_worker,
-        );
-        {
-            if !self.dbus_mpris.is_active()
-                && let Ok(mut g) = dbus_client.cache.mpris.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_mpris.sync_shared_worker(
-                loop_handle,
-                &sess_bus,
+            || {
+                let cache = std::sync::Arc::clone(&dbus_client.cache);
                 move |ev| {
                     if cache_enabled
                         && let crate::dbus::MprisEvent::PlayersUpdated(ref list) = *ev
@@ -1343,219 +1328,118 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     {
                         *g = Some(list.clone());
                     }
-                },
-                crate::dbus::MprisWorker::spawn,
-            );
-        }
+                }
+            },
+            crate::dbus::MprisWorker::spawn,
+        ) && let Ok(mut g) = dbus_client.cache.mpris.write()
         {
-            let action_outbox = std::sync::Arc::clone(&dbus_client.action_outbox);
-            self.dbus_action_results.sync_worker(
-                loop_handle,
-                |_| {},
-                move |tx| crate::dbus::DbusActionResultWorker::spawn(tx, action_outbox),
-            );
+            *g = None;
         }
-        {
-            let nm_pending = std::sync::Arc::clone(&dbus_client.nm_secret_agent_pending);
-            self.dbus_nm_secret_agent.sync_worker(
-                loop_handle,
-                |_| {},
-                move |tx| crate::dbus::NmSecretAgentWorker::spawn(tx, nm_pending),
-            );
-        }
-        {
-            if !self.dbus_sensors.is_active()
-                && let Ok(mut g) = dbus_client.cache.sensors.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_sensors.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.sensors.write() {
-                        *g = Some(*ev);
-                    }
-                },
-                crate::dbus::SensorsWorker::spawn,
-            );
-        }
-        {
-            let pk_pending = std::sync::Arc::clone(&dbus_client.polkit_agent_pending);
-            self.dbus_polkit_agent.sync_worker(
-                loop_handle,
-                |_| {},
-                move |tx| crate::dbus::PolkitAgentWorker::spawn(tx, pk_pending),
-            );
-        }
-        {
-            if !self.dbus_systemd_user.is_active()
-                && let Ok(mut g) = dbus_client.cache.systemd_user.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_systemd_user.sync_shared_worker(
-                loop_handle,
-                &sess_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.systemd_user.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                |tx, bus| {
-                    crate::dbus::SystemdUnitsWorker::spawn(crate::dbus::DbusBus::Session, tx, bus)
-                },
-            );
-        }
-        {
-            if !self.dbus_systemd_system.is_active()
-                && let Ok(mut g) = dbus_client.cache.systemd_system.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_systemd_system.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.systemd_system.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                |tx, bus| {
-                    crate::dbus::SystemdUnitsWorker::spawn(crate::dbus::DbusBus::System, tx, bus)
-                },
-            );
-        }
-        {
-            if !self.dbus_timedate.is_active()
-                && let Ok(mut g) = dbus_client.cache.timedate.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_timedate.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.timedate.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::spawn_timedate_worker,
-            );
-        }
-        {
-            if !self.dbus_accounts.is_active()
-                && let Ok(mut g) = dbus_client.cache.accounts.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_accounts.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.accounts.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::spawn_accounts_worker,
-            );
-        }
+        self.dbus_action_results.sync_worker_lazy(
+            loop_handle,
+            || |_| {},
+            |tx| {
+                crate::dbus::DbusActionResultWorker::spawn(
+                    tx,
+                    std::sync::Arc::clone(&dbus_client.action_outbox),
+                )
+            },
+        );
+        self.dbus_nm_secret_agent.sync_worker_lazy(
+            loop_handle,
+            || |_| {},
+            |tx| {
+                crate::dbus::NmSecretAgentWorker::spawn(
+                    tx,
+                    std::sync::Arc::clone(&dbus_client.nm_secret_agent_pending),
+                )
+            },
+        );
+        sync_cached_shared!(
+            self.dbus_sensors,
+            sys_bus,
+            sensors,
+            crate::dbus::SensorsWorker::spawn
+        );
+        self.dbus_polkit_agent.sync_worker_lazy(
+            loop_handle,
+            || |_| {},
+            |tx| {
+                crate::dbus::PolkitAgentWorker::spawn(
+                    tx,
+                    std::sync::Arc::clone(&dbus_client.polkit_agent_pending),
+                )
+            },
+        );
+        sync_cached_shared!(
+            self.dbus_systemd_user,
+            sess_bus,
+            systemd_user,
+            |tx, bus| crate::dbus::SystemdUnitsWorker::spawn(crate::dbus::DbusBus::Session, tx, bus)
+        );
+        sync_cached_shared!(
+            self.dbus_systemd_system,
+            sys_bus,
+            systemd_system,
+            |tx, bus| crate::dbus::SystemdUnitsWorker::spawn(crate::dbus::DbusBus::System, tx, bus)
+        );
+        sync_cached_shared!(
+            self.dbus_timedate,
+            sys_bus,
+            timedate,
+            crate::dbus::spawn_timedate_worker
+        );
+        sync_cached_shared!(
+            self.dbus_accounts,
+            sys_bus,
+            accounts,
+            crate::dbus::spawn_accounts_worker
+        );
         {
             if self.dbus_fprint_active_username != self.dbus_fprint_username {
                 self.dbus_fprint_verify.cleanup(loop_handle);
                 self.dbus_fprint_active_username = self.dbus_fprint_username.clone();
             }
-            let username = self.dbus_fprint_username.clone().unwrap_or_default();
-            self.dbus_fprint_verify.sync_shared_worker(
+            self.dbus_fprint_verify.sync_shared_worker_lazy(
                 loop_handle,
                 &sys_bus,
-                |_| {},
-                move |tx, bus| crate::dbus::FprintVerifyWorker::spawn(username, tx, bus),
-            );
-        }
-        {
-            if !self.dbus_gamemode.is_active()
-                && let Ok(mut g) = dbus_client.cache.gamemode.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_gamemode.sync_shared_worker(
-                loop_handle,
-                &sess_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.gamemode.write() {
-                        *g = Some(ev.clone());
-                    }
+                || |_| {},
+                |tx, bus| {
+                    let username = self.dbus_fprint_username.clone().unwrap_or_default();
+                    crate::dbus::FprintVerifyWorker::spawn(username, tx, bus)
                 },
-                crate::dbus::spawn_gamemode_worker,
             );
         }
-        {
-            if !self.dbus_fwupd.is_active()
-                && let Ok(mut g) = dbus_client.cache.fwupd.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_fwupd.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.fwupd.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::spawn_fwupd_worker,
-            );
-        }
-        self.dbus_cups.sync_shared_worker(
+        sync_cached_shared!(
+            self.dbus_gamemode,
+            sess_bus,
+            gamemode,
+            crate::dbus::spawn_gamemode_worker
+        );
+        sync_cached_shared!(
+            self.dbus_fwupd,
+            sys_bus,
+            fwupd,
+            crate::dbus::spawn_fwupd_worker
+        );
+        self.dbus_cups.sync_shared_worker_lazy(
             loop_handle,
             &sys_bus,
-            |_| {},
+            || |_| {},
             crate::dbus::CupsWorker::spawn,
         );
-        {
-            if !self.dbus_kdeconnect.is_active()
-                && let Ok(mut g) = dbus_client.cache.kdeconnect.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_kdeconnect.sync_shared_worker(
-                loop_handle,
-                &sess_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.kdeconnect.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::spawn_kdeconnect_worker,
-            );
-        }
-        {
-            if !self.dbus_colord.is_active()
-                && let Ok(mut g) = dbus_client.cache.colord.write()
-            {
-                *g = None;
-            }
-            let cache = std::sync::Arc::clone(&dbus_client.cache);
-            self.dbus_colord.sync_shared_worker(
-                loop_handle,
-                &sys_bus,
-                move |ev| {
-                    if cache_enabled && let Ok(mut g) = cache.colord.write() {
-                        *g = Some(ev.clone());
-                    }
-                },
-                crate::dbus::spawn_colord_worker,
-            );
-        }
+        sync_cached_shared!(
+            self.dbus_kdeconnect,
+            sess_bus,
+            kdeconnect,
+            crate::dbus::spawn_kdeconnect_worker
+        );
+        sync_cached_shared!(
+            self.dbus_colord,
+            sys_bus,
+            colord,
+            crate::dbus::spawn_colord_worker
+        );
     }
 
     #[cfg(feature = "control-ipc")]
@@ -1587,36 +1471,38 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             loop_handle.remove(token);
         }
 
-        let desired_paths: HashSet<PathBuf> = self
-            .control_socket_subs
-            .iter()
-            .map(|(p, _)| p.clone())
-            .collect();
-        let existing_paths: Vec<PathBuf> = self.control_sockets.keys().cloned().collect();
-        for path in existing_paths {
-            if !desired_paths.contains(&path)
-                && let Some(reg) = self.control_sockets.remove(&path)
-            {
-                reg.remove(loop_handle);
+        if !self.control_socket_subs.is_empty() || !self.control_sockets.is_empty() {
+            let desired_paths: HashSet<PathBuf> = self
+                .control_socket_subs
+                .iter()
+                .map(|(p, _)| p.clone())
+                .collect();
+            let existing_paths: Vec<PathBuf> = self.control_sockets.keys().cloned().collect();
+            for path in existing_paths {
+                if !desired_paths.contains(&path)
+                    && let Some(reg) = self.control_sockets.remove(&path)
+                {
+                    reg.remove(loop_handle);
+                }
             }
-        }
-        for path in desired_paths {
-            if let std::collections::hash_map::Entry::Vacant(entry) =
-                self.control_sockets.entry(path)
-            {
-                let inbox_cl = Rc::clone(inbox);
-                let path_for_cb = entry.key().clone();
-                if let Ok(reg) = crate::control::ControlSocketRegistration::bind_and_insert(
-                    entry.key().clone(),
-                    loop_handle,
-                    move |reqs| {
-                        let mut g = inbox_cl.borrow_mut();
-                        for req in reqs {
-                            g.control_commands.push_back((path_for_cb.clone(), req));
-                        }
-                    },
-                ) {
-                    entry.insert(reg);
+            for path in desired_paths {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.control_sockets.entry(path)
+                {
+                    let inbox_cl = Rc::clone(inbox);
+                    let path_for_cb = entry.key().clone();
+                    if let Ok(reg) = crate::control::ControlSocketRegistration::bind_and_insert(
+                        entry.key().clone(),
+                        loop_handle,
+                        move |reqs| {
+                            let mut g = inbox_cl.borrow_mut();
+                            for req in reqs {
+                                g.control_commands.push_back((path_for_cb.clone(), req));
+                            }
+                        },
+                    ) {
+                        entry.insert(reg);
+                    }
                 }
             }
         }
@@ -1626,6 +1512,7 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         if let Some(reg) = self.file_watcher.take() {
             reg.remove(loop_handle);
         }
+        self.last_watched_paths.clear();
         #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
         {
             for (_, entry) in self.audio_capture_workers.drain() {
@@ -1681,9 +1568,9 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         }
         #[cfg(feature = "global-shortcuts")]
         {
-            for (_, (worker, token)) in self.global_shortcut_workers.drain() {
-                drop(worker);
-                loop_handle.remove(token);
+            for (_, entry) in self.global_shortcut_workers.drain() {
+                drop(entry.worker);
+                loop_handle.remove(entry.token);
             }
         }
         #[cfg(feature = "control-ipc")]

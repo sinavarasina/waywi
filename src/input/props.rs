@@ -1,8 +1,8 @@
-use crate::accessibility::AccessibleProps;
 use crate::animation::TransitionSpec;
 use crate::arena::FrameSharedFn;
 use crate::geometry::{ElementAnchor, LogicalPx, Position, Size, Transform};
 
+use super::a11y::AccessibleProps;
 use super::cursor::CursorShape;
 use super::events::EventHandlers;
 use super::keys::ElementKey;
@@ -95,7 +95,7 @@ macro_rules! impl_pointer_builders {
     () => {
         pub fn on_pointer_down<F>(mut self, handler: F) -> Self
         where
-            F: Fn($crate::input::PointerEvent) -> M + 'static,
+            F: Fn($crate::input::PointerEvent) -> Option<M> + 'static,
         {
             self.common.handlers.set_on_pointer_down(handler);
             self
@@ -103,7 +103,7 @@ macro_rules! impl_pointer_builders {
 
         pub fn on_pointer_up<F>(mut self, handler: F) -> Self
         where
-            F: Fn($crate::input::PointerEvent) -> M + 'static,
+            F: Fn($crate::input::PointerEvent) -> Option<M> + 'static,
         {
             self.common.handlers.set_on_pointer_up(handler);
             self
@@ -111,7 +111,7 @@ macro_rules! impl_pointer_builders {
 
         pub fn on_pointer_move<F>(mut self, handler: F) -> Self
         where
-            F: Fn($crate::input::PointerEvent) -> M + 'static,
+            F: Fn($crate::input::PointerEvent) -> Option<M> + 'static,
         {
             self.common.handlers.set_on_pointer_move(handler);
             self
@@ -121,7 +121,7 @@ macro_rules! impl_pointer_builders {
 
 macro_rules! impl_accessible_builders {
     () => {
-        pub fn accessible_role(mut self, role: $crate::accessibility::AccessibleRole) -> Self {
+        pub fn accessible_role(mut self, role: $crate::input::AccessibleRole) -> Self {
             self.common.a11y.role = Some(role);
             self
         }
@@ -204,14 +204,16 @@ macro_rules! impl_common_builders {
         }
 
         /// Sets minimum `(width, height)` constraints in logical pixels.
-        pub fn min_size(mut self, size: $crate::geometry::LogicalSize) -> Self {
+        pub fn min_size(mut self, size: impl Into<$crate::geometry::LogicalSize>) -> Self {
+            let size = size.into();
             self.common.min_width = Some(size.width.max($crate::geometry::LogicalPx::ZERO));
             self.common.min_height = Some(size.height.max($crate::geometry::LogicalPx::ZERO));
             self
         }
 
         /// Sets maximum `(width, height)` constraints in logical pixels.
-        pub fn max_size(mut self, size: $crate::geometry::LogicalSize) -> Self {
+        pub fn max_size(mut self, size: impl Into<$crate::geometry::LogicalSize>) -> Self {
+            let size = size.into();
             self.common.max_width = Some(size.width.max($crate::geometry::LogicalPx::ZERO));
             self.common.max_height = Some(size.height.max($crate::geometry::LogicalPx::ZERO));
             self
@@ -318,7 +320,7 @@ macro_rules! impl_common_builders {
 
         pub fn on_scroll<F>(mut self, handler: F) -> Self
         where
-            F: Fn($crate::input::ScrollEvent) -> M + 'static,
+            F: Fn($crate::input::ScrollEvent) -> Option<M> + 'static,
         {
             self.common.handlers.set_on_scroll(handler);
             self
@@ -326,7 +328,7 @@ macro_rules! impl_common_builders {
 
         pub fn on_touch<F>(mut self, handler: F) -> Self
         where
-            F: Fn($crate::input::TouchEvent) -> M + 'static,
+            F: Fn($crate::input::TouchEvent) -> Option<M> + 'static,
         {
             self.common.handlers.set_on_touch(handler);
             self
@@ -334,7 +336,7 @@ macro_rules! impl_common_builders {
 
         pub fn on_gesture<F>(mut self, handler: F) -> Self
         where
-            F: Fn($crate::input::GestureEvent) -> M + 'static,
+            F: Fn($crate::input::GestureEvent) -> Option<M> + 'static,
         {
             self.common.handlers.set_on_gesture(handler);
             self
@@ -342,7 +344,7 @@ macro_rules! impl_common_builders {
 
         pub fn on_tablet<F>(mut self, handler: F) -> Self
         where
-            F: Fn($crate::input::TabletEvent) -> M + 'static,
+            F: Fn($crate::input::TabletEvent) -> Option<M> + 'static,
         {
             self.common.handlers.set_on_tablet(handler);
             self

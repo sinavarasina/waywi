@@ -106,17 +106,21 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
                 rt.core.memo_store.invalidate_all();
                 rt.needs_view_sync = true;
             }
+            WaylandEvent::CapabilitiesChanged => {
+                wl.refresh_wayland_capabilities(&mut rt.core.capabilities);
+                rt.needs_view_sync = true;
+            }
             WaylandEvent::SurfaceConfigured { key, size } => {
                 if rt.core.configured_sizes.insert(key, size) != Some(size) {
                     rt.core.memo_store.invalidate_surface(key.surface_key.0);
+                    rt.needs_view_sync = true;
                 }
-                rt.needs_view_sync = true;
             }
             WaylandEvent::SurfaceScaleChanged { key, scale } => {
                 if rt.core.surface_scales.insert(key, scale) != Some(scale) {
                     rt.core.memo_store.invalidate_surface(key.surface_key.0);
+                    rt.needs_view_sync = true;
                 }
-                rt.needs_view_sync = true;
             }
             WaylandEvent::WindowCloseRequested { key } => {
                 if let Some(surf) = rt.core.reconciler.surfaces.get(&key)
@@ -147,11 +151,14 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
             }
             WaylandEvent::SurfaceFrame { key } => {
                 let now = Instant::now();
-                let (dirty_surfs, _, anim_msgs) =
-                    rt.core.reconciler.tick_animations_for(Some(key), now);
+                let (dirty_surfs, _, anim_msgs) = rt
+                    .core
+                    .reconciler
+                    .tick_animations_scoped(crate::reconcile::AnimationTickScope::SurfaceVSync(key), now);
                 if !anim_msgs.is_empty() {
                     rt.inbox.borrow_mut().messages.extend(anim_msgs);
                 }
+                let mut key_notified = false;
                 for skey in dirty_surfs {
                     if let Some(s) = rt.core.reconciler.surfaces.get_mut(&skey) {
                         if s.input_region_dirty {
@@ -164,10 +171,14 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
                         }
                         if s.needs_redraw {
                             wl.notify_surface_damage(skey, &s.dirty_buffer_rects(), s.full_redraw);
+                            if skey == key {
+                                key_notified = true;
+                            }
                         }
                     }
                 }
-                if let Some(s) = rt.core.reconciler.surfaces.get(&key)
+                if !key_notified
+                    && let Some(s) = rt.core.reconciler.surfaces.get(&key)
                     && s.needs_redraw
                 {
                     wl.notify_surface_damage(key, &s.dirty_buffer_rects(), s.full_redraw);
@@ -249,8 +260,8 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
                     ScrollEvent {
                         position: Point::new(LogicalPx(x), LogicalPx(y)),
                         local_position: Point::ZERO,
-                        delta_x: dx,
-                        delta_y: dy,
+                        delta_x: LogicalPx(dx),
+                        delta_y: LogicalPx(dy),
                         discrete_x,
                         discrete_y,
                         source,
@@ -365,7 +376,7 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
 
     #[cfg(feature = "foreign-toplevel")]
     if wl.foreign_toplevel.take_dirty() && !rt.sub_mgr.foreign_toplevel_subs.is_empty() {
-        let snap = wl.foreign_toplevel.snapshot(&wl.output_handles);
+        let snap = wl.foreign_toplevel.snapshot(&wl.output_by_obj);
         fanout_event(
             snap,
             &rt.sub_mgr.foreign_toplevel_subs,
@@ -375,7 +386,7 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
 
     #[cfg(feature = "ext-workspace")]
     if wl.ext_workspace.take_dirty() && !rt.sub_mgr.ext_workspace_subs.is_empty() {
-        let snap = wl.ext_workspace.snapshot(&wl.output_handles);
+        let snap = wl.ext_workspace.snapshot(&wl.output_by_obj);
         fanout_event(
             snap,
             &rt.sub_mgr.ext_workspace_subs,

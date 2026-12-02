@@ -11,8 +11,40 @@ use std::time::Instant;
 
 use crate::error::Result;
 
-use discovery::{base_snapshot, discover_drm_cards};
+use discovery::{DiscoveredDrmCard, base_snapshot, discover_drm_cards};
 pub use types::{GpuDeviceSnapshot, GpuSnapshot, GpuVendor};
+
+/// Stateful GPU sampler caching discovered DRM/PCI/hwmon card topology across periodic reads.
+#[derive(Debug, Default)]
+pub(crate) struct GpuSampler {
+    cards: Option<Vec<DiscoveredDrmCard>>,
+}
+
+impl GpuSampler {
+    pub(crate) const fn new() -> Self {
+        Self { cards: None }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.cards = None;
+    }
+
+    pub(crate) fn sample(&mut self) -> Result<GpuSnapshot> {
+        let drm_root = Path::new("/sys/class/drm");
+        let nvidia_root = Path::new("/proc/driver/nvidia/gpus");
+        let stale = self.cards.as_ref().is_none_or(|cards| {
+            cards.iter().any(|c| {
+                !c.device_dir.is_dir()
+                    || c.hwmon_dir.as_ref().is_some_and(|h| !h.is_dir())
+            })
+        });
+        if stale {
+            self.cards = Some(discover_drm_cards(drm_root));
+        }
+        let cards = self.cards.as_deref().unwrap_or(&[]);
+        Ok(read_gpus_for_cards(cards, nvidia_root, Instant::now()))
+    }
+}
 
 /// Reads snapshots for all discovered Linux DRM GPUs under `/sys/class/drm`.
 pub fn read_gpus() -> Result<GpuSnapshot> {
@@ -27,6 +59,14 @@ pub fn read_gpus() -> Result<GpuSnapshot> {
 #[must_use]
 pub fn read_gpus_from(drm_root: &Path, nvidia_proc_root: &Path, now: Instant) -> GpuSnapshot {
     let cards = discover_drm_cards(drm_root);
+    read_gpus_for_cards(&cards, nvidia_proc_root, now)
+}
+
+fn read_gpus_for_cards(
+    cards: &[DiscoveredDrmCard],
+    nvidia_proc_root: &Path,
+    now: Instant,
+) -> GpuSnapshot {
     let gpus = cards
         .iter()
         .map(|card| match card.vendor {

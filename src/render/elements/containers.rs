@@ -106,8 +106,8 @@ impl<M: 'static> Row<M> {
         self
     }
 
-    pub fn padding(mut self, padding: Edges) -> Self {
-        self.padding = padding;
+    pub fn padding(mut self, padding: impl Into<Edges>) -> Self {
+        self.padding = padding.into();
         self
     }
 
@@ -195,8 +195,8 @@ impl<M: 'static> Column<M> {
         self
     }
 
-    pub fn padding(mut self, padding: Edges) -> Self {
-        self.padding = padding;
+    pub fn padding(mut self, padding: impl Into<Edges>) -> Self {
+        self.padding = padding.into();
         self
     }
 

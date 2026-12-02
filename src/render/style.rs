@@ -1,4 +1,4 @@
-use crate::geometry::{Bounds, LogicalPx, Point};
+use crate::geometry::{Bounds, LogicalPx};
 
 /// RGBA color in sRGB 8-bit channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -149,12 +149,16 @@ impl CornerRadius {
     }
 
     /// Returns `[top_left, top_right, bottom_right, bottom_left]` scaled by `scale` and clamped to
-    /// half the minimum box dimension.
+    /// half the minimum logical box dimension (in scaled units).
     #[cfg(any(feature = "renderer-software", feature = "renderer-gpu"))]
     #[inline]
     #[must_use]
-    pub(crate) fn clamped(self, width: f32, height: f32, scale: f32) -> [f32; 4] {
-        let max_r = (width.min(height) * scale * 0.5).max(0.0);
+    pub(crate) fn clamped(
+        self,
+        logical_size: crate::geometry::LogicalSize,
+        scale: f32,
+    ) -> [f32; 4] {
+        let max_r = (logical_size.width.0.min(logical_size.height.0) * scale * 0.5).max(0.0);
         [
             (self.top_left.0 * scale).clamp(0.0, max_r),
             (self.top_right.0 * scale).clamp(0.0, max_r),
@@ -223,25 +227,58 @@ impl GradientStop {
     }
 }
 
+/// Normalized 2D coordinate in `[0.0, 1.0]` space relative to target element bounds
+/// (`(0.0, 0.0)` = top-left, `(1.0, 1.0)` = bottom-right).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NormalizedPoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl NormalizedPoint {
+    pub const TOP_LEFT: Self = Self { x: 0.0, y: 0.0 };
+    pub const CENTER: Self = Self { x: 0.5, y: 0.5 };
+    pub const BOTTOM_RIGHT: Self = Self { x: 1.0, y: 1.0 };
+
+    #[inline]
+    #[must_use]
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+impl From<(f32, f32)> for NormalizedPoint {
+    #[inline]
+    fn from((x, y): (f32, f32)) -> Self {
+        Self { x, y }
+    }
+}
+
 /// Linear color gradient using normalized `[0.0, 1.0]` coordinates relative to the target bounds.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LinearGradient {
     /// Start point in normalized `[0.0, 1.0]` box coordinates (`(0, 0)` = top-left).
-    pub start: Point,
+    pub start: NormalizedPoint,
     /// End point in normalized `[0.0, 1.0]` box coordinates (`(1, 1)` = bottom-right).
-    pub end: Point,
-    /// Ordered color stops (`offset` in `0.0..=1.0`).
+    pub end: NormalizedPoint,
+    /// Pre-sorted color stops (`offset` in `0.0..=1.0`).
     pub stops: Vec<GradientStop>,
 }
 
 impl LinearGradient {
     /// Creates a linear gradient between normalized `start` and `end` coordinates.
     #[must_use]
-    pub fn new(start: Point, end: Point, stops: impl IntoIterator<Item = GradientStop>) -> Self {
+    pub fn new(
+        start: impl Into<NormalizedPoint>,
+        end: impl Into<NormalizedPoint>,
+        stops: impl IntoIterator<Item = GradientStop>,
+    ) -> Self {
+        let mut stops: Vec<GradientStop> = stops.into_iter().collect();
+        stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
         Self {
-            start,
-            end,
-            stops: stops.into_iter().collect(),
+            start: start.into(),
+            end: end.into(),
+            stops,
         }
     }
 
@@ -249,8 +286,8 @@ impl LinearGradient {
     #[must_use]
     pub fn horizontal(from: Color, to: Color) -> Self {
         Self::new(
-            Point::new(LogicalPx(0.0), LogicalPx(0.5)),
-            Point::new(LogicalPx(1.0), LogicalPx(0.5)),
+            NormalizedPoint::new(0.0, 0.5),
+            NormalizedPoint::new(1.0, 0.5),
             [GradientStop::new(0.0, from), GradientStop::new(1.0, to)],
         )
     }
@@ -259,8 +296,8 @@ impl LinearGradient {
     #[must_use]
     pub fn vertical(from: Color, to: Color) -> Self {
         Self::new(
-            Point::new(LogicalPx(0.5), LogicalPx(0.0)),
-            Point::new(LogicalPx(0.5), LogicalPx(1.0)),
+            NormalizedPoint::new(0.5, 0.0),
+            NormalizedPoint::new(0.5, 1.0),
             [GradientStop::new(0.0, from), GradientStop::new(1.0, to)],
         )
     }
@@ -272,8 +309,8 @@ impl LinearGradient {
         let dx = rad.cos() * 0.5;
         let dy = rad.sin() * 0.5;
         Self::new(
-            Point::new(LogicalPx(0.5 - dx), LogicalPx(0.5 - dy)),
-            Point::new(LogicalPx(0.5 + dx), LogicalPx(0.5 + dy)),
+            NormalizedPoint::new(0.5 - dx, 0.5 - dy),
+            NormalizedPoint::new(0.5 + dx, 0.5 + dy),
             stops,
         )
     }
@@ -289,21 +326,27 @@ impl LinearGradient {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RadialGradient {
     /// Center point in normalized `[0.0, 1.0]` box coordinates (`(0.5, 0.5)` = center).
-    pub center: Point,
+    pub center: NormalizedPoint,
     /// Radius normalized to `max(width, height)` (`0.5` reaches the edge of a square box).
     pub radius: f32,
-    /// Ordered color stops (`offset` in `0.0..=1.0`).
+    /// Pre-sorted color stops (`offset` in `0.0..=1.0`).
     pub stops: Vec<GradientStop>,
 }
 
 impl RadialGradient {
     /// Creates a radial gradient centered at `center` with normalized `radius`.
     #[must_use]
-    pub fn new(center: Point, radius: f32, stops: impl IntoIterator<Item = GradientStop>) -> Self {
+    pub fn new(
+        center: impl Into<NormalizedPoint>,
+        radius: f32,
+        stops: impl IntoIterator<Item = GradientStop>,
+    ) -> Self {
+        let mut stops: Vec<GradientStop> = stops.into_iter().collect();
+        stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
         Self {
-            center,
+            center: center.into(),
             radius: radius.max(0.001),
-            stops: stops.into_iter().collect(),
+            stops,
         }
     }
 
@@ -311,7 +354,7 @@ impl RadialGradient {
     #[must_use]
     pub fn centered(inner: Color, outer: Color) -> Self {
         Self::new(
-            Point::new(LogicalPx(0.5), LogicalPx(0.5)),
+            NormalizedPoint::CENTER,
             0.5,
             [GradientStop::new(0.0, inner), GradientStop::new(1.0, outer)],
         )

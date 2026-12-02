@@ -47,13 +47,13 @@ pub(crate) struct WaylandPointerConstraintsState {
     constraints_mgr: Option<ZwpPointerConstraintsV1>,
     relative_mgr: Option<ZwpRelativePointerManagerV1>,
     relative_pointers: HashMap<ObjectId, ZwpRelativePointerV1>,
-    active: HashMap<ObjectId, ActiveConstraint>,
+    active: HashMap<ObjectId, (ObjectId, ActiveConstraint)>,
     desired: HashMap<ObjectId, (wl_surface::WlSurface, PointerConstraintMode)>,
 }
 
 impl Drop for WaylandPointerConstraintsState {
     fn drop(&mut self) {
-        for (_, c) in self.active.drain() {
+        for (_, (_, c)) in self.active.drain() {
             c.destroy();
         }
         for (_, rp) in self.relative_pointers.drain() {
@@ -100,10 +100,10 @@ impl WaylandPointerConstraintsState {
         pointer: &wl_pointer::WlPointer,
         qh: &QueueHandle<WaylandState>,
     ) {
+        let pid = pointer.id();
         if let Some(ref mgr) = self.relative_mgr {
-            let pid = pointer.id();
             self.relative_pointers
-                .entry(pid)
+                .entry(pid.clone())
                 .or_insert_with(|| mgr.get_relative_pointer(pointer, qh, ()));
         }
         // Attach any pending surface constraints now that a `wl_pointer` exists.
@@ -122,17 +122,44 @@ impl WaylandPointerConstraintsState {
                         ),
                         PointerConstraintMode::None => continue,
                     };
-                self.active.insert(wl_id.clone(), next);
+                self.active.insert(wl_id.clone(), (pid.clone(), next));
             }
         }
     }
 
-    pub(crate) fn clear_all_pointers(&mut self) {
-        for (_, c) in self.active.drain() {
-            c.destroy();
-        }
-        for (_, rp) in self.relative_pointers.drain() {
+    pub(crate) fn remove_pointer(
+        &mut self,
+        pointer_id: &ObjectId,
+        fallback_pointer: Option<&wl_pointer::WlPointer>,
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        if let Some(rp) = self.relative_pointers.remove(pointer_id) {
             rp.destroy();
+        }
+        let affected: Vec<ObjectId> = self
+            .active
+            .iter()
+            .filter(|(_, (pid, _))| pid == pointer_id)
+            .map(|(wl_id, _)| wl_id.clone())
+            .collect();
+        for wl_id in affected {
+            if let Some((_, c)) = self.active.remove(&wl_id) {
+                c.destroy();
+            }
+            if let (Some(cmgr), Some(ptr), Some((surf, mode))) =
+                (&self.constraints_mgr, fallback_pointer, self.desired.get(&wl_id))
+            {
+                let next = match mode {
+                    PointerConstraintMode::Locked => ActiveConstraint::Locked(
+                        cmgr.lock_pointer(surf, ptr, None, Lifetime::Persistent, qh, ()),
+                    ),
+                    PointerConstraintMode::Confined => ActiveConstraint::Confined(
+                        cmgr.confine_pointer(surf, ptr, None, Lifetime::Persistent, qh, ()),
+                    ),
+                    PointerConstraintMode::None => continue,
+                };
+                self.active.insert(wl_id, (ptr.id(), next));
+            }
         }
     }
 
@@ -148,7 +175,7 @@ impl WaylandPointerConstraintsState {
         let wl_id = surface.id();
         if mode == PointerConstraintMode::None {
             self.desired.remove(&wl_id);
-            if let Some(old) = self.active.remove(&wl_id) {
+            if let Some((_, old)) = self.active.remove(&wl_id) {
                 old.destroy();
             }
             return;
@@ -156,10 +183,14 @@ impl WaylandPointerConstraintsState {
 
         self.desired.insert(wl_id.clone(), (surface.clone(), mode));
 
-        if self.active.get(&wl_id).is_some_and(|c| c.mode() == mode) {
+        if self
+            .active
+            .get(&wl_id)
+            .is_some_and(|(_, c)| c.mode() == mode)
+        {
             return;
         }
-        if let Some(old) = self.active.remove(&wl_id) {
+        if let Some((_, old)) = self.active.remove(&wl_id) {
             old.destroy();
         }
 
@@ -181,19 +212,19 @@ impl WaylandPointerConstraintsState {
                 ),
                 PointerConstraintMode::None => return,
             };
-        self.active.insert(wl_id, created);
+        self.active.insert(wl_id, (ptr.id(), created));
     }
 
     pub(crate) fn clear_surface(&mut self, wl_id: &ObjectId) {
         self.desired.remove(wl_id);
-        if let Some(old) = self.active.remove(wl_id) {
+        if let Some((_, old)) = self.active.remove(wl_id) {
             old.destroy();
         }
     }
 
     pub(crate) fn clear_all_surfaces(&mut self) {
         self.desired.clear();
-        for (_, old) in self.active.drain() {
+        for (_, (_, old)) in self.active.drain() {
             old.destroy();
         }
     }
@@ -203,7 +234,7 @@ impl WaylandPointerConstraintsState {
     pub(crate) fn locked_surface_id(&self) -> Option<&ObjectId> {
         self.active
             .iter()
-            .find_map(|(id, c)| matches!(c, ActiveConstraint::Locked(_)).then_some(id))
+            .find_map(|(id, (_, c))| matches!(c, ActiveConstraint::Locked(_)).then_some(id))
     }
 }
 

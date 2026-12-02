@@ -91,14 +91,139 @@ pub fn spawn_with(
             Ok(())
         });
     }
-    let mut child = cmd.spawn()?;
+    let child = cmd.spawn()?;
     let pid = child.id();
-    let _ = std::thread::Builder::new()
-        .name("waywi-reaper".to_string())
-        .spawn(move || {
-            let _ = child.wait();
-        });
+    register_child_for_reaping(child);
     Ok(pid)
+}
+
+fn register_child_for_reaping(child: std::process::Child) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::sync::{Mutex, OnceLock, mpsc};
+    use std::time::Duration;
+
+    struct SharedReaper {
+        tx: Mutex<mpsc::Sender<std::process::Child>>,
+        wake_fd: Option<OwnedFd>,
+    }
+
+    static REAPER: OnceLock<SharedReaper> = OnceLock::new();
+
+    let reaper = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<std::process::Child>();
+        // SAFETY: `eventfd` creates a standalone non-blocking CLOEXEC kernel descriptor.
+        let raw_ev = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        let wake_fd = if raw_ev >= 0 {
+            // SAFETY: `raw_ev` is a freshly created valid file descriptor owned here.
+            Some(unsafe { OwnedFd::from_raw_fd(raw_ev) })
+        } else {
+            None
+        };
+        let worker_wake_raw = wake_fd.as_ref().map(AsRawFd::as_raw_fd);
+        let _ = std::thread::Builder::new()
+            .name("waywi-reaper".to_owned())
+            .spawn(move || {
+                struct TrackedChild {
+                    child: std::process::Child,
+                    pidfd: Option<OwnedFd>,
+                }
+
+                let open_pidfd = |pid: u32| -> Option<OwnedFd> {
+                    // SAFETY: `SYS_pidfd_open(pid, 0)` returns a new fd or `-1` on error/ENOSYS.
+                    let fd = unsafe {
+                        libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0 as libc::c_uint)
+                    };
+                    if fd >= 0 {
+                        // SAFETY: `fd` is a freshly created valid pidfd owned by `TrackedChild`.
+                        Some(unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+                    } else {
+                        None
+                    }
+                };
+
+                let mut tracked: Vec<TrackedChild> = Vec::new();
+                let mut pollfds: Vec<libc::pollfd> = Vec::new();
+
+                loop {
+                    while let Ok(ch) = rx.try_recv() {
+                        let pidfd = open_pidfd(ch.id());
+                        tracked.push(TrackedChild { child: ch, pidfd });
+                    }
+                    tracked.retain_mut(|t| !matches!(t.child.try_wait(), Ok(Some(_))));
+
+                    if let Some(ev_fd) = worker_wake_raw {
+                        let mut drain_buf = 0u64;
+                        // SAFETY: reading 8 bytes from a valid non-blocking eventfd.
+                        let _ = unsafe {
+                            libc::read(
+                                ev_fd,
+                                (&mut drain_buf as *mut u64).cast::<libc::c_void>(),
+                                std::mem::size_of::<u64>(),
+                            )
+                        };
+                        let all_have_pidfd = tracked.iter().all(|t| t.pidfd.is_some());
+                        pollfds.clear();
+                        pollfds.push(libc::pollfd {
+                            fd: ev_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        });
+                        for t in &tracked {
+                            if let Some(ref pfd) = t.pidfd {
+                                pollfds.push(libc::pollfd {
+                                    fd: pfd.as_raw_fd(),
+                                    events: libc::POLLIN,
+                                    revents: 0,
+                                });
+                            }
+                        }
+                        let timeout_ms = if tracked.is_empty() || all_have_pidfd {
+                            -1
+                        } else {
+                            50
+                        };
+                        // SAFETY: `pollfds` points to valid initialized `pollfd` entries.
+                        let _ = unsafe {
+                            libc::poll(
+                                pollfds.as_mut_ptr(),
+                                pollfds.len() as libc::nfds_t,
+                                timeout_ms,
+                            )
+                        };
+                    } else if tracked.is_empty() {
+                        match rx.recv() {
+                            Ok(ch) => {
+                                let pidfd = open_pidfd(ch.id());
+                                tracked.push(TrackedChild { child: ch, pidfd });
+                            }
+                            Err(_) => break,
+                        }
+                    } else if let Ok(ch) = rx.recv_timeout(Duration::from_millis(50)) {
+                        let pidfd = open_pidfd(ch.id());
+                        tracked.push(TrackedChild { child: ch, pidfd });
+                    }
+                }
+            });
+        SharedReaper {
+            tx: Mutex::new(tx),
+            wake_fd,
+        }
+    });
+
+    if let Ok(tx) = reaper.tx.lock() {
+        let _ = tx.send(child);
+    }
+    if let Some(ref ev) = reaper.wake_fd {
+        let one: u64 = 1;
+        // SAFETY: writing 8 bytes to a valid eventfd wakes the shared reaper thread.
+        let _ = unsafe {
+            libc::write(
+                ev.as_raw_fd(),
+                (&one as *const u64).cast::<libc::c_void>(),
+                std::mem::size_of::<u64>(),
+            )
+        };
+    }
 }
 
 /// Spawns a shell command (`sh -c <command>`) detached in its own session with `options`, reaps

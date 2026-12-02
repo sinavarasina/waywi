@@ -77,8 +77,8 @@ pub struct RelativePointerEvent {
     pub dy_unaccel: f64,
 }
 
-/// Key state passed to [`EffectCtx::virtual_key`](crate::effect::EffectCtx::virtual_key)
-/// (`zwp_virtual_keyboard_v1`).
+/// Key state passed to `EffectCtx::virtual_key` (`zwp_virtual_keyboard_v1`, requires the
+/// `virtual-keyboard` feature).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VirtualKeyState {
     Released,

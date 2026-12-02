@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use libpulse_binding as pa;
 use pa::callbacks::ListResult;
@@ -226,6 +227,7 @@ enum PulseWorkerMsg {
         direction: AudioDirection,
         streams: Vec<PulseStreamRecord>,
     },
+    BatchError,
     Cmd(AudioCommand),
 }
 
@@ -268,11 +270,58 @@ fn run_pulse_worker(
     tx: mpsc::Sender<PulseWorkerMsg>,
     rx: mpsc::Receiver<PulseWorkerMsg>,
 ) {
+    let mut ever_connected = false;
+    let mut backoff = Duration::from_millis(500);
+    let mut last_snapshot: Option<Arc<AudioSnapshot>> = None;
+
+    while !stop_flag.load(Ordering::Acquire) {
+        let session_connected = run_pulse_session(
+            &shared,
+            &stop_flag,
+            &tx,
+            &rx,
+            &mut ever_connected,
+            &mut last_snapshot,
+        );
+        if stop_flag.load(Ordering::Acquire) {
+            break;
+        }
+        if session_connected {
+            backoff = Duration::from_millis(500);
+        } else {
+            backoff = (backoff * 2).min(Duration::from_secs(5));
+        }
+
+        // Wait for reconnect backoff, waking immediately on Shutdown command.
+        let deadline = std::time::Instant::now() + backoff;
+        while !stop_flag.load(Ordering::Acquire) {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                break;
+            };
+            match rx.recv_timeout(rem) {
+                Ok(PulseWorkerMsg::Cmd(AudioCommand::Shutdown)) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        }
+    }
+}
+
+fn run_pulse_session(
+    shared: &Arc<Mutex<SharedAudioState>>,
+    stop_flag: &Arc<AtomicBool>,
+    tx: &mpsc::Sender<PulseWorkerMsg>,
+    rx: &mpsc::Receiver<PulseWorkerMsg>,
+    ever_connected: &mut bool,
+    last_snapshot: &mut Option<Arc<AudioSnapshot>>,
+) -> bool {
     let Some(mut ml) = Mainloop::new() else {
-        return;
+        return false;
     };
     let Some(mut ctx) = Context::new(&ml, "waywi") else {
-        return;
+        return false;
     };
 
     let tx_state = tx.clone();
@@ -281,15 +330,16 @@ fn run_pulse_worker(
     })));
 
     if ctx.connect(None, FlagSet::NOFLAGS, None).is_err() {
-        return;
+        return false;
     }
     if ml.start().is_err() {
-        return;
+        return false;
     }
 
     let mut ready = false;
     let mut subscribed = false;
-    let mut last_snapshot: Option<Arc<AudioSnapshot>> = None;
+    let mut pending_refresh_ops = 0usize;
+    let mut refresh_queued = false;
     let mut records = PulseRecordState::default();
 
     while !stop_flag.load(Ordering::Acquire) {
@@ -309,7 +359,10 @@ fn run_pulse_worker(
                         ready = true;
                         if let Ok(mut guard) = shared.lock() {
                             guard.connected = true;
-                            guard.push_event(AudioEvent::BackendReconnected);
+                            if *ever_connected {
+                                guard.push_event(AudioEvent::BackendReconnected);
+                            }
+                            *ever_connected = true;
                         }
                         if !subscribed {
                             subscribed = true;
@@ -329,7 +382,9 @@ fn run_pulse_worker(
                             );
                             ml.unlock();
                         }
-                        request_refresh(&mut ml, &ctx, &tx);
+                        pending_refresh_ops = PULSE_REFRESH_BATCH_COUNT;
+                        refresh_queued = false;
+                        request_refresh(&mut ml, &ctx, tx);
                     }
                     ContextState::Failed | ContextState::Terminated => {
                         if ready && let Ok(mut guard) = shared.lock() {
@@ -342,14 +397,29 @@ fn run_pulse_worker(
                 }
             }
             PulseWorkerMsg::Refresh => {
-                if ready {
-                    request_refresh(&mut ml, &ctx, &tx);
+                if !ready {
+                    continue;
+                }
+                if pending_refresh_ops > 0 {
+                    refresh_queued = true;
+                } else {
+                    pending_refresh_ops = PULSE_REFRESH_BATCH_COUNT;
+                    request_refresh(&mut ml, &ctx, tx);
                 }
             }
             PulseWorkerMsg::ServerInfo { sink, source } => {
                 records.default_sink_name = sink;
                 records.default_source_name = source;
-                records.publish(&shared, &mut last_snapshot);
+                finish_pulse_batch(
+                    &mut pending_refresh_ops,
+                    &mut refresh_queued,
+                    &records,
+                    shared,
+                    last_snapshot,
+                    &mut ml,
+                    &ctx,
+                    tx,
+                );
             }
             PulseWorkerMsg::DeviceBatch { direction, devices } => {
                 let map = records.device_map_mut(direction);
@@ -363,11 +433,29 @@ fn run_pulse_worker(
                         (rec.id, rec)
                     })
                     .collect();
-                records.publish(&shared, &mut last_snapshot);
+                finish_pulse_batch(
+                    &mut pending_refresh_ops,
+                    &mut refresh_queued,
+                    &records,
+                    shared,
+                    last_snapshot,
+                    &mut ml,
+                    &ctx,
+                    tx,
+                );
             }
             PulseWorkerMsg::CardBatch { cards } => {
                 records.cards = cards.into_iter().map(|c| (c.id, c)).collect();
-                records.publish(&shared, &mut last_snapshot);
+                finish_pulse_batch(
+                    &mut pending_refresh_ops,
+                    &mut refresh_queued,
+                    &records,
+                    shared,
+                    last_snapshot,
+                    &mut ml,
+                    &ctx,
+                    tx,
+                );
             }
             PulseWorkerMsg::StreamBatch { direction, streams } => {
                 let map = records.stream_map_mut(direction);
@@ -381,7 +469,28 @@ fn run_pulse_worker(
                         (rec.id, rec)
                     })
                     .collect();
-                records.publish(&shared, &mut last_snapshot);
+                finish_pulse_batch(
+                    &mut pending_refresh_ops,
+                    &mut refresh_queued,
+                    &records,
+                    shared,
+                    last_snapshot,
+                    &mut ml,
+                    &ctx,
+                    tx,
+                );
+            }
+            PulseWorkerMsg::BatchError => {
+                finish_pulse_batch(
+                    &mut pending_refresh_ops,
+                    &mut refresh_queued,
+                    &records,
+                    shared,
+                    last_snapshot,
+                    &mut ml,
+                    &ctx,
+                    tx,
+                );
             }
             PulseWorkerMsg::Cmd(cmd) => {
                 if !ready {
@@ -398,6 +507,31 @@ fn run_pulse_worker(
     ctx.disconnect();
     ml.unlock();
     ml.stop();
+    ready
+}
+
+const PULSE_REFRESH_BATCH_COUNT: usize = 6;
+
+#[allow(clippy::too_many_arguments)]
+fn finish_pulse_batch(
+    pending_refresh_ops: &mut usize,
+    refresh_queued: &mut bool,
+    records: &PulseRecordState,
+    shared: &Arc<Mutex<SharedAudioState>>,
+    last_snapshot: &mut Option<Arc<AudioSnapshot>>,
+    ml: &mut Mainloop,
+    ctx: &Context,
+    tx: &mpsc::Sender<PulseWorkerMsg>,
+) {
+    *pending_refresh_ops = pending_refresh_ops.saturating_sub(1);
+    if *pending_refresh_ops == 0 {
+        records.publish(shared, last_snapshot);
+        if *refresh_queued {
+            *refresh_queued = false;
+            *pending_refresh_ops = PULSE_REFRESH_BATCH_COUNT;
+            request_refresh(ml, ctx, tx);
+        }
+    }
 }
 
 fn collect_ports<'a>(
@@ -476,7 +610,9 @@ fn request_refresh(ml: &mut Mainloop, ctx: &Context, tx: &mpsc::Sender<PulseWork
                 });
             }
         }
-        ListResult::Error => {}
+        ListResult::Error => {
+            let _ = tx_sinks.send(PulseWorkerMsg::BatchError);
+        }
     });
 
     let collected_sources = Arc::new(Mutex::new(Vec::<PulseDeviceRecord>::new()));
@@ -524,7 +660,9 @@ fn request_refresh(ml: &mut Mainloop, ctx: &Context, tx: &mpsc::Sender<PulseWork
                 });
             }
         }
-        ListResult::Error => {}
+        ListResult::Error => {
+            let _ = tx_sources.send(PulseWorkerMsg::BatchError);
+        }
     });
 
     let collected_cards = Arc::new(Mutex::new(Vec::<AudioCard>::new()));
@@ -544,7 +682,9 @@ fn request_refresh(ml: &mut Mainloop, ctx: &Context, tx: &mpsc::Sender<PulseWork
                 let _ = tx_cards.send(PulseWorkerMsg::CardBatch { cards });
             }
         }
-        ListResult::Error => {}
+        ListResult::Error => {
+            let _ = tx_cards.send(PulseWorkerMsg::BatchError);
+        }
     });
 
     let collected_inputs = Arc::new(Mutex::new(Vec::<PulseStreamRecord>::new()));
@@ -578,7 +718,9 @@ fn request_refresh(ml: &mut Mainloop, ctx: &Context, tx: &mpsc::Sender<PulseWork
                 });
             }
         }
-        ListResult::Error => {}
+        ListResult::Error => {
+            let _ = tx_inputs.send(PulseWorkerMsg::BatchError);
+        }
     });
 
     let collected_outputs = Arc::new(Mutex::new(Vec::<PulseStreamRecord>::new()));
@@ -612,7 +754,9 @@ fn request_refresh(ml: &mut Mainloop, ctx: &Context, tx: &mpsc::Sender<PulseWork
                 });
             }
         }
-        ListResult::Error => {}
+        ListResult::Error => {
+            let _ = tx_outputs.send(PulseWorkerMsg::BatchError);
+        }
     });
 
     ml.unlock();

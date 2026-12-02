@@ -16,20 +16,20 @@ pub use canvas::{Canvas, Painter, PathBuilder, PathOp};
 pub use elements::{Clip, Column, Element, Group, Rect, Row};
 pub use style::{
     Align, Border, BoxShadow, Color, CornerRadius, Fill, GradientStop, Justify, LinearGradient,
-    RadialGradient,
+    NormalizedPoint, RadialGradient,
 };
 
 use wayland_client::Connection;
 
-use crate::app::MemoryConfig;
 use crate::asset::AssetId;
 use crate::capabilities::Capability;
+use crate::display::RetainedSurfaceKey;
 use crate::error::{Result, WaywiError};
 #[cfg(not(feature = "text"))]
 use crate::geometry::LogicalPx;
 use crate::geometry::{BufferPx, BufferRect, LogicalSize, ScaleFactor};
 use crate::input::NodeId;
-use crate::reconcile::RetainedSurfaceKey;
+use crate::memory::MemoryConfig;
 #[cfg(feature = "text")]
 use crate::text::TextEngine;
 use crate::text::{SharedStr, TextMeasureStyle};
@@ -38,7 +38,9 @@ pub(crate) use backend::{FrameScene, RenderBackend, WaylandPresentOutcome, Wayla
 pub(crate) use elements::ElementKind;
 #[cfg(feature = "renderer-gpu")]
 pub(crate) use gpu::GpuRenderer;
-pub(crate) use memo::{MemoStore, begin_memo_check, enter_memo_scope, set_memo_surface_hash};
+pub(crate) use memo::{
+    MemoStore, begin_surface_memo_check, enter_memo_scope, set_memo_surface_hash,
+};
 pub(crate) use retained::{
     CanvasDrawHandle, DrawCommand, RetainedNode, RetainedVisual, collect_draw_and_hit,
 };
@@ -88,13 +90,22 @@ impl ActiveRenderer {
                     memory.gpu_memory_policy,
                 ) {
                     ActiveBackend::Gpu(Box::new(gpu))
-                } else {
+                } else if cfg!(feature = "renderer-software") {
                     make_software()
+                } else {
+                    return Err(WaywiError::UnsupportedCapability(
+                        Capability::SoftwareRenderer,
+                    ));
                 }
             }
             #[cfg(not(feature = "renderer-gpu"))]
             RendererPreference::Auto => {
                 let _ = wayland_conn;
+                if !cfg!(feature = "renderer-software") {
+                    return Err(WaywiError::UnsupportedCapability(
+                        Capability::SoftwareRenderer,
+                    ));
+                }
                 make_software()
             }
             #[cfg(feature = "renderer-gpu")]

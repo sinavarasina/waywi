@@ -1,8 +1,7 @@
-use crate::accessibility::AccessibleProps;
 use crate::arena::FrameSharedFn;
-use crate::geometry::{Affine2D, Bounds, LogicalPx};
+use crate::geometry::{Affine2D, Bounds, LogicalPx, Transform};
 use crate::image::{ImageFilter, ImageFit, SourceRect};
-use crate::input::{CursorShape, ElementKey, EventHandlers, HitTestNode, NodeId};
+use crate::input::{AccessibleProps, CursorShape, ElementKey, EventHandlers, HitTestNode, NodeId};
 use crate::render::canvas::Painter;
 use crate::render::style::{Border, BoxShadow, Color, CornerRadius, Fill};
 use crate::sprite::{SpriteSheet, SpriteSourceState, SpriteTimeline};
@@ -83,12 +82,14 @@ pub(crate) struct RetainedNode<M> {
     pub(crate) kind_tag: u8,
     pub(crate) bounds: Bounds,
     pub(crate) world_bounds: Bounds,
+    pub(crate) local_transform: Transform,
     pub(crate) local_affine: Affine2D,
     pub(crate) affine: Affine2D,
     pub(crate) clip_rect: Option<Bounds>,
     pub(crate) z_index: i32,
     pub(crate) visible: bool,
     pub(crate) input_enabled: bool,
+    pub(crate) is_flow_auto: bool,
     pub(crate) opacity: f32,
     pub(crate) cursor: Option<CursorShape>,
     pub(crate) handlers: EventHandlers<M>,
@@ -147,6 +148,17 @@ pub(crate) enum RetainedVisual {
 }
 
 impl RetainedVisual {
+    #[inline]
+    pub(crate) fn dirty_bounds(&self, world_bounds: Bounds) -> Bounds {
+        match self {
+            Self::Rect {
+                shadow: Some(shadow),
+                ..
+            } if shadow.is_visible() => shadow.expand_bounds(world_bounds),
+            _ => world_bounds,
+        }
+    }
+
     pub(crate) fn visual_changed(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Container, Self::Container) => false,
@@ -259,6 +271,7 @@ pub(crate) fn collect_draw_and_hit<M: Clone + 'static>(
     for node in roots {
         collect_node_recursive(
             node,
+            1.0,
             commands,
             hit_nodes,
             &mut order,
@@ -266,11 +279,14 @@ pub(crate) fn collect_draw_and_hit<M: Clone + 'static>(
         );
     }
     commands.sort_by_key(|c| (c.z_index, c.paint_order));
+    // Sort hit nodes descending by `(z_index, paint_order)` so hit-testing returns on the first hit.
+    hit_nodes.sort_by_key(|a| std::cmp::Reverse((a.z_index, a.paint_order)));
     has_custom_cursors
 }
 
 fn collect_node_recursive<M: Clone + 'static>(
     node: &RetainedNode<M>,
+    inherited_opacity: f32,
     commands: &mut Vec<DrawCommand>,
     hit_nodes: &mut Vec<HitTestNode<M>>,
     order: &mut usize,
@@ -280,6 +296,7 @@ fn collect_node_recursive<M: Clone + 'static>(
         return;
     }
 
+    let effective_opacity = (node.opacity * inherited_opacity).clamp(0.0, 1.0);
     let paint_order = *order;
     *order += 1;
 
@@ -295,8 +312,6 @@ fn collect_node_recursive<M: Clone + 'static>(
             clip_rect: node.clip_rect,
             z_index: node.z_index,
             paint_order,
-            visible: node.visible,
-            input_enabled: node.input_enabled,
             cursor: node.cursor,
             handlers: node.handlers.clone(),
         });
@@ -377,29 +392,38 @@ fn collect_node_recursive<M: Clone + 'static>(
 
     if let Some(payload) = payload {
         let is_clip = matches!(payload, PaintPayload::ClipPush { .. });
-        let cmd_world_bounds = match &payload {
-            PaintPayload::Rect {
-                shadow: Some(shadow),
-                ..
-            } if shadow.is_visible() => shadow.expand_bounds(node.world_bounds),
-            _ => node.world_bounds,
-        };
-        commands.push(DrawCommand {
-            node_id: node.node_id,
-            local_rect: node.bounds,
-            affine: node.affine,
-            world_bounds: cmd_world_bounds,
-            clip_rect: node.clip_rect,
-            z_index: node.z_index,
-            paint_order,
-            opacity: node.opacity,
-            payload,
-        });
-        for child in &node.children {
-            collect_node_recursive(child, commands, hit_nodes, order, has_custom_cursors);
-        }
         if is_clip {
-            let pop_order = *order;
+            // `Clip` establishes a stacking context: sort descendants internally, then stamp the
+            // entire `[ClipPush, ...children..., ClipPop]` block with the clip's `(z_index, paint_order)`
+            // so stable outer sorting keeps all clipped children strictly inside `ClipPush..ClipPop`.
+            let mut clip_children = Vec::new();
+            for child in &node.children {
+                collect_node_recursive(
+                    child,
+                    effective_opacity,
+                    &mut clip_children,
+                    hit_nodes,
+                    order,
+                    has_custom_cursors,
+                );
+            }
+            clip_children.sort_by_key(|c| (c.z_index, c.paint_order));
+            commands.push(DrawCommand {
+                node_id: node.node_id,
+                local_rect: node.bounds,
+                affine: node.affine,
+                world_bounds: node.world_bounds,
+                clip_rect: node.clip_rect,
+                z_index: node.z_index,
+                paint_order,
+                opacity: effective_opacity,
+                payload,
+            });
+            for mut child_cmd in clip_children {
+                child_cmd.z_index = node.z_index;
+                child_cmd.paint_order = paint_order;
+                commands.push(child_cmd);
+            }
             *order += 1;
             commands.push(DrawCommand {
                 node_id: node.node_id,
@@ -408,14 +432,50 @@ fn collect_node_recursive<M: Clone + 'static>(
                 world_bounds: node.world_bounds,
                 clip_rect: node.clip_rect,
                 z_index: node.z_index,
-                paint_order: pop_order,
-                opacity: node.opacity,
+                paint_order,
+                opacity: effective_opacity,
                 payload: PaintPayload::ClipPop,
             });
+        } else {
+            let cmd_world_bounds = match &payload {
+                PaintPayload::Rect {
+                    shadow: Some(shadow),
+                    ..
+                } if shadow.is_visible() => shadow.expand_bounds(node.world_bounds),
+                _ => node.world_bounds,
+            };
+            commands.push(DrawCommand {
+                node_id: node.node_id,
+                local_rect: node.bounds,
+                affine: node.affine,
+                world_bounds: cmd_world_bounds,
+                clip_rect: node.clip_rect,
+                z_index: node.z_index,
+                paint_order,
+                opacity: effective_opacity,
+                payload,
+            });
+            for child in &node.children {
+                collect_node_recursive(
+                    child,
+                    effective_opacity,
+                    commands,
+                    hit_nodes,
+                    order,
+                    has_custom_cursors,
+                );
+            }
         }
     } else {
         for child in &node.children {
-            collect_node_recursive(child, commands, hit_nodes, order, has_custom_cursors);
+            collect_node_recursive(
+                child,
+                effective_opacity,
+                commands,
+                hit_nodes,
+                order,
+                has_custom_cursors,
+            );
         }
     }
 }

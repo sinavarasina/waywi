@@ -35,6 +35,7 @@ pub(crate) fn collect_subtree_animation_state<M>(
 
 pub(crate) struct NodeTickCtx<'a, M> {
     pub(crate) now: Instant,
+    pub(crate) tick_transitions: bool,
     pub(crate) changed_frames: &'a mut Vec<(NodeId, SourceRect)>,
     pub(crate) dirty_rects: &'a mut Vec<Bounds>,
     pub(crate) next_deadline: &'a mut Option<Instant>,
@@ -52,6 +53,7 @@ pub(crate) fn tick_node_animations<M: Clone>(
     node: &mut RetainedNode<M>,
     parent_affine: Affine2D,
     parent_affine_changed: bool,
+    parent_opacity_changed: bool,
     parent_clip: Option<Bounds>,
     ctx: &mut NodeTickCtx<'_, M>,
 ) {
@@ -106,26 +108,29 @@ pub(crate) fn tick_node_animations<M: Clone>(
     if cfg!(feature = "animation")
         && let Some(tr) = node.transitions.as_mut()
     {
-        if let Some(op) = tr.opacity.as_mut()
-            && op.advance(ctx.now)
-        {
-            let clamped = op.value().clamp(0.0, 1.0);
-            if (node.opacity - clamped).abs() > f32::EPSILON {
-                node.opacity = clamped;
-                opacity_changed = true;
+        if ctx.tick_transitions {
+            if let Some(op) = tr.opacity.as_mut()
+                && op.advance(ctx.now)
+            {
+                let clamped = op.value().clamp(0.0, 1.0);
+                if (node.opacity - clamped).abs() > f32::EPSILON {
+                    node.opacity = clamped;
+                    opacity_changed = true;
+                }
             }
-        }
 
-        if let Some(tf) = tr.transform.as_mut()
-            && tf.advance(ctx.now)
-        {
-            let t = tf.value();
-            node.local_affine = if t.is_identity() {
-                Affine2D::IDENTITY
-            } else {
-                t.to_affine_around(t.pivot_point(node.bounds))
-            };
-            local_transform_changed = true;
+            if let Some(tf) = tr.transform.as_mut()
+                && tf.advance(ctx.now)
+            {
+                let t = tf.value();
+                node.local_transform = t;
+                node.local_affine = if t.is_identity() {
+                    Affine2D::IDENTITY
+                } else {
+                    t.to_affine_around(t.pivot_point(node.bounds))
+                };
+                local_transform_changed = true;
+            }
         }
 
         if tr.is_active() {
@@ -140,12 +145,15 @@ pub(crate) fn tick_node_animations<M: Clone>(
         node.clip_rect = parent_clip;
     }
 
-    if opacity_changed || affine_changed {
+    let eff_opacity_changed = opacity_changed || parent_opacity_changed;
+    if eff_opacity_changed || affine_changed {
         *ctx.transitions_changed = true;
         if !matches!(node.visual, RetainedVisual::Container) {
-            ctx.dirty_rects.push(old_bounds);
-            if node.world_bounds != old_bounds {
-                ctx.dirty_rects.push(node.world_bounds);
+            let old_dirty = node.visual.dirty_bounds(old_bounds);
+            let new_dirty = node.visual.dirty_bounds(node.world_bounds);
+            ctx.dirty_rects.push(old_dirty);
+            if new_dirty != old_dirty {
+                ctx.dirty_rects.push(new_dirty);
             }
         }
     }
@@ -160,7 +168,14 @@ pub(crate) fn tick_node_animations<M: Clone>(
     };
     let cur_affine = node.affine;
     for ch in &mut node.children {
-        tick_node_animations(ch, cur_affine, affine_changed, child_clip, ctx);
+        tick_node_animations(
+            ch,
+            cur_affine,
+            affine_changed,
+            eff_opacity_changed,
+            child_clip,
+            ctx,
+        );
     }
 }
 
@@ -202,7 +217,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use crate::accessibility::AccessibleProps;
+    use crate::input::AccessibleProps;
     use crate::asset::{AssetId, ImageAsset};
     use crate::geometry::Affine2D;
     use crate::image::ImageFilter;
@@ -244,12 +259,14 @@ mod tests {
             kind_tag: 3,
             bounds: Bounds::ZERO,
             world_bounds: Bounds::ZERO,
+            local_transform: crate::geometry::Transform::identity(),
             local_affine: Affine2D::IDENTITY,
             affine: Affine2D::IDENTITY,
             clip_rect: None,
             z_index: 0,
             visible: true,
             input_enabled: false,
+            is_flow_auto: true,
             opacity: 1.0,
             cursor: None,
             handlers: EventHandlers::default(),

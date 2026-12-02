@@ -13,10 +13,24 @@ use crate::text::SharedStr;
 
 use super::animation::{NodeTickCtx, tick_node_animations, update_asset_rev_in_tree};
 use super::layout::{
-    MeasureCtx, compute_selective_input_rects, resolve_surface_size_with_children,
+    IntrinsicCache, MeasureCtx, compute_selective_input_rects, resolve_surface_size_with_children,
 };
 use super::node_id::NodeIdAllocator;
 use super::surface::{ReconcileReport, RetainedSurface, RetainedSurfaceKey, SurfaceSpec};
+
+/// Controls which animation clocks advance during a tick pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AnimationTickScope {
+    /// Advance both sprite timelines and retained element transitions across all surfaces
+    /// (used by [`HeadlessRuntime`](crate::app::HeadlessRuntime)).
+    All,
+    /// Advance only deadline-driven sprite timelines across all surfaces (used by the live
+    /// Wayland event loop's non-VSync wakeup path while transitions tick on `wl_surface.frame`).
+    SpritesOnly,
+    /// Advance both sprite timelines and retained transitions for a single surface on its own
+    /// `wl_surface.frame` VSync callback.
+    SurfaceVSync(RetainedSurfaceKey),
+}
 
 /// Borrowed Wayland output and surface target state passed into [`Reconciler::reconcile`].
 pub(crate) struct ReconcileTargets<'a> {
@@ -197,6 +211,11 @@ impl<M: Clone + 'static> Reconciler<M> {
             .copied()
             .or_else(|| opt_out.map(|o| o.scale_factor))
             .unwrap_or(ScaleFactor::ONE);
+        let mut intrinsic_cache = IntrinsicCache::new();
+        let prev_roots_slice = self
+            .surfaces
+            .get(&rk)
+            .map_or(&[][..], |s| s.roots.as_slice());
         let declared_size = resolve_surface_size_with_children(
             surf.size,
             &surf.children,
@@ -207,6 +226,8 @@ impl<M: Clone + 'static> Reconciler<M> {
                 renderer: pass.renderer,
                 assets: pass.assets,
                 frame_seq: self.frame_seq,
+                prev_nodes: prev_roots_slice,
+                intrinsic_cache: &mut intrinsic_cache,
             },
         );
         let configured =
@@ -282,6 +303,8 @@ impl<M: Clone + 'static> Reconciler<M> {
         let prev_opt = self.surfaces.remove(&rk);
         let is_new = prev_opt.is_none();
         let mut prev_roots = Vec::new();
+        let mut commands = Vec::new();
+        let mut hit_nodes = Vec::new();
         let mut prev_hovered = None;
         let mut prev_touch_captures = Vec::new();
         let mut prev_tablet_captures = Vec::new();
@@ -322,6 +345,10 @@ impl<M: Clone + 'static> Reconciler<M> {
             prev_spec_input_mode = Some(prev.spec.input_mode);
             prev_selective_rects = prev.selective_input_rects;
             prev_roots = prev.roots;
+            commands = prev.commands;
+            commands.clear();
+            hit_nodes = prev.hit_nodes;
+            hit_nodes.clear();
             prev_hovered = prev.hovered_node;
             prev_touch_captures = prev.touch_captures;
             prev_tablet_captures = prev.tablet_captures;
@@ -341,6 +368,7 @@ impl<M: Clone + 'static> Reconciler<M> {
             retired_ids: &mut pass.report.retired_node_ids,
             anim_deadline: &mut anim_deadline,
             has_active_transitions: &mut has_active_transitions,
+            intrinsic_cache: &mut intrinsic_cache,
         };
         let new_roots = self.reconcile_children_positioned(
             surf.children,
@@ -359,8 +387,6 @@ impl<M: Clone + 'static> Reconciler<M> {
             &mut tree_pass,
         );
 
-        let mut commands = Vec::new();
-        let mut hit_nodes = Vec::new();
         let has_custom_cursors = collect_draw_and_hit(&new_roots, &mut commands, &mut hit_nodes);
 
         let selective_input_rects = if spec.input_mode == InputMode::Selective {
@@ -436,20 +462,25 @@ impl<M: Clone + 'static> Reconciler<M> {
         &mut self,
         now: Instant,
     ) -> (Vec<RetainedSurfaceKey>, Option<Instant>, Vec<M>) {
-        self.tick_animations_for(None, now)
+        self.tick_animations_scoped(AnimationTickScope::All, now)
     }
 
-    /// Advances active keyed sprite animations and retained element transitions up to `now`,
-    /// optionally scoped to a single surface (e.g. its own `wl_surface.frame` VSync callback) so
-    /// mixed-refresh multi-monitor surfaces never trigger redundant work on sibling outputs.
-    pub(crate) fn tick_animations_for(
+    /// Advances active animations according to `scope`, keeping retained element transitions locked
+    /// to each surface's own `wl_surface.frame` VSync callback on live Wayland while allowing
+    /// deadline-driven sprite timelines and headless tests to advance accurately.
+    pub(crate) fn tick_animations_scoped(
         &mut self,
-        surface_filter: Option<RetainedSurfaceKey>,
+        scope: AnimationTickScope,
         now: Instant,
     ) -> (Vec<RetainedSurfaceKey>, Option<Instant>, Vec<M>) {
         let mut dirty_surfaces = Vec::new();
         let mut next_deadline: Option<Instant> = None;
         let mut emitted_messages = Vec::new();
+        let (surface_filter, tick_transitions) = match scope {
+            AnimationTickScope::All => (None, true),
+            AnimationTickScope::SpritesOnly => (None, false),
+            AnimationTickScope::SurfaceVSync(rk) => (Some(rk), true),
+        };
 
         for (&rk, surface) in &mut self.surfaces {
             if let Some(target) = surface_filter
@@ -458,6 +489,9 @@ impl<M: Clone + 'static> Reconciler<M> {
                 if let Some(dl) = surface.next_animation_deadline {
                     next_deadline = Some(next_deadline.map_or(dl, |p| p.min(dl)));
                 }
+                continue;
+            }
+            if !tick_transitions && surface.next_animation_deadline.is_none() {
                 continue;
             }
             if surface.next_animation_deadline.is_none() && !surface.has_active_transitions {
@@ -472,6 +506,7 @@ impl<M: Clone + 'static> Reconciler<M> {
             {
                 let mut tick_ctx = NodeTickCtx {
                     now,
+                    tick_transitions,
                     changed_frames: &mut changed_frames,
                     dirty_rects: &mut surf_dirty_rects,
                     next_deadline: &mut surf_deadline,
@@ -480,12 +515,21 @@ impl<M: Clone + 'static> Reconciler<M> {
                     has_active_transitions: &mut still_active_transitions,
                 };
                 for node in &mut surface.roots {
-                    tick_node_animations(node, Affine2D::IDENTITY, false, None, &mut tick_ctx);
+                    tick_node_animations(
+                        node,
+                        Affine2D::IDENTITY,
+                        false,
+                        false,
+                        None,
+                        &mut tick_ctx,
+                    );
                 }
             }
 
             surface.next_animation_deadline = surf_deadline;
-            surface.has_active_transitions = still_active_transitions;
+            if tick_transitions {
+                surface.has_active_transitions = still_active_transitions;
+            }
             if let Some(dl) = surf_deadline {
                 next_deadline = Some(next_deadline.map_or(dl, |p| p.min(dl)));
             }

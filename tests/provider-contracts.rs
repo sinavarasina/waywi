@@ -95,13 +95,13 @@ fn system_providers_smoke_contracts() {
     let mut sys = SystemProviders::new();
 
     // First call sets baseline; second call yields real delta on Linux `/proc/stat`.
-    let _first = sys.sample_cpu();
-    let second = sys.sample_cpu();
+    let _first = sys.sample_cpu().expect("cpu baseline");
+    let second = sys.sample_cpu().expect("cpu delta");
     if second.logical_cores > 0 {
         assert!((0.0..=100.0).contains(&second.total_percent));
     }
 
-    let mem = sys.sample_memory();
+    let mem = sys.sample_memory().expect("memory snapshot");
     assert!(mem.total.as_bytes() > 0);
     assert!(mem.used <= mem.total);
 
@@ -415,9 +415,9 @@ fn hwmon_sensors_uptime_and_live_system_providers_contracts() {
     let mut sys = SystemProviders::new();
     let up_live = sys.uptime().expect("/proc/uptime readable");
     assert!(up_live.uptime > Duration::ZERO);
-    let _gpus_live = sys.sample_gpu();
-    let _disk_live = sys.sample_disk();
-    let net_live = sys.sample_network();
+    let _gpus_live = sys.sample_gpu().expect("gpu snapshot");
+    let _disk_live = sys.sample_disk().expect("disk snapshot");
+    let net_live = sys.sample_network().expect("network snapshot");
     assert!(!net_live.interfaces.is_empty());
 }
 

@@ -180,6 +180,46 @@ impl PolkitClient<'_> {
 
 pub(crate) type PolkitReplySlot = AsyncReplySlot<PolkitAgentReply>;
 pub(crate) type PendingPolkitMap = Arc<Mutex<HashMap<String, Arc<PolkitReplySlot>>>>;
+type ActivePolkitHelpers = Arc<Mutex<HashMap<String, u32>>>;
+type HelperJoins = Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>;
+
+fn kill_polkit_helper_pid(pid: u32) {
+    if let Ok(raw) = i32::try_from(pid)
+        && let Some(p) = rustix::process::Pid::from_raw(raw)
+    {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+    }
+}
+
+fn kill_polkit_helper_for_cookie(active: &ActivePolkitHelpers, cookie: &str) {
+    let pid = match active.lock() {
+        Ok(mut map) => map.remove(cookie),
+        Err(poisoned) => poisoned.into_inner().remove(cookie),
+    };
+    if let Some(pid) = pid {
+        kill_polkit_helper_pid(pid);
+    }
+}
+
+fn kill_all_polkit_helpers(active: &ActivePolkitHelpers) {
+    let pids: Vec<u32> = match active.lock() {
+        Ok(mut map) => map.drain().map(|(_, pid)| pid).collect(),
+        Err(poisoned) => poisoned.into_inner().drain().map(|(_, pid)| pid).collect(),
+    };
+    for pid in pids {
+        kill_polkit_helper_pid(pid);
+    }
+}
+
+fn join_polkit_helpers(joins: &HelperJoins) {
+    let handles: Vec<std::thread::JoinHandle<()>> = match joins.lock() {
+        Ok(mut list) => list.drain(..).collect(),
+        Err(poisoned) => poisoned.into_inner().drain(..).collect(),
+    };
+    for h in handles {
+        let _ = h.join();
+    }
+}
 
 fn cancel_all_polkit(pending: &PendingPolkitMap) {
     let slots: Vec<Arc<PolkitReplySlot>> = match pending.lock() {
@@ -194,6 +234,8 @@ fn cancel_all_polkit(pending: &PendingPolkitMap) {
 struct PolkitAgentIface {
     sender: calloop::channel::Sender<PolkitAgentEvent>,
     pending: PendingPolkitMap,
+    active_helpers: ActivePolkitHelpers,
+    helper_joins: HelperJoins,
     stop: AsyncStopSignal,
 }
 
@@ -254,13 +296,30 @@ impl PolkitAgentIface {
                 let done_tx = Arc::clone(&done_slot);
                 let sender_clone = self.sender.clone();
                 let cookie_clone = cookie.clone();
-                let spawned = std::thread::Builder::new()
+                let helpers_clone = Arc::clone(&self.active_helpers);
+                let stop_clone = self.stop.clone();
+                let spawn_res = std::thread::Builder::new()
                     .name("waywi-polkit-helper".into())
                     .spawn(move || {
-                        let ok = run_polkit_helper(&user, &cookie_clone, &response, &sender_clone);
+                        let ok = run_polkit_helper(
+                            &user,
+                            &cookie_clone,
+                            &response,
+                            &sender_clone,
+                            &helpers_clone,
+                            &stop_clone,
+                        );
                         done_tx.resolve(ok);
-                    })
-                    .is_ok();
+                    });
+                let spawned = if let Ok(handle) = spawn_res {
+                    if let Ok(mut list) = self.helper_joins.lock() {
+                        list.retain(|h| !h.is_finished());
+                        list.push(handle);
+                    }
+                    true
+                } else {
+                    false
+                };
                 let ok = if spawned {
                     futures_lite::future::or(done_slot.wait(), async {
                         self.stop.wait_stopped().await;
@@ -271,6 +330,9 @@ impl PolkitAgentIface {
                 } else {
                     false
                 };
+                if self.stop.is_stopped() {
+                    kill_polkit_helper_for_cookie(&self.active_helpers, &cookie);
+                }
                 let _ = self.sender.send(PolkitAgentEvent::Completed {
                     cookie,
                     authorized: ok,
@@ -301,6 +363,7 @@ impl PolkitAgentIface {
         {
             slot.resolve(PolkitAgentReply::Cancel);
         }
+        kill_polkit_helper_for_cookie(&self.active_helpers, &cookie);
         let _ = self
             .sender
             .send(PolkitAgentEvent::CancelAuthentication { cookie });
@@ -310,6 +373,8 @@ impl PolkitAgentIface {
 
 pub(crate) struct PolkitAgentWorker {
     pending: PendingPolkitMap,
+    active_helpers: ActivePolkitHelpers,
+    helper_joins: HelperJoins,
     handle: DbusWorkerHandle,
 }
 
@@ -319,11 +384,17 @@ impl PolkitAgentWorker {
         pending: PendingPolkitMap,
     ) -> Self {
         let pending_thread = Arc::clone(&pending);
+        let active_helpers: ActivePolkitHelpers = Arc::new(Mutex::new(HashMap::new()));
+        let active_helpers_thread = Arc::clone(&active_helpers);
+        let helper_joins: HelperJoins = Arc::new(Mutex::new(Vec::new()));
+        let helper_joins_thread = Arc::clone(&helper_joins);
         let handle = DbusWorkerHandle::spawn("waywi-dbus-polkit", move |stop| {
             futures_lite::future::block_on(async move {
                 let iface = PolkitAgentIface {
                     sender: sender.clone(),
                     pending: Arc::clone(&pending_thread),
+                    active_helpers: Arc::clone(&active_helpers_thread),
+                    helper_joins: Arc::clone(&helper_joins_thread),
                     stop: stop.clone(),
                 };
                 let conn_res = match zbus::connection::Builder::system() {
@@ -399,13 +470,17 @@ impl PolkitAgentWorker {
                             == Some("org.freedesktop.PolicyKit1.AuthenticationAgent")
                         && header.member().map(|m| m.as_str()) == Some("CancelAuthentication")
                         && let Ok(cookie) = msg.body().deserialize::<String>()
-                        && let Ok(mut map) = pending_thread.lock()
-                        && let Some(slot) = map.remove(&cookie)
                     {
-                        slot.resolve(PolkitAgentReply::Cancel);
+                        if let Ok(mut map) = pending_thread.lock()
+                            && let Some(slot) = map.remove(&cookie)
+                        {
+                            slot.resolve(PolkitAgentReply::Cancel);
+                        }
+                        kill_polkit_helper_for_cookie(&active_helpers_thread, &cookie);
                     }
                 }
                 cancel_all_polkit(&pending_thread);
+                kill_all_polkit_helpers(&active_helpers_thread);
 
                 let _ = conn
                     .call_method(
@@ -416,9 +491,15 @@ impl PolkitAgentWorker {
                         &(&subject, POLKIT_AGENT_PATH),
                     )
                     .await;
+                join_polkit_helpers(&helper_joins_thread);
             });
         });
-        Self { pending, handle }
+        Self {
+            pending,
+            active_helpers,
+            helper_joins,
+            handle,
+        }
     }
 }
 
@@ -426,6 +507,8 @@ impl Drop for PolkitAgentWorker {
     fn drop(&mut self) {
         self.handle.trigger_stop();
         cancel_all_polkit(&self.pending);
+        kill_all_polkit_helpers(&self.active_helpers);
+        join_polkit_helpers(&self.helper_joins);
     }
 }
 
@@ -513,7 +596,12 @@ fn run_polkit_helper(
     cookie: &str,
     response: &str,
     sender: &calloop::channel::Sender<PolkitAgentEvent>,
+    active_helpers: &ActivePolkitHelpers,
+    stop: &AsyncStopSignal,
 ) -> bool {
+    if stop.is_stopped() {
+        return false;
+    }
     let Some(helper) = find_polkit_helper() else {
         let _ = sender.send(PolkitAgentEvent::HelperError {
             cookie: cookie.to_owned(),
@@ -530,18 +618,41 @@ fn run_polkit_helper(
     else {
         return false;
     };
+    if let Ok(mut map) = active_helpers.lock() {
+        map.insert(cookie.to_owned(), child.id());
+    }
+    if stop.is_stopped() {
+        let _ = child.kill();
+        let _ = child.wait();
+        if let Ok(mut map) = active_helpers.lock() {
+            map.remove(cookie);
+        }
+        return false;
+    }
 
     let Some(mut stdin) = child.stdin.take() else {
         let _ = child.kill();
+        let _ = child.wait();
+        if let Ok(mut map) = active_helpers.lock() {
+            map.remove(cookie);
+        }
         return false;
     };
     let Some(stdout) = child.stdout.take() else {
         let _ = child.kill();
+        let _ = child.wait();
+        if let Ok(mut map) = active_helpers.lock() {
+            map.remove(cookie);
+        }
         return false;
     };
 
     if writeln!(stdin, "{cookie}").is_err() || stdin.flush().is_err() {
         let _ = child.kill();
+        let _ = child.wait();
+        if let Ok(mut map) = active_helpers.lock() {
+            map.remove(cookie);
+        }
         return false;
     }
 
@@ -592,6 +703,9 @@ fn run_polkit_helper(
     }
     drop(stdin);
     let _ = child.wait();
+    if let Ok(mut map) = active_helpers.lock() {
+        map.remove(cookie);
+    }
     authorized
 }
 

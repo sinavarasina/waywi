@@ -94,6 +94,7 @@ impl<M: 'static> Element<M> {
                 common: sp.common.map_with(mapper),
                 sheet: sp.sheet,
                 mode: sp.mode,
+                playback_override: sp.playback_override,
                 filter: sp.filter,
                 flip_x: sp.flip_x,
                 flip_y: sp.flip_y,

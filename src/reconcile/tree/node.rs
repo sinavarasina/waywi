@@ -18,13 +18,14 @@ use super::{FlowLayout, ParentScope, TreePass};
 struct PrevSnapshot {
     visible: bool,
     world_bounds: Bounds,
+    local_transform: Transform,
     affine: Affine2D,
     opacity: f32,
     z_index: i32,
     visual: RetainedVisual,
 }
 
-fn resolve_auto_position(
+pub(super) fn resolve_auto_position(
     flow: LayoutFlow,
     cross_align: Align,
     gap: LogicalPx,
@@ -58,6 +59,7 @@ fn resolve_auto_position(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_node_bounds_and_transform<M: 'static, R: RenderBackend>(
     el: &Element<M>,
     parent_rect: Bounds,
@@ -65,6 +67,8 @@ fn compute_node_bounds_and_transform<M: 'static, R: RenderBackend>(
     flow: FlowLayout,
     cursor_main: &mut LogicalPx,
     main_override: Option<LogicalPx>,
+    cached_intrinsic: Option<LogicalSize>,
+    prev_children: &[RetainedNode<M>],
     pass: &mut TreePass<'_, R>,
 ) -> (Bounds, Transform) {
     let common = el.common().expect("non-memo element has common props");
@@ -77,7 +81,11 @@ fn compute_node_bounds_and_transform<M: 'static, R: RenderBackend>(
         }
         _ => parent_rect,
     };
-    let intrinsic = if matches!(common.size.width, Length::Auto)
+    let intrinsic = if let Some(cached) = cached_intrinsic
+        && main_override.is_none()
+    {
+        cached
+    } else if matches!(common.size.width, Length::Auto)
         || matches!(common.size.height, Length::Auto)
     {
         measure_element_intrinsic(
@@ -87,6 +95,8 @@ fn compute_node_bounds_and_transform<M: 'static, R: RenderBackend>(
             pass.renderer,
             pass.assets,
             pass.frame_seq,
+            prev_children,
+            pass.intrinsic_cache,
         )
     } else {
         LogicalSize::ZERO
@@ -249,22 +259,25 @@ struct NodeSnapshotRef<'a> {
     visual: &'a RetainedVisual,
 }
 
-fn visual_dirty_bounds(world_bounds: Bounds, visual: &RetainedVisual) -> Bounds {
-    match visual {
-        RetainedVisual::Rect {
-            shadow: Some(shadow),
-            ..
-        } if shadow.is_visible() => shadow.expand_bounds(world_bounds),
-        _ => world_bounds,
+fn mark_subtree_dirty<M>(nodes: &[RetainedNode<M>], dirty_rects: &mut Vec<Bounds>) {
+    for child in nodes {
+        if !child.visible {
+            continue;
+        }
+        if !matches!(child.visual, RetainedVisual::Container) {
+            dirty_rects.push(child.visual.dirty_bounds(child.world_bounds));
+        }
+        mark_subtree_dirty(&child.children, dirty_rects);
     }
 }
 
-fn record_dirty_bounds(
+fn record_dirty_bounds<M>(
     prev_snapshot: Option<PrevSnapshot>,
     next: &NodeSnapshotRef<'_>,
+    children: &[RetainedNode<M>],
     dirty_rects: &mut Vec<Bounds>,
 ) {
-    let next_dirty = visual_dirty_bounds(next.world_bounds, next.visual);
+    let next_dirty = next.visual.dirty_bounds(next.world_bounds);
     match prev_snapshot {
         None => {
             if next.visible && !matches!(next.visual, RetainedVisual::Container) {
@@ -272,22 +285,71 @@ fn record_dirty_bounds(
             }
         }
         Some(prev) => {
-            let prev_dirty = visual_dirty_bounds(prev.world_bounds, &prev.visual);
-            let changed = prev.visible != next.visible
+            let prev_dirty = prev.visual.dirty_bounds(prev.world_bounds);
+            let opacity_or_vis_changed =
+                prev.visible != next.visible || (prev.opacity - next.opacity).abs() > f32::EPSILON;
+            let changed = opacity_or_vis_changed
                 || prev.world_bounds != next.world_bounds
                 || prev.affine != next.affine
-                || (prev.opacity - next.opacity).abs() > f32::EPSILON
                 || prev.z_index != next.z_index
                 || prev.visual.visual_changed(next.visual);
-            if changed && !matches!(next.visual, RetainedVisual::Container) {
-                if prev.visible {
-                    dirty_rects.push(prev_dirty);
+            if changed {
+                if !matches!(next.visual, RetainedVisual::Container) {
+                    if prev.visible {
+                        dirty_rects.push(prev_dirty);
+                    }
+                    if next.visible && next_dirty != prev_dirty {
+                        dirty_rects.push(next_dirty);
+                    }
                 }
-                if next.visible && next_dirty != prev_dirty {
-                    dirty_rects.push(next_dirty);
+                if opacity_or_vis_changed && !children.is_empty() {
+                    mark_subtree_dirty(children, dirty_rects);
                 }
             }
         }
+    }
+}
+
+/// Shifts a memo-hit retained subtree in place when its flow position, ancestor transform, or clip
+/// boundary changed since the memoized frame, recording dirty rects for both old and new bounds.
+pub(super) fn relocate_retained_subtree<M>(
+    node: &mut RetainedNode<M>,
+    dx: LogicalPx,
+    dy: LogicalPx,
+    parent_affine: Affine2D,
+    parent_clip: Option<Bounds>,
+    dirty_rects: &mut Vec<Bounds>,
+) {
+    let old_world = node.world_bounds;
+    let old_dirty = node.visual.dirty_bounds(old_world);
+    node.bounds.x = node.bounds.x + dx;
+    node.bounds.y = node.bounds.y + dy;
+    let (local_affine, affine, world_bounds) =
+        compose_node_affine(node.bounds, node.local_transform, parent_affine);
+    let moved = world_bounds != old_world
+        || affine != node.affine
+        || node.clip_rect != parent_clip;
+    node.local_affine = local_affine;
+    node.affine = affine;
+    node.world_bounds = world_bounds;
+    node.clip_rect = parent_clip;
+    if moved && node.visible && !matches!(node.visual, RetainedVisual::Container) {
+        let new_dirty = node.visual.dirty_bounds(world_bounds);
+        dirty_rects.push(old_dirty);
+        if new_dirty != old_dirty {
+            dirty_rects.push(new_dirty);
+        }
+    }
+    let child_clip = if matches!(node.visual, RetainedVisual::Clip { .. }) {
+        match parent_clip {
+            Some(prev_c) => prev_c.intersect(world_bounds),
+            None => Some(world_bounds),
+        }
+    } else {
+        parent_clip
+    };
+    for child in &mut node.children {
+        relocate_retained_subtree(child, dx, dy, affine, child_clip, dirty_rects);
     }
 }
 
@@ -301,9 +363,11 @@ impl<M: Clone + 'static> Reconciler<M> {
         flow: FlowLayout,
         cursor_main: &mut LogicalPx,
         main_override: Option<LogicalPx>,
+        cached_intrinsic: Option<LogicalSize>,
         pass: &mut TreePass<'_, R>,
     ) -> RetainedNode<M> {
         let kind_tag = element_kind_tag(&el);
+        let prev_children_ref = prev.as_ref().map_or(&[][..], |p| p.children.as_slice());
         let (bounds, target_transform) = compute_node_bounds_and_transform(
             &el,
             parent.rect,
@@ -311,6 +375,8 @@ impl<M: Clone + 'static> Reconciler<M> {
             flow,
             cursor_main,
             main_override,
+            cached_intrinsic,
+            prev_children_ref,
             pass,
         );
 
@@ -318,6 +384,7 @@ impl<M: Clone + 'static> Reconciler<M> {
         let key = common.key;
         let visible = common.visible;
         let input_enabled = common.input_enabled;
+        let is_flow_auto = matches!(common.position, Position::Auto);
         let target_opacity = common.opacity;
         let z_index = common.z_index;
         let cursor = common.cursor;
@@ -330,6 +397,7 @@ impl<M: Clone + 'static> Reconciler<M> {
                 let snap = Some(PrevSnapshot {
                     visible: p.visible,
                     world_bounds: p.world_bounds,
+                    local_transform: p.local_transform,
                     affine: p.affine,
                     opacity: p.opacity,
                     z_index: p.z_index,
@@ -364,6 +432,7 @@ impl<M: Clone + 'static> Reconciler<M> {
             let eff_opacity = if let Some(spec) = opacity_tr_spec {
                 let state = match tr.opacity.as_mut() {
                     Some(existing) => {
+                        existing.advance(pass.now);
                         existing.retarget(target_opacity, spec, pass.now);
                         existing.advance(pass.now);
                         existing
@@ -385,12 +454,18 @@ impl<M: Clone + 'static> Reconciler<M> {
             let eff_transform = if let Some(spec) = transform_tr_spec {
                 let state = match tr.transform.as_mut() {
                     Some(existing) => {
+                        existing.advance(pass.now);
                         existing.retarget(target_transform, spec, pass.now);
                         existing.advance(pass.now);
                         existing
                     }
                     None => {
-                        let st = RetainedTransformTransition::new(target_transform, spec);
+                        let initial = prev_snapshot
+                            .as_ref()
+                            .map_or(target_transform, |s| s.local_transform);
+                        let mut st = RetainedTransformTransition::new(initial, spec);
+                        st.retarget(target_transform, spec, pass.now);
+                        st.advance(pass.now);
                         tr.transform.insert(st)
                     }
                 };
@@ -433,7 +508,7 @@ impl<M: Clone + 'static> Reconciler<M> {
                     || t.common.max_width.is_some();
                 RetainedVisual::Text {
                     content: t.content,
-                    spans: t.spans,
+                    spans: t.spans.map(Vec::into_boxed_slice),
                     font_size: t.font_size,
                     line_height_multiplier: t.line_height_multiplier,
                     color: t.color,
@@ -559,6 +634,7 @@ impl<M: Clone + 'static> Reconciler<M> {
                 z_index,
                 visual: &visual,
             },
+            &children_out,
             pass.dirty_rects,
         );
 
@@ -568,12 +644,14 @@ impl<M: Clone + 'static> Reconciler<M> {
             kind_tag,
             bounds,
             world_bounds,
+            local_transform: effective_transform,
             local_affine,
             affine,
             clip_rect: parent.clip_rect,
             z_index,
             visible,
             input_enabled,
+            is_flow_auto,
             opacity,
             cursor,
             handlers,

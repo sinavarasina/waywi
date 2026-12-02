@@ -1,32 +1,11 @@
-use std::hash::Hash;
-
 use bitflags::bitflags;
 
+pub(crate) use crate::display::RetainedSurfaceKey;
+pub use crate::display::{IntoSurfaceKey, SurfaceKey};
 use crate::geometry::{Bounds, LogicalPx};
 use crate::image::ImageAsset;
+pub use crate::memory::BufferRetention;
 use crate::text::SharedStr;
-
-/// Stable key identifying a declared Wayland surface across `view(state)` updates.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SurfaceKey(pub u64);
-
-impl SurfaceKey {
-    #[must_use]
-    pub fn from_hashable<T: Hash + 'static>(value: &T) -> Self {
-        Self(crate::arena::hash_typed_key::<T, Self>(value, |k| k.0))
-    }
-}
-
-/// Conversion trait allowing `&str`, integers, tuples, and domain keys to identify surfaces.
-pub trait IntoSurfaceKey {
-    fn into_surface_key(self) -> SurfaceKey;
-}
-
-impl<T: Hash + 'static> IntoSurfaceKey for T {
-    fn into_surface_key(self) -> SurfaceKey {
-        SurfaceKey::from_hashable(&self)
-    }
-}
 
 /// Layer-shell stacking layer (`zwlr_layer_shell_v1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -71,18 +50,6 @@ pub enum InputMode {
     Selective,
     /// Entire surface passes all pointer/touch input through (`empty wl_region`).
     PassThrough,
-}
-
-/// Client-side SHM buffer memory retention policy for a [`Surface`](super::Surface).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum BufferRetention {
-    /// Keep allocated `wl_shm` buffers mapped across frames for low-latency redraws (default).
-    #[default]
-    Retain,
-    /// Unmap and destroy client-side `wl_shm` buffers once the compositor sends
-    /// `wl_buffer.release` and no redraw is pending (ideal for static wallpapers and large
-    /// rarely-updated surfaces to minimize steady-state RSS).
-    ReleaseAfterCommit,
 }
 
 /// High-level Wayland surface intent.
