@@ -1308,3 +1308,188 @@ fn image_fit_cover_clips_strictly_inside_local_bounds() {
         "ImageFit::Cover must not bleed right of local_rect"
     );
 }
+
+#[cfg(feature = "image-png")]
+fn assert_rotated_cover_and_canvas_preserve_circular_clip(pref: RendererPreference) {
+    struct SpinState {
+        square_asset: ImageAsset,
+        wide_asset: ImageAsset,
+        angle: f32,
+    }
+
+    #[derive(Clone)]
+    struct SetAngle(f32);
+
+    struct SpinClipApp;
+
+    impl Application for SpinClipApp {
+        type State = SpinState;
+        type Message = SetAngle;
+
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            let sq = png::make_rgba_png(
+                2,
+                2,
+                &[
+                    255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+                ],
+            );
+            let wide = png::make_rgba_png(
+                4,
+                2,
+                &[
+                    0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0,
+                    255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255,
+                ],
+            );
+            Ok(SpinState {
+                square_asset: ctx.load_image_bytes(&sq)?,
+                wide_asset: ctx.load_image_bytes(&wide)?,
+                angle: 0.0,
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            state.angle = msg.0;
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut s = Surfaces::new();
+            let spin = Transform::identity().pivot(0.5, 0.5).rotate_rad(state.angle);
+            s.push(
+                Surface::floating("spin-clip", Output::Primary)
+                    .size((80.logical_px(), 30.logical_px()))
+                    .background(Color::rgb(0, 0, 0))
+                    // 1. Square Image (ImageFit::Cover) rotated inside 20x20 circular Clip at (5, 5).
+                    .child(
+                        Clip::new(
+                            Image::new(state.square_asset)
+                                .size((20.logical_px(), 20.logical_px()))
+                                .fit(ImageFit::Cover)
+                                .transform(spin),
+                        )
+                        .position(Position::absolute(5.logical_px(), 5.logical_px()))
+                        .size((20.logical_px(), 20.logical_px()))
+                        .corner_radius(CornerRadius::all(10.logical_px())),
+                    )
+                    // 2. Non-square 2:1 Image (ImageFit::Cover) rotated inside 20x20 circular Clip at (30, 5).
+                    .child(
+                        Clip::new(
+                            Image::new(state.wide_asset)
+                                .size((20.logical_px(), 20.logical_px()))
+                                .fit(ImageFit::Cover)
+                                .transform(spin),
+                        )
+                        .position(Position::absolute(30.logical_px(), 5.logical_px()))
+                        .size((20.logical_px(), 20.logical_px()))
+                        .corner_radius(CornerRadius::all(10.logical_px())),
+                    )
+                    // 3. Overflowing rotated Canvas inside 20x20 circular Clip at (55, 5).
+                    .child(
+                        Clip::new(
+                            Canvas::new((20.logical_px(), 20.logical_px()), |p| {
+                                p.fill_rect(
+                                    Bounds::new(
+                                        (-10.0).logical_px(),
+                                        (-10.0).logical_px(),
+                                        40.logical_px(),
+                                        40.logical_px(),
+                                    ),
+                                    Color::rgb(0, 0, 255),
+                                );
+                            })
+                            .transform(spin),
+                        )
+                        .position(Position::absolute(55.logical_px(), 5.logical_px()))
+                        .size((20.logical_px(), 20.logical_px()))
+                        .corner_radius(CornerRadius::all(10.logical_px())),
+                    ),
+            );
+            s
+        }
+    }
+
+    let mut rt = match HeadlessRuntime::<SpinClipApp>::new_with_renderer(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+        pref,
+    ) {
+        Ok(rt) => rt,
+        Err(WaywiError::UnsupportedCapability(Capability::GpuRenderer))
+            if pref == RendererPreference::Gpu =>
+        {
+            return;
+        }
+        Err(err) => panic!("unexpected init error for {pref:?}: {err}"),
+    };
+
+    for &deg in &[0.0_f32, 30.0, 45.0, 60.0] {
+        rt.enqueue(SetAngle(deg.to_radians()));
+        rt.step().unwrap();
+        let buf = rt.rendered_buffer("spin-clip").unwrap();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 80 + x) * 4;
+            [buf[i + 2], buf[i + 1], buf[i], buf[i + 3]] // RGBA
+        };
+
+        // 1. Square cover image at (5..25, 5..25): center red, outer corner (6, 6) clipped to black!
+        assert!(
+            px(15, 15)[0] > 240,
+            "{pref:?} deg={deg}: square cover center should be red, got {:?}",
+            px(15, 15)
+        );
+        assert!(
+            px(6, 6)[0] < 10,
+            "{pref:?} deg={deg}: circular Clip lost on rotated square Cover image at (6, 6): {:?}",
+            px(6, 6)
+        );
+        assert!(
+            px(23, 23)[0] < 10,
+            "{pref:?} deg={deg}: circular Clip lost on rotated square Cover image at (23, 23): {:?}",
+            px(23, 23)
+        );
+
+        // 2. Non-square 2:1 cover image at (30..50, 5..25): center green, corners clipped to black!
+        assert!(
+            px(40, 15)[1] > 240,
+            "{pref:?} deg={deg}: wide cover center should be green, got {:?}",
+            px(40, 15)
+        );
+        assert!(
+            px(31, 6)[1] < 10 && px(48, 23)[1] < 10,
+            "{pref:?} deg={deg}: circular Clip lost on rotated wide Cover image: tl={:?} br={:?}",
+            px(31, 6),
+            px(48, 23)
+        );
+
+        // 3. Overflowing rotated Canvas at (55..75, 5..25): center blue, corners clipped to black!
+        assert!(
+            px(65, 15)[2] > 240,
+            "{pref:?} deg={deg}: canvas center should be blue, got {:?}",
+            px(65, 15)
+        );
+        assert!(
+            px(56, 6)[2] < 10 && px(73, 23)[2] < 10,
+            "{pref:?} deg={deg}: circular Clip lost on rotated Canvas: tl={:?} br={:?}",
+            px(56, 6),
+            px(73, 23)
+        );
+    }
+}
+
+#[cfg(all(feature = "renderer-software", feature = "image-png"))]
+#[test]
+fn software_rotated_cover_image_and_canvas_preserve_circular_clip() {
+    assert_rotated_cover_and_canvas_preserve_circular_clip(RendererPreference::Software);
+}
+
+#[cfg(all(feature = "renderer-gpu", feature = "image-png"))]
+#[test]
+fn gpu_rotated_cover_image_and_canvas_preserve_circular_clip() {
+    assert_rotated_cover_and_canvas_preserve_circular_clip(RendererPreference::Gpu);
+}

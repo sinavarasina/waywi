@@ -39,7 +39,11 @@ pub(super) fn draw_bitmap_region(
     );
     let draw_w_px = dw * scale_f;
     let draw_h_px = dh * scale_f;
-    let clip_to_box = matches!(fit, ImageFit::Cover | ImageFit::Original);
+    let overflows_box = dx < cmd.local_rect.x.0 - 1e-3
+        || dy < cmd.local_rect.y.0 - 1e-3
+        || dx + dw > cmd.local_rect.x.0 + cmd.local_rect.width.0 + 1e-3
+        || dy + dh > cmd.local_rect.y.0 + cmd.local_rect.height.0 + 1e-3;
+    let clip_to_box = matches!(fit, ImageFit::Cover | ImageFit::Original) && overflows_box;
 
     // Fast path: axis-aligned 1:1 pixel blit with no scaling, flipping, rotation, or rounded clip.
     if cmd.affine.is_axis_aligned_unscaled()

@@ -1,7 +1,7 @@
 //! Translates WayWi `DrawCommand` and `CanvasOp` primitives into `femtovg` vector calls.
 
 use femtovg::renderer::WGPURenderer;
-use femtovg::{Canvas, Color as FemtoColor, Paint, Path, Transform2D};
+use femtovg::{Canvas, Color as FemtoColor, FillRule, Paint, Path, Transform2D};
 
 use crate::geometry::{Affine2D, Bounds, LogicalPx, LogicalSize};
 use crate::image::{ImageFilter, ImageFit};
@@ -138,14 +138,8 @@ pub(crate) fn encode_commands(
                 canvas.reset_transform();
                 canvas.set_transform(&to_femto_transform(cmd.affine, scale_f));
                 let r = &cmd.local_rect;
-                let [tl, tr, br, bl] =
-                    corner_radius.clamped(LogicalSize::new(r.width, r.height), 1.0);
-                let uniform_r = tl.max(tr).max(br).max(bl);
-                if uniform_r <= 0.0 && cmd.affine.is_axis_aligned_unscaled() {
-                    canvas.intersect_scissor(r.x.0, r.y.0, r.width.0, r.height.0);
-                } else {
-                    canvas.rounded_scissor(r.x.0, r.y.0, r.width.0, r.height.0, uniform_r);
-                }
+                let path = build_rounded_rect(*r, *corner_radius);
+                canvas.clip_path(&path, FillRule::NonZero);
             }
             PaintPayload::ClipPop => {
                 canvas.restore();
@@ -332,7 +326,6 @@ pub(crate) fn encode_commands(
                 offset_affine.tx += cmd.affine.a * dx + cmd.affine.c * dy;
                 offset_affine.ty += cmd.affine.b * dx + cmd.affine.d * dy;
                 canvas.set_transform(&to_femto_transform(offset_affine, scale_f));
-                canvas.intersect_scissor(0.0, 0.0, cmd.local_rect.width.0, cmd.local_rect.height.0);
                 let logical_size = LogicalSize::new(cmd.local_rect.width, cmd.local_rect.height);
                 if let Some(key) = *cache_key {
                     let ops = textures.resolve_canvas_ops(
@@ -343,15 +336,138 @@ pub(crate) fn encode_commands(
                         draw,
                         frame_seq,
                     );
+                    if !canvas_ops_within_bounds(ops, cmd.local_rect.width.0, cmd.local_rect.height.0)
+                    {
+                        let mut clip_rect = Path::new();
+                        clip_rect.rect(0.0, 0.0, cmd.local_rect.width.0, cmd.local_rect.height.0);
+                        canvas.clip_path(&clip_rect, FillRule::NonZero);
+                    }
                     replay_canvas_ops(canvas, ops, cmd.local_rect, cmd.opacity, scale_f);
                 } else {
                     let ops = textures.record_uncached_ops(logical_size, scale_f, draw);
+                    if !canvas_ops_within_bounds(
+                        &ops,
+                        cmd.local_rect.width.0,
+                        cmd.local_rect.height.0,
+                    ) {
+                        let mut clip_rect = Path::new();
+                        clip_rect.rect(0.0, 0.0, cmd.local_rect.width.0, cmd.local_rect.height.0);
+                        canvas.clip_path(&clip_rect, FillRule::NonZero);
+                    }
                     replay_canvas_ops(canvas, &ops, cmd.local_rect, cmd.opacity, scale_f);
                 }
                 canvas.restore();
             }
         }
     }
+}
+
+/// Crops `ImageFit::Cover` / `ImageFit::Original` destination geometry to `local_rect` directly in
+/// local space instead of mutating `femtovg` scissor state (preserving any parent rounded/rotated
+/// `Clip` across all transforms and avoiding extra clip/scissor passes).
+#[inline]
+fn clip_image_dest_rect(
+    dx: f32,
+    dy: f32,
+    dw: f32,
+    dh: f32,
+    local_rect: Bounds,
+    fit: ImageFit,
+) -> Option<(f32, f32, f32, f32)> {
+    if matches!(fit, ImageFit::Cover | ImageFit::Original) {
+        let x0 = dx.max(local_rect.x.0);
+        let y0 = dy.max(local_rect.y.0);
+        let x1 = (dx + dw).min(local_rect.x.0 + local_rect.width.0);
+        let y1 = (dy + dh).min(local_rect.y.0 + local_rect.height.0);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        Some((x0, y0, x1 - x0, y1 - y0))
+    } else {
+        Some((dx, dy, dw, dh))
+    }
+}
+
+/// Fast O(N) check whether all recorded `CanvasOp` primitives lie strictly inside `[0..w, 0..h]`,
+/// allowing `PaintPayload::Canvas` to skip pushing an extra clip when nothing overflows.
+fn canvas_ops_within_bounds(ops: &[CanvasOp], w: f32, h: f32) -> bool {
+    const EPS: f32 = 1e-3;
+    let rect_fits = |r: Bounds, pad: f32| -> bool {
+        r.x.0 - pad >= -EPS
+            && r.y.0 - pad >= -EPS
+            && r.x.0 + r.width.0 + pad <= w + EPS
+            && r.y.0 + r.height.0 + pad <= h + EPS
+    };
+    for op in ops {
+        match op {
+            CanvasOp::Clear(_) => {}
+            CanvasOp::FillRect(r, _) | CanvasOp::FillRoundedRect(r, _, _) => {
+                if !rect_fits(*r, 0.0) {
+                    return false;
+                }
+            }
+            CanvasOp::StrokeRect(r, width, _) => {
+                if !rect_fits(*r, width.0 * 0.5) {
+                    return false;
+                }
+            }
+            CanvasOp::FillCircle(cx, cy, rad, _) => {
+                let r = rad.0.max(0.1);
+                if cx.0 - r < -EPS || cy.0 - r < -EPS || cx.0 + r > w + EPS || cy.0 + r > h + EPS {
+                    return false;
+                }
+            }
+            CanvasOp::StrokeLine(x1, y1, x2, y2, width, _) => {
+                let half = width.0 * 0.5;
+                if x1.0.min(x2.0) - half < -EPS
+                    || y1.0.min(y2.0) - half < -EPS
+                    || x1.0.max(x2.0) + half > w + EPS
+                    || y1.0.max(y2.0) + half > h + EPS
+                {
+                    return false;
+                }
+            }
+            CanvasOp::FillPath(path_ops, _) => {
+                if !path_ops_within_bounds(path_ops, w, h, 0.0) {
+                    return false;
+                }
+            }
+            CanvasOp::StrokePath(path_ops, width, _) => {
+                if !path_ops_within_bounds(path_ops, w, h, width.0 * 0.5) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn path_ops_within_bounds(ops: &[PathOp], w: f32, h: f32, pad: f32) -> bool {
+    const EPS: f32 = 1e-3;
+    let pt_fits = |x: f32, y: f32| -> bool {
+        x - pad >= -EPS && y - pad >= -EPS && x + pad <= w + EPS && y + pad <= h + EPS
+    };
+    for op in ops {
+        match *op {
+            PathOp::MoveTo(x, y) | PathOp::LineTo(x, y) => {
+                if !pt_fits(x, y) {
+                    return false;
+                }
+            }
+            PathOp::QuadTo(cx, cy, x, y) => {
+                if !pt_fits(cx, cy) || !pt_fits(x, y) {
+                    return false;
+                }
+            }
+            PathOp::CubicTo(c1x, c1y, c2x, c2y, x, y) => {
+                if !pt_fits(c1x, c1y) || !pt_fits(c2x, c2y) || !pt_fits(x, y) {
+                    return false;
+                }
+            }
+            PathOp::Close => {}
+        }
+    }
+    true
 }
 
 fn draw_textured_rect(
@@ -375,15 +491,15 @@ fn draw_textured_rect(
         img_w as f32,
         img_h as f32,
     );
+    let Some((px, py, pw, ph)) = clip_image_dest_rect(dx, dy, dw, dh, r, fit) else {
+        return;
+    };
 
     canvas.save();
     canvas.reset_transform();
     canvas.set_transform(&to_femto_transform(cmd.affine, scale_f));
-    if matches!(fit, ImageFit::Cover | ImageFit::Original) {
-        canvas.intersect_scissor(r.x.0, r.y.0, r.width.0, r.height.0);
-    }
     let mut path = Path::new();
-    path.rect(dx, dy, dw, dh);
+    path.rect(px, py, pw, ph);
     let paint = Paint::image(image_id, dx, dy, dw, dh, 0.0, cmd.opacity.clamp(0.0, 1.0));
     canvas.fill_path(&path, &paint);
     canvas.restore();
@@ -414,6 +530,9 @@ fn draw_textured_subrect(
         cw as f32,
         ch as f32,
     );
+    let Some((px, py, pw, ph)) = clip_image_dest_rect(dx, dy, dw, dh, r, fit) else {
+        return;
+    };
     let scale_x = dw / cw as f32;
     let scale_y = dh / ch as f32;
     let paint_x = dx - (sx as f32) * scale_x;
@@ -424,11 +543,8 @@ fn draw_textured_subrect(
     canvas.save();
     canvas.reset_transform();
     canvas.set_transform(&to_femto_transform(cmd.affine, scale_f));
-    if matches!(fit, ImageFit::Cover | ImageFit::Original) {
-        canvas.intersect_scissor(r.x.0, r.y.0, r.width.0, r.height.0);
-    }
     let mut path = Path::new();
-    path.rect(dx, dy, dw, dh);
+    path.rect(px, py, pw, ph);
     let paint = Paint::image(
         atlas_id,
         paint_x,
