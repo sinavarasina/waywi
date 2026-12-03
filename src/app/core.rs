@@ -62,6 +62,8 @@ pub(crate) struct EffectPostWork<M> {
     #[cfg(feature = "gamma-control")]
     pub(crate) gamma_actions: Vec<GammaAction>,
     pub(crate) inline_messages: Vec<M>,
+    #[cfg(feature = "accessibility")]
+    pub(crate) focus_changed: bool,
     pub(crate) trim_requested: bool,
 }
 
@@ -92,6 +94,7 @@ pub(crate) struct CoreEngine<M: Clone + 'static> {
     pub(crate) claimed_touch_ids: Vec<i32>,
     pub(crate) claimed_tablet_tools: Vec<TabletToolId>,
     pub(crate) fallback_down_tablet_tools: Vec<TabletToolId>,
+    pub(crate) deferred_focus_actions: Vec<crate::effect::FocusAction>,
     pub(crate) quit_requested: bool,
 
     #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
@@ -183,6 +186,7 @@ impl<M: Clone + 'static> CoreEngine<M> {
             claimed_touch_ids: Vec::new(),
             claimed_tablet_tools: Vec::new(),
             fallback_down_tablet_tools: Vec::new(),
+            deferred_focus_actions: Vec::new(),
             quit_requested: false,
             #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
             audio_client: crate::audio::AudioClient::new(),
@@ -228,6 +232,7 @@ impl<M: Clone + 'static> CoreEngine<M> {
         #[cfg(feature = "virtual-keyboard")]
         let mut virtual_keyboard_actions = Vec::new();
         let mut drag_starts = Vec::new();
+        let mut focus_actions = Vec::new();
         #[cfg(feature = "gamma-control")]
         let mut gamma_actions = Vec::new();
 
@@ -271,6 +276,7 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 #[cfg(feature = "virtual-keyboard")]
                 pending_virtual_keyboard_actions: &mut virtual_keyboard_actions,
                 pending_drag_starts: &mut drag_starts,
+                pending_focus_actions: &mut focus_actions,
                 #[cfg(feature = "gamma-control")]
                 pending_gamma_actions: &mut gamma_actions,
                 #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
@@ -332,6 +338,18 @@ impl<M: Clone + 'static> CoreEngine<M> {
         if trim_requested {
             self.trim_memory();
         }
+        #[cfg_attr(not(feature = "accessibility"), allow(unused_mut, unused_variables))]
+        let mut focus_changed = false;
+        for action in focus_actions {
+            if !self.apply_focus_action(action, &mut inline_messages) {
+                self.deferred_focus_actions.push(action);
+            } else {
+                #[cfg(feature = "accessibility")]
+                {
+                    focus_changed = true;
+                }
+            }
+        }
 
         (
             result,
@@ -350,9 +368,49 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 #[cfg(feature = "gamma-control")]
                 gamma_actions,
                 inline_messages,
+                #[cfg(feature = "accessibility")]
+                focus_changed,
                 trim_requested,
             },
         )
+    }
+
+    fn apply_focus_action(
+        &mut self,
+        action: crate::effect::FocusAction,
+        out_msgs: &mut Vec<M>,
+    ) -> bool {
+        let mut matched_surface = false;
+        match action {
+            crate::effect::FocusAction::Focus(surface_key, element_key) => {
+                for (&rk, surf) in &mut self.reconciler.surfaces {
+                    if rk.surface_key != surface_key {
+                        continue;
+                    }
+                    matched_surface = true;
+                    let (_, on_blur, on_focus) = surf.focus_element_key(element_key);
+                    if let Some(m) = on_blur {
+                        out_msgs.push(m);
+                    }
+                    if let Some(m) = on_focus {
+                        out_msgs.push(m);
+                    }
+                }
+            }
+            crate::effect::FocusAction::Blur(surface_key) => {
+                for (&rk, surf) in &mut self.reconciler.surfaces {
+                    if rk.surface_key != surface_key {
+                        continue;
+                    }
+                    matched_surface = true;
+                    let (_, on_blur) = surf.blur_focus();
+                    if let Some(m) = on_blur {
+                        out_msgs.push(m);
+                    }
+                }
+            }
+        }
+        matched_surface
     }
 
     pub(crate) fn trim_memory(&mut self) {
@@ -414,7 +472,12 @@ impl<M: Clone + 'static> CoreEngine<M> {
             }
         }
 
-        let (anim_dirty, _, anim_msgs) = self.reconciler.tick_animations_scoped(anim_scope, now);
+        let (anim_dirty, _, anim_msgs) = self.reconciler.tick_animations_scoped(
+            anim_scope,
+            now,
+            &mut self.renderer,
+            &self.assets,
+        );
         out_msgs.extend(anim_msgs);
         anim_dirty
     }
@@ -435,7 +498,7 @@ impl<M: Clone + 'static> CoreEngine<M> {
         outputs: &[OutputInfo],
         now: Instant,
         build_view: impl FnOnce() -> Surfaces<M>,
-    ) -> ReconcileReport {
+    ) -> ReconcileReport<M> {
         let targets = ReconcileTargets {
             outputs,
             configured_sizes: &self.configured_sizes,
@@ -443,12 +506,18 @@ impl<M: Clone + 'static> CoreEngine<M> {
             default_buffer_retention: self.memory.default_buffer_retention,
             app_name: &self.app_name,
         };
-        let report = {
+        let mut report = {
             let _memo_guard = enter_memo_scope(&mut self.memo_store);
             let declared = build_view();
             self.reconciler
                 .reconcile(declared, &targets, &mut self.renderer, &self.assets, now)
         };
+        if !self.deferred_focus_actions.is_empty() {
+            let deferred = std::mem::take(&mut self.deferred_focus_actions);
+            for action in deferred {
+                let _ = self.apply_focus_action(action, &mut report.focus_events);
+            }
+        }
         self.memo_store.prune_stale();
         report
     }
@@ -459,6 +528,17 @@ impl<M: Clone + 'static> CoreEngine<M> {
         out_msgs: &mut VecDeque<M>,
     ) -> bool {
         let mut dispatched = false;
+        if let Some(msg) = d.on_blur {
+            out_msgs.push_back(msg);
+            dispatched = true;
+        }
+        if let Some(msg) = d.on_focus {
+            out_msgs.push_back(msg);
+            dispatched = true;
+        }
+        if d.focus_changed {
+            dispatched = true;
+        }
         if let Some(msg) = d.on_click {
             out_msgs.push_back(msg);
             dispatched = true;

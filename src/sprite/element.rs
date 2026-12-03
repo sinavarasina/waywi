@@ -98,15 +98,21 @@ impl<M: 'static> Sprite<M> {
         self
     }
 
-    crate::input::impl_common_builders!();
-
     pub fn map<N: 'static, F>(self, f: F) -> Sprite<N>
     where
         F: Fn(M) -> N + 'static,
     {
-        let on_animation_end = self.on_animation_end.map(&f);
+        let mapper = crate::arena::FrameSharedFn::new(f);
+        self.map_with(&mapper)
+    }
+
+    pub(crate) fn map_with<N: 'static>(
+        self,
+        mapper: &crate::arena::FrameSharedFn<M, N>,
+    ) -> Sprite<N> {
+        let on_animation_end = self.on_animation_end.map(|m| mapper.call(m));
         Sprite {
-            common: self.common.map(f),
+            common: self.common.map_with(mapper),
             sheet: self.sheet,
             mode: self.mode,
             playback_override: self.playback_override,
@@ -117,3 +123,12 @@ impl<M: 'static> Sprite<M> {
         }
     }
 }
+
+impl<M> crate::input::SealedElement<M> for Sprite<M> {
+    #[inline]
+    fn common_props_mut(&mut self) -> &mut crate::input::CommonProps<M> {
+        &mut self.common
+    }
+}
+
+impl<M: 'static> crate::input::ElementProps<M> for Sprite<M> {}

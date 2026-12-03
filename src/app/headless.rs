@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use crate::animation::MotionPreference;
 use crate::capabilities::{Capabilities, Capability};
 use crate::display::OutputInfo;
 pub use crate::effect::DragStartRequest as HeadlessDragStart;
@@ -13,14 +14,14 @@ pub use crate::effect::GammaAction as HeadlessGammaAction;
 #[cfg(feature = "virtual-keyboard")]
 pub use crate::effect::VirtualKeyboardAction as HeadlessVirtualKeyboardAction;
 use crate::error::{Result, WaywiError};
-use crate::geometry::{LogicalPx, LogicalSize, Point};
+use crate::geometry::{Affine2D, Bounds, LogicalPx, LogicalSize, Point};
 use crate::input::{
-    CursorShape, DndEvent, GestureEvent, ImeConfig, ImeEvent, KeyEvent, Modifiers, MouseButton,
-    PointerConstraintMode, RelativePointerEvent, ScrollEvent, ScrollSource, TabletEvent,
-    TouchEvent,
+    CursorShape, DndEvent, ElementKey, GestureEvent, ImeConfig, ImeEvent, KeyEvent, Modifiers,
+    MouseButton, PointerConstraintMode, RelativePointerEvent, ScrollEvent, ScrollSource,
+    TabletEvent, TouchEvent,
 };
 use crate::reconcile::RetainedSurfaceKey;
-use crate::render::{FrameScene, RenderBackend, RendererPreference};
+use crate::render::{FrameScene, RenderBackend, RendererPreference, RetainedNode};
 use crate::surface::{BackgroundBlur, ColorSpace, SurfaceKey, WindowDecoration, WindowIcon};
 use crate::text::SharedStr;
 #[cfg(feature = "screencopy")]
@@ -31,6 +32,40 @@ use super::memory::MemoryConfig;
 use super::runner::Application;
 use super::subscription_mgr::flatten_specs;
 
+/// Read-only layout and transform snapshot of a retained UI node returned by
+/// [`HeadlessRuntime::surface_node_layout`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadlessNodeLayout {
+    pub key: Option<ElementKey>,
+    pub bounds: Bounds,
+    pub world_bounds: Bounds,
+    pub affine: Affine2D,
+    pub visible: bool,
+    pub opacity: f32,
+    pub depth: usize,
+    pub child_count: usize,
+}
+
+fn collect_node_layouts<M>(
+    nodes: &[RetainedNode<M>],
+    depth: usize,
+    out: &mut Vec<HeadlessNodeLayout>,
+) {
+    for node in nodes {
+        out.push(HeadlessNodeLayout {
+            key: node.key,
+            bounds: node.bounds,
+            world_bounds: node.world_bounds,
+            affine: node.affine,
+            visible: node.visible,
+            opacity: node.opacity,
+            depth,
+            child_count: node.children.len(),
+        });
+        collect_node_layouts(&node.children, depth + 1, out);
+    }
+}
+
 /// Deterministic headless runtime driving any [`Application`] without opening a Wayland socket.
 ///
 /// Designed for unit/integration tests and Criterion event-dispatch benchmarks verifying view
@@ -40,8 +75,10 @@ pub struct HeadlessRuntime<A: Application> {
     state: A::State,
     outputs: Vec<OutputInfo>,
     core: CoreEngine<A::Message>,
+    clock: Instant,
     inbox: VecDeque<A::Message>,
     frame_buffers: HashMap<RetainedSurfaceKey, Vec<u8>>,
+    last_dirty_rects: HashMap<RetainedSurfaceKey, Vec<Bounds>>,
     activation_seq: u64,
     activated_surfaces: Vec<(SurfaceKey, String)>,
     #[cfg(feature = "screencopy")]
@@ -114,8 +151,10 @@ impl<A: Application> HeadlessRuntime<A> {
             state,
             outputs,
             core,
+            clock: now,
             inbox: VecDeque::new(),
             frame_buffers: HashMap::new(),
+            last_dirty_rects: HashMap::new(),
             activation_seq: 0,
             activated_surfaces: Vec::new(),
             #[cfg(feature = "screencopy")]
@@ -211,14 +250,49 @@ impl<A: Application> HeadlessRuntime<A> {
         self.core.trim_memory();
     }
 
+    /// Current synthetic clock timestamp used by [`Self::advance`] and
+    /// [`Self::advance_animations`].
+    #[must_use]
+    pub const fn clock(&self) -> Instant {
+        self.clock
+    }
+
+    /// Returns the active [`MotionPreference`] governing retained element transitions.
+    #[must_use]
+    pub const fn motion_preference(&self) -> MotionPreference {
+        self.core.reconciler.motion_preference
+    }
+
+    /// Sets the active [`MotionPreference`] (`Full` or `Reduced`).
+    pub fn set_motion_preference(&mut self, preference: MotionPreference) {
+        self.core.reconciler.motion_preference = preference;
+    }
+
     pub fn step(&mut self) -> Result<()> {
         self.step_at(Instant::now())
+    }
+
+    /// Deterministically advances the synthetic clock by `delta` and executes one full runtime
+    /// step (`step_at`).
+    pub fn advance(&mut self, delta: Duration) -> Result<()> {
+        self.clock += delta;
+        self.step_at(self.clock)
+    }
+
+    /// Deterministically advances the synthetic clock by `delta` and ticks active sprite timelines
+    /// and retained transitions without rebuilding `Application::view`.
+    pub fn advance_animations(&mut self, delta: Duration) -> Result<bool> {
+        self.clock += delta;
+        self.tick_animations_at(self.clock)
     }
 
     /// Runs one deterministic runtime cycle at `now`: collects due core timers/samplers,
     /// drains queued messages through `Application::update`, reconciles `Application::subscriptions`
     /// and `Application::view`, and renders dirty surfaces.
     pub fn step_at(&mut self, now: Instant) -> Result<()> {
+        if now > self.clock {
+            self.clock = now;
+        }
         let _ = self.core.collect_core_due(now, &mut self.inbox);
 
         while let Some(msg) = self.inbox.pop_front() {
@@ -233,30 +307,57 @@ impl<A: Application> HeadlessRuntime<A> {
             self.drain_post_work(post);
         }
 
-        let report = {
-            let _arena_guard = self.core.arena.enter_scope();
-            let subs = A::subscriptions(&self.state);
-            let mut flat = Vec::new();
-            flatten_specs(&subs, &mut flat);
-            self.core.timers.reconcile(flat.iter().copied(), now);
-            self.core
-                .system_samplers
-                .reconcile(flat.iter().copied(), &mut self.core.system);
-            for spec in &flat {
-                if let crate::subscription::SubscriptionSpec::AnimationFrame { map, .. } = spec {
-                    self.inbox.push_back(map.call(now));
+        const MAX_LAYOUT_FEEDBACK_PASSES: usize = 4;
+        for layout_iter in 0..=MAX_LAYOUT_FEEDBACK_PASSES {
+            let report = {
+                let _arena_guard = self.core.arena.enter_scope();
+                if layout_iter == 0 {
+                    let subs = A::subscriptions(&self.state);
+                    let mut flat = Vec::new();
+                    flatten_specs(&subs, &mut flat);
+                    self.core.timers.reconcile(flat.iter().copied(), now);
+                    self.core
+                        .system_samplers
+                        .reconcile(flat.iter().copied(), &mut self.core.system);
+                    for spec in &flat {
+                        if let crate::subscription::SubscriptionSpec::AnimationFrame {
+                            map, ..
+                        } = spec
+                        {
+                            self.inbox.push_back(map.call(now));
+                        }
+                    }
                 }
+
+                self.core
+                    .reconcile_view(&self.outputs, now, || A::view(&self.state))
+            };
+
+            for rk in &report.removed_surfaces {
+                self.frame_buffers.remove(rk);
+                self.last_dirty_rects.remove(rk);
+                self.core.renderer.drop_surface_target(*rk);
+                self.core.configured_sizes.remove(rk);
+                self.core.surface_scales.remove(rk);
             }
 
-            self.core
-                .reconcile_view(&self.outputs, now, || A::view(&self.state))
-        };
+            let mut feedback_msgs = report.layout_events;
+            feedback_msgs.extend(report.focus_events);
+            if feedback_msgs.is_empty() || layout_iter == MAX_LAYOUT_FEEDBACK_PASSES {
+                break;
+            }
 
-        for rk in &report.removed_surfaces {
-            self.frame_buffers.remove(rk);
-            self.core.renderer.drop_surface_target(*rk);
-            self.core.configured_sizes.remove(rk);
-            self.core.surface_scales.remove(rk);
+            for msg in feedback_msgs {
+                let (res, post) = self.core.run_effect(
+                    &self.outputs,
+                    #[cfg(feature = "clipboard")]
+                    None,
+                    now,
+                    |ctx| A::update(&mut self.state, msg, ctx),
+                );
+                res?;
+                self.drain_post_work(post);
+            }
         }
 
         self.render_dirty_surfaces()?;
@@ -269,7 +370,13 @@ impl<A: Application> HeadlessRuntime<A> {
     ///
     /// Returns `true` if any surface still has active transitions or dirtied pixels.
     pub fn tick_animations_at(&mut self, now: Instant) -> Result<bool> {
-        let (dirty, _, msgs) = self.core.reconciler.tick_animations(now);
+        if now > self.clock {
+            self.clock = now;
+        }
+        let (dirty, _, msgs) =
+            self.core
+                .reconciler
+                .tick_animations(now, &mut self.core.renderer, &self.core.assets);
         self.inbox.extend(msgs);
         let had_dirty = !dirty.is_empty();
         self.render_dirty_surfaces()?;
@@ -286,7 +393,15 @@ impl<A: Application> HeadlessRuntime<A> {
         let mut reclaim_candidates = Vec::new();
         for (rk, surf) in &mut self.core.reconciler.surfaces {
             if !surf.needs_redraw {
+                if let Some(prev_dirty) = self.last_dirty_rects.get_mut(rk) {
+                    prev_dirty.clear();
+                }
                 continue;
+            }
+            {
+                let recorded = self.last_dirty_rects.entry(*rk).or_default();
+                recorded.clear();
+                recorded.extend_from_slice(&surf.dirty_logical_rects);
             }
             self.core.assets.ensure_decoded_for_commands(&surf.commands);
             let eff = surf.effective_logical_size();
@@ -368,7 +483,7 @@ impl<A: Application> HeadlessRuntime<A> {
     }
 
     /// Simulates a pointer press on a surface point, triggering matching node `on_pointer_down`,
-    /// `on_click`, and `on_click_sound` handlers.
+    /// `on_click`, `on_click_sound`, and focus changes on `.focusable(true)` targets.
     pub fn pointer_down_surface_point(
         &mut self,
         surface_key: impl crate::surface::IntoSurfaceKey,
@@ -376,9 +491,15 @@ impl<A: Application> HeadlessRuntime<A> {
         y: f32,
         button: MouseButton,
     ) -> bool {
+        let Some(rk) = self.surface_key_match(surface_key) else {
+            return false;
+        };
         let pos = Point::new(LogicalPx(x), LogicalPx(y));
         let dispatch = self
-            .surface_by_key(surface_key)
+            .core
+            .reconciler
+            .surfaces
+            .get_mut(&rk)
             .map(|surf| surf.dispatch_pointer_down_at(pos, button, Modifiers::empty()));
         dispatch.is_some_and(|d| self.core.dispatch_pointer_result(d, &mut self.inbox))
     }
@@ -516,22 +637,34 @@ impl<A: Application> HeadlessRuntime<A> {
         self.core.dispatch_tablet(rk, event, &mut self.inbox)
     }
 
-    /// Simulates a keyboard key event targeting the surface's `on_key` handler.
+    /// Simulates a keyboard key event targeting the surface's focused element `.on_key(...)`,
+    /// built-in `Tab` / `Shift+Tab` focus ring traversal, and surface-level `.on_key(...)` fallback.
     pub fn key_surface(
         &mut self,
         surface_key: impl crate::surface::IntoSurfaceKey,
         event: KeyEvent,
     ) -> bool {
-        let msg = self
-            .surface_by_key(surface_key)
-            .and_then(|surf| surf.on_key.as_ref())
-            .and_then(|on_key| on_key.call(event));
-        if let Some(m) = msg {
-            self.inbox.push_back(m);
-            true
-        } else {
-            false
-        }
+        let Some(rk) = self.surface_key_match(surface_key) else {
+            return false;
+        };
+        let mut out = Vec::new();
+        let handled = self
+            .core
+            .reconciler
+            .surfaces
+            .get_mut(&rk)
+            .is_some_and(|surf| surf.dispatch_key(event, &mut out).0);
+        self.inbox.extend(out);
+        handled
+    }
+
+    /// Returns the currently focused [`crate::input::ElementKey`] on `surface_key`, if any.
+    #[must_use]
+    pub fn focused_element(
+        &self,
+        surface_key: impl crate::surface::IntoSurfaceKey,
+    ) -> Option<crate::input::ElementKey> {
+        self.surface_by_key(surface_key).and_then(|s| s.focused_key)
     }
 
     /// Simulates a Wayland IME event (`Enter`, `Leave`, `Update`) targeting the surface's `on_ime`
@@ -709,6 +842,32 @@ impl<A: Application> HeadlessRuntime<A> {
     ) -> Option<LogicalSize> {
         self.surface_by_key(surface_key)
             .map(|s| s.effective_logical_size())
+    }
+
+    /// Returns a pre-order snapshot of every retained node's resolved `bounds`, `world_bounds`,
+    /// `affine`, visibility, and depth for `surface_key`.
+    #[must_use]
+    pub fn surface_node_layout(
+        &self,
+        surface_key: impl crate::surface::IntoSurfaceKey,
+    ) -> Option<Vec<HeadlessNodeLayout>> {
+        let surf = self.surface_by_key(surface_key)?;
+        let mut out = Vec::new();
+        collect_node_layouts(&surf.roots, 0, &mut out);
+        Some(out)
+    }
+
+    /// Returns the logical dirty rectangles recorded during the most recent render pass for
+    /// `surface_key` (empty when the latest step performed no redraw).
+    #[must_use]
+    pub fn surface_last_dirty_rects(
+        &self,
+        surface_key: impl crate::surface::IntoSurfaceKey,
+    ) -> &[Bounds] {
+        let Some(rk) = self.surface_key_match(surface_key) else {
+            return &[];
+        };
+        self.last_dirty_rects.get(&rk).map_or(&[], Vec::as_slice)
     }
 
     /// Simulates a compositor `xdg_popup.popup_done` dismissal on a popup surface, firing its

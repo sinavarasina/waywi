@@ -3,7 +3,9 @@
 
 pub use crate::accessibility::AccessibleRole;
 pub use crate::animation::{
-    Animated, Animation, Easing, Lerp, Spring, SpringConfig, TransitionSpec, Tween,
+    Animated, Animation, Easing, ExitLayout, Keyframe, Keyframes, Lerp, Motion, MotionPreference,
+    MotionTick, PresenceTransition, RepeatMode, Spring, SpringConfig, TransitionKind,
+    TransitionSpec, Tween,
 };
 pub use crate::app::{App, Application, GpuMemoryPolicy, HeadlessRuntime, MemoryConfig};
 pub use crate::capabilities::{Capabilities, Capability};
@@ -22,8 +24,9 @@ pub use crate::display::{Output, OutputId, OutputInfo, OutputTransform};
 pub use crate::effect::EffectCtx;
 pub use crate::error::{ErrorKind, Result, WaywiError};
 pub use crate::geometry::{
-    Bounds, BufferPx, BufferRect, Edges, ElementAnchor, Length, LogicalPx, LogicalPxExt,
-    LogicalSize, Percent, PercentExt, Point, Position, ScaleFactor, Size, Transform,
+    Align, Axis, Bounds, BufferPx, BufferRect, Edges, ElementAnchor, GridLayout, Justify, Layout,
+    Length, LogicalPx, LogicalPxExt, LogicalSize, Percent, PercentExt, Point, Position,
+    ScaleFactor, Size, Track, Transform,
 };
 #[cfg(feature = "idle-notify")]
 pub use crate::idle::{Idle, IdleEvent};
@@ -31,19 +34,21 @@ pub use crate::image::{
     AssetId, AssetRetention, Image, ImageAsset, ImageFilter, ImageFit, SourceRect,
 };
 pub use crate::input::{
-    CursorShape, DndAction, DndEvent, ElementKey, GestureEvent, GestureKind, GesturePhase,
-    ImeConfig, ImeContentHint, ImeContentPurpose, ImeEvent, ImePreedit, ImeSurroundingText,
-    IntoElementKey, Key, KeyChord, KeyEvent, KeyboardLayout, KeyboardLayoutInfo, Modifiers,
-    MouseButton, PointerConstraintMode, PointerEvent, RelativePointerEvent, ScrollEvent,
-    ScrollSource, ScrollState, TabletEvent, TabletId, TabletPadAxisSource, TabletPadEvent,
+    CursorShape, DndAction, DndEvent, ElementKey, ElementProps, FocusEvent, FocusState,
+    GestureEvent, GestureKind, GesturePhase, ImeConfig, ImeContentHint, ImeContentPurpose,
+    ImeEvent, ImePreedit, ImeSurroundingText, IntoElementKey, Key, KeyChord, KeyEvent,
+    KeyboardLayout, KeyboardLayoutInfo, ListSelectionState, Modifiers, MouseButton,
+    PointerConstraintMode, PointerEvent, RelativePointerEvent, ScrollEvent, ScrollSource,
+    ScrollState, SliderState, TabletEvent, TabletId, TabletPadAxisSource, TabletPadEvent,
     TabletPadEventKind, TabletPadId, TabletToolAxes, TabletToolEvent, TabletToolEventKind,
     TabletToolId, TabletToolType, TextInputOutcome, TextInputState, TouchEvent, TouchPhase,
     VirtualKeyState,
 };
 pub use crate::render::{
-    Align, Border, BoxShadow, Canvas, Clip, Color, Column, CornerRadius, Element, Fill,
-    GradientStop, Group, Justify, LinearGradient, NormalizedPoint, Painter, PathBuilder,
-    RadialGradient, Rect, RendererPreference, Row,
+    Border, BorderSides, BoxShadow, BoxShadows, BoxStyle, Canvas, Color, Container, CornerRadius,
+    Dash, Element, Fill, GradientStop, LineCap, LineJoin, LinearGradient, NormalizedPoint, Oklab,
+    Painter, PathBuilder, PathOp, RadialGradient, RendererPreference, StrokeStyle, column, row,
+    stack,
 };
 pub use crate::sprite::{Fps, FpsExt, Frames, PlaybackMode, Sprite, SpriteFrame, SpriteSheet};
 pub use crate::subscription::{IntoSubscriptionKey, Subscription, SubscriptionKey, Subscriptions};

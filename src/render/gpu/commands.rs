@@ -8,7 +8,7 @@ use crate::image::{ImageFilter, ImageFit};
 use crate::render::backend::FrameScene;
 use crate::render::canvas::{CanvasOp, PathOp};
 use crate::render::retained::{DrawCommand, PaintPayload};
-use crate::render::style::{BoxShadow, Color, CornerRadius, Fill};
+use crate::render::style::{BoxShadow, Color, CornerRadius, Fill, LineCap, LineJoin, StrokeStyle};
 #[cfg(feature = "text")]
 use crate::text::TextMeasureStyle;
 #[cfg(feature = "text")]
@@ -143,12 +143,7 @@ pub(crate) fn encode_commands(
             PaintPayload::ClipPop => {
                 canvas.restore();
             }
-            PaintPayload::Rect {
-                fill,
-                corner_radius,
-                border,
-                shadow,
-            } => {
+            PaintPayload::Box(style) => {
                 let r = cmd.local_rect;
                 if r.width.0 <= 0.0 || r.height.0 <= 0.0 {
                     continue;
@@ -157,21 +152,18 @@ pub(crate) fn encode_commands(
                 canvas.reset_transform();
                 canvas.set_transform(&to_femto_transform(cmd.affine, scale_f));
 
-                if let Some(sh) = shadow
-                    && sh.is_visible()
-                {
-                    draw_femto_box_shadow(canvas, r, *corner_radius, *sh, cmd.opacity);
+                for sh in style.shadows.as_slice() {
+                    if sh.is_visible() {
+                        draw_femto_box_shadow(canvas, r, style.corner_radius, *sh, cmd.opacity);
+                    }
                 }
 
-                if let Some(paint) = build_femto_fill_paint(fill, r, cmd.opacity) {
-                    let path = build_rounded_rect(r, *corner_radius);
+                if let Some(paint) = build_femto_fill_paint(&style.fill, r, cmd.opacity) {
+                    let path = build_rounded_rect(r, style.corner_radius);
                     canvas.fill_path(&path, &paint);
                 }
 
-                if let Some(b) = border
-                    && b.width.0 > 0.0
-                    && b.color.a > 0
-                {
+                if let Some(b) = style.border.uniform() {
                     let half = b.width.0 * 0.5;
                     let inset = Bounds::new(
                         LogicalPx(r.x.0 + half),
@@ -179,11 +171,44 @@ pub(crate) fn encode_commands(
                         LogicalPx((r.width.0 - b.width.0).max(0.0)),
                         LogicalPx((r.height.0 - b.width.0).max(0.0)),
                     );
-                    let path = build_rounded_rect(inset, *corner_radius);
+                    let path = build_rounded_rect(inset, style.corner_radius);
                     let mut paint = Paint::color(to_femto_color(b.color, cmd.opacity));
                     paint.set_anti_alias(true);
                     paint.set_line_width(b.width.0.max(0.5 / scale_f));
                     canvas.stroke_path(&path, &paint);
+                } else if style.border.is_visible() {
+                    let [top, right, bottom, left] = style.border.sides();
+                    let sides = [
+                        (top, Bounds::new(r.x, r.y, r.width, top.width)),
+                        (
+                            right,
+                            Bounds::new(
+                                LogicalPx(r.x.0 + r.width.0 - right.width.0),
+                                r.y,
+                                right.width,
+                                r.height,
+                            ),
+                        ),
+                        (
+                            bottom,
+                            Bounds::new(
+                                r.x,
+                                LogicalPx(r.y.0 + r.height.0 - bottom.width.0),
+                                r.width,
+                                bottom.width,
+                            ),
+                        ),
+                        (left, Bounds::new(r.x, r.y, left.width, r.height)),
+                    ];
+                    for (side, rect) in sides {
+                        if !side.is_visible() {
+                            continue;
+                        }
+                        let path = build_rounded_rect(rect, CornerRadius::ZERO);
+                        let mut paint = Paint::color(to_femto_color(side.color, cmd.opacity));
+                        paint.set_anti_alias(true);
+                        canvas.fill_path(&path, &paint);
+                    }
                 }
                 canvas.restore();
             }
@@ -256,6 +281,9 @@ pub(crate) fn encode_commands(
                 overflow,
                 max_lines,
                 wrap_to_width,
+                underline,
+                strikethrough,
+                letter_spacing,
             } => {
                 #[cfg(feature = "text")]
                 {
@@ -274,6 +302,9 @@ pub(crate) fn encode_commands(
                             overflow: *overflow,
                             max_lines: *max_lines,
                             spans: spans.as_deref(),
+                            underline: *underline,
+                            strikethrough: *strikethrough,
+                            letter_spacing: *letter_spacing,
                         },
                         wrap_to_width: *wrap_to_width,
                         scale,
@@ -313,6 +344,9 @@ pub(crate) fn encode_commands(
                         overflow,
                         max_lines,
                         wrap_to_width,
+                        underline,
+                        strikethrough,
+                        letter_spacing,
                     );
                 }
             }
@@ -402,14 +436,19 @@ fn canvas_ops_within_bounds(ops: &[CanvasOp], w: f32, h: f32) -> bool {
     };
     for op in ops {
         match op {
-            CanvasOp::Clear(_) => {}
+            CanvasOp::Clear(_) | CanvasOp::Save | CanvasOp::Restore => {}
+            CanvasOp::ClipRect(_) | CanvasOp::ClipPath(_) => {
+                // Clip operations restrict subsequent drawing; treat conservatively as needing
+                // canvas boundary clip so nested clips stay isolated.
+                return false;
+            }
             CanvasOp::FillRect(r, _) | CanvasOp::FillRoundedRect(r, _, _) => {
                 if !rect_fits(*r, 0.0) {
                     return false;
                 }
             }
-            CanvasOp::StrokeRect(r, width, _) => {
-                if !rect_fits(*r, width.0 * 0.5) {
+            CanvasOp::StrokeRect(r, style, _) | CanvasOp::StrokeRoundedRect(r, _, style, _) => {
+                if !rect_fits(*r, style.width.0 * 0.5) {
                     return false;
                 }
             }
@@ -419,8 +458,14 @@ fn canvas_ops_within_bounds(ops: &[CanvasOp], w: f32, h: f32) -> bool {
                     return false;
                 }
             }
-            CanvasOp::StrokeLine(x1, y1, x2, y2, width, _) => {
-                let half = width.0 * 0.5;
+            CanvasOp::StrokeCircle(cx, cy, rad, style, _) => {
+                let r = rad.0.max(0.1) + style.width.0 * 0.5;
+                if cx.0 - r < -EPS || cy.0 - r < -EPS || cx.0 + r > w + EPS || cy.0 + r > h + EPS {
+                    return false;
+                }
+            }
+            CanvasOp::StrokeLine(x1, y1, x2, y2, style, _) => {
+                let half = style.width.0 * 0.5;
                 if x1.0.min(x2.0) - half < -EPS
                     || y1.0.min(y2.0) - half < -EPS
                     || x1.0.max(x2.0) + half > w + EPS
@@ -434,8 +479,8 @@ fn canvas_ops_within_bounds(ops: &[CanvasOp], w: f32, h: f32) -> bool {
                     return false;
                 }
             }
-            CanvasOp::StrokePath(path_ops, width, _) => {
-                if !path_ops_within_bounds(path_ops, w, h, width.0 * 0.5) {
+            CanvasOp::StrokePath(path_ops, style, _) => {
+                if !path_ops_within_bounds(path_ops, w, h, style.width.0 * 0.5) {
                     return false;
                 }
             }
@@ -596,6 +641,40 @@ fn draw_text_quad(
     canvas.restore();
 }
 
+fn build_femto_stroke_paint(
+    style: &StrokeStyle,
+    color: Color,
+    opacity: f32,
+    scale_f: f32,
+) -> Paint {
+    let mut paint = Paint::color(to_femto_color(color, opacity));
+    paint.set_anti_alias(true);
+    paint.set_line_width(style.width.0.max(0.5 / scale_f));
+    paint.set_line_cap(match style.cap {
+        LineCap::Butt => femtovg::LineCap::Butt,
+        LineCap::Round => femtovg::LineCap::Round,
+        LineCap::Square => femtovg::LineCap::Square,
+    });
+    paint.set_line_join(match style.join {
+        LineJoin::Miter => femtovg::LineJoin::Miter,
+        LineJoin::Round => femtovg::LineJoin::Round,
+        LineJoin::Bevel => femtovg::LineJoin::Bevel,
+    });
+    paint.set_miter_limit(style.miter_limit.max(1.0));
+    if let Some(dash) = &style.dash
+        && !dash.intervals.is_empty()
+    {
+        let mut intervals: Vec<f32> = dash.intervals.iter().map(|v| v.0.max(0.0)).collect();
+        if !intervals.len().is_multiple_of(2) {
+            let copy = intervals.clone();
+            intervals.extend(copy);
+        }
+        paint.set_line_dash(&intervals);
+        paint.set_line_dash_offset(dash.offset.0);
+    }
+    paint
+}
+
 fn replay_canvas_ops(
     canvas: &mut Canvas<WGPURenderer>,
     ops: &[CanvasOp],
@@ -603,6 +682,7 @@ fn replay_canvas_ops(
     opacity: f32,
     scale_f: f32,
 ) {
+    let mut saved_depth = 0usize;
     for op in ops {
         match op {
             CanvasOp::Clear(c) => {
@@ -610,6 +690,25 @@ fn replay_canvas_ops(
                 p.rect(0.0, 0.0, bounds.width.0, bounds.height.0);
                 let paint = Paint::color(to_femto_color(*c, opacity));
                 canvas.fill_path(&p, &paint);
+            }
+            CanvasOp::Save => {
+                canvas.save();
+                saved_depth += 1;
+            }
+            CanvasOp::Restore => {
+                if saved_depth > 0 {
+                    canvas.restore();
+                    saved_depth -= 1;
+                }
+            }
+            CanvasOp::ClipRect(r) => {
+                let mut p = Path::new();
+                p.rect(r.x.0, r.y.0, r.width.0, r.height.0);
+                canvas.clip_path(&p, FillRule::NonZero);
+            }
+            CanvasOp::ClipPath(path_ops) => {
+                let p = build_path_ops(path_ops);
+                canvas.clip_path(&p, FillRule::NonZero);
             }
             CanvasOp::FillRect(r, fill) => {
                 if let Some(paint) = build_femto_fill_paint(fill, *r, opacity) {
@@ -624,12 +723,15 @@ fn replay_canvas_ops(
                     canvas.fill_path(&p, &paint);
                 }
             }
-            CanvasOp::StrokeRect(r, width, c) => {
+            CanvasOp::StrokeRect(r, style, c) => {
                 let mut p = Path::new();
                 p.rect(r.x.0, r.y.0, r.width.0, r.height.0);
-                let mut paint = Paint::color(to_femto_color(*c, opacity));
-                paint.set_anti_alias(true);
-                paint.set_line_width(width.0.max(0.5 / scale_f));
+                let paint = build_femto_stroke_paint(style, *c, opacity, scale_f);
+                canvas.stroke_path(&p, &paint);
+            }
+            CanvasOp::StrokeRoundedRect(r, rad, style, c) => {
+                let p = build_rounded_rect(*r, *rad);
+                let paint = build_femto_stroke_paint(style, *c, opacity, scale_f);
                 canvas.stroke_path(&p, &paint);
             }
             CanvasOp::FillCircle(cx, cy, rad, fill) => {
@@ -646,13 +748,18 @@ fn replay_canvas_ops(
                     canvas.fill_path(&p, &paint);
                 }
             }
-            CanvasOp::StrokeLine(x1, y1, x2, y2, width, c) => {
+            CanvasOp::StrokeCircle(cx, cy, rad, style, c) => {
+                let r = rad.0.max(0.1);
+                let mut p = Path::new();
+                p.circle(cx.0, cy.0, r);
+                let paint = build_femto_stroke_paint(style, *c, opacity, scale_f);
+                canvas.stroke_path(&p, &paint);
+            }
+            CanvasOp::StrokeLine(x1, y1, x2, y2, style, c) => {
                 let mut p = Path::new();
                 p.move_to(x1.0, y1.0);
                 p.line_to(x2.0, y2.0);
-                let mut paint = Paint::color(to_femto_color(*c, opacity));
-                paint.set_anti_alias(true);
-                paint.set_line_width(width.0.max(0.5 / scale_f));
+                let paint = build_femto_stroke_paint(style, *c, opacity, scale_f);
                 canvas.stroke_path(&p, &paint);
             }
             CanvasOp::FillPath(path_ops, fill) => {
@@ -667,14 +774,16 @@ fn replay_canvas_ops(
                     canvas.fill_path(&p, &paint);
                 }
             }
-            CanvasOp::StrokePath(path_ops, width, c) => {
+            CanvasOp::StrokePath(path_ops, style, c) => {
                 let p = build_path_ops(path_ops);
-                let mut paint = Paint::color(to_femto_color(*c, opacity));
-                paint.set_anti_alias(true);
-                paint.set_line_width(width.0.max(0.5 / scale_f));
+                let paint = build_femto_stroke_paint(style, *c, opacity, scale_f);
                 canvas.stroke_path(&p, &paint);
             }
         }
+    }
+    while saved_depth > 0 {
+        canvas.restore();
+        saved_depth -= 1;
     }
 }
 

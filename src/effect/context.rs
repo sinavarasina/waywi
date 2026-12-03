@@ -43,6 +43,13 @@ use super::worker::{
 pub(crate) type ClipboardSetter<'a> =
     &'a mut dyn FnMut(crate::clipboard::ClipboardSelection, Vec<(String, Vec<u8>)>) -> Result<()>;
 
+/// Programmatic keyboard focus action requested via [`EffectCtx::focus`] or [`EffectCtx::blur`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FocusAction {
+    Focus(SurfaceKey, crate::input::ElementKey),
+    Blur(SurfaceKey),
+}
+
 /// Runtime context passed into `Application::init` and `Application::update`.
 ///
 /// Gives controlled, feature- and capability-honest access to app shutdown, memory trimming,
@@ -73,6 +80,7 @@ pub struct EffectCtx<'a, M> {
     #[cfg(feature = "virtual-keyboard")]
     pub(crate) pending_virtual_keyboard_actions: &'a mut Vec<VirtualKeyboardAction>,
     pub(crate) pending_drag_starts: &'a mut Vec<DragStartRequest>,
+    pub(crate) pending_focus_actions: &'a mut Vec<FocusAction>,
     #[cfg(feature = "gamma-control")]
     pub(crate) pending_gamma_actions: &'a mut Vec<GammaAction>,
 
@@ -103,6 +111,29 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     /// Requests clean application shutdown at the end of the current update cycle.
     pub fn quit(&mut self) {
         *self.quit_requested = true;
+    }
+
+    /// Programmatically moves keyboard focus on `surface` to the `.focusable(true)` element
+    /// identified by `element` (emitting `on_blur` / `on_focus` handlers).
+    ///
+    /// Safe to call inside both `Application::init` (applied right after the initial view
+    /// reconciles) and `Application::update`.
+    pub fn focus(
+        &mut self,
+        surface: impl IntoSurfaceKey,
+        element: impl crate::input::IntoElementKey,
+    ) {
+        self.pending_focus_actions.push(FocusAction::Focus(
+            surface.into_surface_key(),
+            element.into_element_key(),
+        ));
+    }
+
+    /// Programmatically clears keyboard focus on `surface` (emitting `on_blur` if an element was
+    /// focused).
+    pub fn blur(&mut self, surface: impl IntoSurfaceKey) {
+        self.pending_focus_actions
+            .push(FocusAction::Blur(surface.into_surface_key()));
     }
 
     /// Returns detected compile-time and live session capabilities.
@@ -797,6 +828,9 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
             overflow: crate::text::TextOverflow::Clip,
             max_lines: None,
             spans: None,
+            underline: false,
+            strikethrough: false,
+            letter_spacing: crate::geometry::LogicalPx::ZERO,
         };
         let shared = crate::text::SharedStr::from_str_inline_or_arc(text);
         self.text_engine.measure_text_cursor(

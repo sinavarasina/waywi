@@ -70,6 +70,9 @@ struct TextShapeKey {
     bounds_mode: TextBoundsMode,
     overflow: TextOverflow,
     max_lines: Option<usize>,
+    underline: bool,
+    strikethrough: bool,
+    letter_spacing_milli: i32,
 }
 
 #[cfg(feature = "text")]
@@ -520,6 +523,9 @@ impl TextEngine {
             bounds_mode: s.bounds_mode,
             overflow: s.overflow,
             max_lines: s.max_lines,
+            underline: s.underline,
+            strikethrough: s.strikethrough,
+            letter_spacing_milli: (s.letter_spacing.0 * 1000.0).round() as i32,
         }
     }
 
@@ -763,7 +769,21 @@ fn shape_text_buffer(
     let height_px = s.max_lines.map(|n| (n.max(1) as f32) * lh_px);
     buffer.set_size(width_px, height_px);
 
-    let attrs = font_to_cosmic_attrs(s.font);
+    let mut attrs = font_to_cosmic_attrs(s.font);
+    if s.underline {
+        attrs = attrs.underline(cosmic_text::UnderlineStyle::Single);
+    }
+    if s.strikethrough {
+        attrs = attrs.strikethrough();
+    }
+    let tracking_em = if s.letter_spacing.0.is_finite() && s.letter_spacing.0.abs() > 1e-4 {
+        Some(s.letter_spacing.0 / s.font_size.0.max(1.0))
+    } else {
+        None
+    };
+    if let Some(em) = tracking_em {
+        attrs = attrs.letter_spacing(em);
+    }
     let c_align = match s.align {
         TextAlign::Left => Some(cosmic_text::Align::Left),
         TextAlign::Center => Some(cosmic_text::Align::Center),
@@ -776,11 +796,29 @@ fn shape_text_buffer(
             .iter()
             .map(|sp| {
                 let mut a = match sp.font.as_ref() {
-                    Some(f) => font_to_cosmic_attrs(f),
+                    Some(f) => {
+                        let mut fa = font_to_cosmic_attrs(f);
+                        if let Some(em) = tracking_em {
+                            fa = fa.letter_spacing(em);
+                        }
+                        if s.underline {
+                            fa = fa.underline(cosmic_text::UnderlineStyle::Single);
+                        }
+                        if s.strikethrough {
+                            fa = fa.strikethrough();
+                        }
+                        fa
+                    }
                     None => attrs.clone(),
                 };
                 if let Some(c) = sp.color {
                     a = a.color(cosmic_text::Color::rgba(c.r, c.g, c.b, c.a));
+                }
+                if sp.underline {
+                    a = a.underline(cosmic_text::UnderlineStyle::Single);
+                }
+                if sp.strikethrough {
+                    a = a.strikethrough();
                 }
                 (sp.text.as_str(), a)
             })
@@ -1286,6 +1324,9 @@ mod tests {
                     overflow: TextOverflow::Clip,
                     max_lines: None,
                     spans: None,
+                    underline: false,
+                    strikethrough: false,
+                    letter_spacing: LogicalPx::ZERO,
                 },
                 ScaleFactor::ONE,
                 1,
@@ -1308,6 +1349,9 @@ mod tests {
                         overflow: TextOverflow::Clip,
                         max_lines: None,
                         spans: None,
+                        underline: false,
+                        strikethrough: false,
+                        letter_spacing: LogicalPx::ZERO,
                     },
                     wrap_to_width: false,
                     scale,
@@ -1338,6 +1382,9 @@ mod tests {
             overflow: TextOverflow::Clip,
             max_lines: None,
             spans: None,
+            underline: false,
+            strikethrough: false,
+            letter_spacing: LogicalPx::ZERO,
         };
 
         let m_empty = engine.measure_text_cursor(&SharedStr::EMPTY, style, 0, ScaleFactor::ONE, 1);
@@ -1389,6 +1436,9 @@ mod tests {
             overflow: TextOverflow::Clip,
             max_lines: None,
             spans: None,
+            underline: false,
+            strikethrough: false,
+            letter_spacing: LogicalPx::ZERO,
         };
         let optical_style = TextMeasureStyle {
             bounds_mode: TextBoundsMode::Optical,
@@ -1469,6 +1519,9 @@ mod tests {
             overflow: TextOverflow::Clip,
             max_lines: None,
             spans: None,
+            underline: false,
+            strikethrough: false,
+            letter_spacing: LogicalPx::ZERO,
         };
         let first =
             engine.measure_text(&SharedStr::from("Hello WayWi"), style, ScaleFactor::ONE, 1);
@@ -1515,6 +1568,9 @@ mod tests {
             overflow: TextOverflow::Clip,
             max_lines: None,
             spans: None,
+            underline: false,
+            strikethrough: false,
+            letter_spacing: LogicalPx::ZERO,
         };
         // Noncharacter U+10FFFD is guaranteed unassigned in Unicode, triggering exhaustive fallback.
         let content = SharedStr::from("Alert \u{10FFFD}");
@@ -1586,6 +1642,9 @@ mod tests {
             overflow: TextOverflow::Clip,
             max_lines: None,
             spans: None,
+            underline: false,
+            strikethrough: false,
+            letter_spacing: LogicalPx::ZERO,
         };
         let wrapped = engine.measure_text(&long, full_style, ScaleFactor::ONE, 1);
         let single_line = engine.measure_text(

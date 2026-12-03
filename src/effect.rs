@@ -2,6 +2,7 @@ pub mod context;
 pub(crate) mod worker;
 
 pub use context::EffectCtx;
+pub(crate) use context::FocusAction;
 pub use worker::DragStartRequest;
 #[cfg(feature = "ext-workspace")]
 pub use worker::ExtWorkspaceAction;

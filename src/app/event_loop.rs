@@ -76,7 +76,7 @@ impl<M: Clone + 'static> LoopRuntime<M> {
             crate::accessibility::AccessibilityBridge::new(app_name.clone(), move || p.ping())
         };
 
-        let core = CoreEngine::new(
+        let mut core = CoreEngine::new(
             capabilities,
             app_cfg.renderer_preference,
             Some(&conn),
@@ -84,6 +84,7 @@ impl<M: Clone + 'static> LoopRuntime<M> {
             SharedStr::from(app_name),
             true,
         )?;
+        core.reconciler.motion_preference = app_cfg.motion_preference;
         {
             let p = ping_tx.clone();
             core.asset_worker.set_wakeup(move || p.ping());
@@ -162,6 +163,10 @@ impl<M: Clone + 'static> LoopRuntime<M> {
                 .borrow_mut()
                 .messages
                 .extend(post.inline_messages);
+        }
+        #[cfg(feature = "accessibility")]
+        if post.focus_changed {
+            self.a11y_dirty = true;
         }
 
         let mut flush_wayland = false;
@@ -282,7 +287,23 @@ pub(crate) fn run_event_loop<A: Application>(app_cfg: App, conn: Connection) -> 
     // Establish initial surfaces and subscriptions from `init()`'s returned state before
     // collecting timers or dispatching `update()` messages so slow `init()` effects cannot cause
     // short `ctx.after(...)` timers to skip the initial view state.
-    present::sync_view_and_subscriptions::<A>(&mut rt, &mut wl, &state)?;
+    const MAX_INIT_LAYOUT_PASSES: usize = 4;
+    for iter in 0..=MAX_INIT_LAYOUT_PASSES {
+        let layout_msgs =
+            present::sync_view_and_subscriptions::<A>(&mut rt, &mut wl, &state, iter == 0)?;
+        if layout_msgs.is_empty() || iter == MAX_INIT_LAYOUT_PASSES {
+            break;
+        }
+        for msg in layout_msgs {
+            rt.run_effect(&mut wl, |ctx| A::update(&mut state, msg, ctx))?;
+            if rt.core.quit_requested {
+                break;
+            }
+        }
+        if rt.core.quit_requested {
+            break;
+        }
+    }
     present::present_dirty_surfaces(&mut rt, &mut wl)?;
     let _ = conn.flush();
 
@@ -307,7 +328,23 @@ pub(crate) fn run_event_loop<A: Application>(app_cfg: App, conn: Connection) -> 
         }
 
         if rt.needs_view_sync {
-            present::sync_view_and_subscriptions::<A>(&mut rt, &mut wl, &state)?;
+            const MAX_LAYOUT_FEEDBACK_PASSES: usize = 4;
+            for iter in 0..=MAX_LAYOUT_FEEDBACK_PASSES {
+                let layout_msgs =
+                    present::sync_view_and_subscriptions::<A>(&mut rt, &mut wl, &state, iter == 0)?;
+                if layout_msgs.is_empty() || iter == MAX_LAYOUT_FEEDBACK_PASSES {
+                    break;
+                }
+                for msg in layout_msgs {
+                    rt.run_effect(&mut wl, |ctx| A::update(&mut state, msg, ctx))?;
+                    if rt.core.quit_requested {
+                        break;
+                    }
+                }
+                if rt.core.quit_requested {
+                    break;
+                }
+            }
         } else {
             #[cfg(feature = "accessibility")]
             if rt.a11y_dirty {

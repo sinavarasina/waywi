@@ -45,17 +45,17 @@ impl<const ROWS: usize, const COLS: usize, const TILE_PX: u32> Application
     fn view(state: &Self::State) -> Surfaces<Self::Message> {
         let total = (ROWS * COLS) as u32;
         let gap = if ROWS == 1 { 4.0 } else { 2.0 };
-        let mut col = Column::new()
+        let mut col = column()
             .padding(Edges::all(8.logical_px()))
             .gap(gap.logical_px());
 
         for r in 0..ROWS {
-            let mut row = Row::new().gap(gap.logical_px());
+            let mut row = row().gap(gap.logical_px());
             for c in 0..COLS {
                 let idx = (r * COLS + c) as u32;
                 let active = (state.clicks % u64::from(total)) as u32 == idx;
                 row = row.child(
-                    Rect::new()
+                    Container::new()
                         .key(("hit", idx))
                         .size(((TILE_PX as f32).logical_px(), (TILE_PX as f32).logical_px()))
                         .fill(if active {

@@ -52,6 +52,8 @@ pub struct TextLayoutOptions {
     pub overflow: TextOverflow,
     /// Optional maximum number of visual lines (`None` = unlimited).
     pub max_lines: Option<usize>,
+    /// Additional horizontal letter spacing (tracking) in logical pixels (default: `0.0`).
+    pub letter_spacing: crate::geometry::LogicalPx,
     /// Display scale factor used when shaping cursor/selection metrics (default: `1.0`).
     pub scale: crate::geometry::ScaleFactor,
 }
@@ -67,6 +69,7 @@ impl Default for TextLayoutOptions {
             bounds_mode: TextBoundsMode::Typographic,
             overflow: TextOverflow::Clip,
             max_lines: None,
+            letter_spacing: crate::geometry::LogicalPx::ZERO,
             scale: crate::geometry::ScaleFactor::ONE,
         }
     }
@@ -146,6 +149,13 @@ impl TextLayoutOptions {
         self
     }
 
+    /// Sets additional horizontal letter spacing in logical pixels.
+    #[must_use]
+    pub fn letter_spacing(mut self, spacing: crate::geometry::LogicalPx) -> Self {
+        self.letter_spacing = spacing;
+        self
+    }
+
     /// Sets the display scale factor used when shaping text metrics.
     #[must_use]
     pub fn scale(mut self, scale: crate::geometry::ScaleFactor) -> Self {
@@ -166,6 +176,12 @@ pub(crate) struct TextMeasureStyle<'a> {
     pub(crate) overflow: TextOverflow,
     pub(crate) max_lines: Option<usize>,
     pub(crate) spans: Option<&'a [TextSpan]>,
+    #[cfg_attr(not(feature = "text"), allow(dead_code))]
+    pub(crate) underline: bool,
+    #[cfg_attr(not(feature = "text"), allow(dead_code))]
+    pub(crate) strikethrough: bool,
+    #[cfg_attr(not(feature = "text"), allow(dead_code))]
+    pub(crate) letter_spacing: crate::geometry::LogicalPx,
 }
 
 impl<'a> TextMeasureStyle<'a> {
@@ -182,6 +198,9 @@ impl<'a> TextMeasureStyle<'a> {
             overflow: opts.overflow,
             max_lines: opts.max_lines,
             spans: None,
+            underline: false,
+            strikethrough: false,
+            letter_spacing: opts.letter_spacing,
         }
     }
 }

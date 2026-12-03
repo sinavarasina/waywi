@@ -66,7 +66,7 @@ impl Application for RenderTestApp {
             .size((40.logical_px(), 40.logical_px()))
             .background(Color::rgb(10, 20, 30))
             .child(
-                Rect::new()
+                Container::new()
                     .position(Position::absolute(0.logical_px(), 0.logical_px()))
                     .size((16.logical_px(), 16.logical_px()))
                     .fill(Color::rgb(255, 0, 0)),
@@ -219,30 +219,32 @@ fn scroll_state_clip_and_translate_blocks_clipped_clicks_and_pixels() {
 
         fn view(state: &Self::State) -> Surfaces<Self::Message> {
             let mut s = Surfaces::new();
-            let viewport = Clip::new(
-                Column::new()
-                    .size((40.logical_px(), 40.logical_px()))
-                    .transform(
-                        Transform::identity().translate(0.logical_px(), -state.scroll.offset()),
-                    )
-                    .child(
-                        Rect::new()
-                            .key("item-1")
-                            .size((40.logical_px(), 20.logical_px()))
-                            .fill(Color::rgb(255, 0, 0))
-                            .on_click(ScrollClipMsg::Clicked(1)),
-                    )
-                    .child(
-                        Rect::new()
-                            .key("item-2")
-                            .size((40.logical_px(), 20.logical_px()))
-                            .fill(Color::rgb(0, 255, 0))
-                            .on_click(ScrollClipMsg::Clicked(2)),
-                    ),
-            )
-            .position(Position::absolute(0.logical_px(), 10.logical_px()))
-            .size((40.logical_px(), 20.logical_px()))
-            .on_scroll(|ev| Some(ScrollClipMsg::Scrolled(ev)));
+            let viewport = Container::new()
+                .clip(true)
+                .child(
+                    column()
+                        .size((40.logical_px(), 40.logical_px()))
+                        .transform(
+                            Transform::identity().translate(0.logical_px(), -state.scroll.offset()),
+                        )
+                        .child(
+                            Container::new()
+                                .key("item-1")
+                                .size((40.logical_px(), 20.logical_px()))
+                                .fill(Color::rgb(255, 0, 0))
+                                .on_click(ScrollClipMsg::Clicked(1)),
+                        )
+                        .child(
+                            Container::new()
+                                .key("item-2")
+                                .size((40.logical_px(), 20.logical_px()))
+                                .fill(Color::rgb(0, 255, 0))
+                                .on_click(ScrollClipMsg::Clicked(2)),
+                        ),
+                )
+                .position(Position::absolute(0.logical_px(), 10.logical_px()))
+                .size((40.logical_px(), 20.logical_px()))
+                .on_scroll(|ev| Some(ScrollClipMsg::Scrolled(ev)));
 
             s.push(
                 Surface::floating("scroll-clip", Output::Primary)
@@ -395,7 +397,7 @@ fn proportional_text_cursor_line_renders_at_measured_x_inside_text() {
                             .position(Position::absolute(origin_x, origin_y)),
                     )
                     .child(
-                        Rect::new()
+                        Container::new()
                             .size((2.logical_px(), state.metrics.line_height))
                             .fill(Color::rgb(0, 255, 0))
                             .position(Position::absolute(cursor_x, cursor_y)),
@@ -725,7 +727,7 @@ fn layered_paper_doll_character_from_irregular_atlas_and_custom_pivot() {
                 SourceRect::new(8, 4, 2, 2)
             };
 
-            let character = Group::new()
+            let character = stack()
                 .position(Position::absolute(10.logical_px(), 10.logical_px()))
                 .size((24.logical_px(), 24.logical_px()))
                 // Layer 1: Base body (auto-sized to 8x12 from source region, using Bicubic filter)
@@ -946,7 +948,7 @@ fn software_renderer_draws_gradients_box_shadow_rich_text_and_jpeg() {
                 .background(Color::WHITE)
                 // Linear gradient red -> blue at (0, 0, 60, 20).
                 .child(
-                    Rect::new()
+                    Container::new()
                         .position(Position::absolute(0.logical_px(), 0.logical_px()))
                         .size((60.logical_px(), 20.logical_px()))
                         .fill(LinearGradient::horizontal(
@@ -956,7 +958,7 @@ fn software_renderer_draws_gradients_box_shadow_rich_text_and_jpeg() {
                 )
                 // Radial gradient green -> black at (60, 0, 40, 40).
                 .child(
-                    Rect::new()
+                    Container::new()
                         .position(Position::absolute(60.logical_px(), 0.logical_px()))
                         .size((40.logical_px(), 40.logical_px()))
                         .fill(RadialGradient::centered(
@@ -966,7 +968,7 @@ fn software_renderer_draws_gradients_box_shadow_rich_text_and_jpeg() {
                 )
                 // Card with drop shadow at (12, 36, 32, 20) over white background.
                 .child(
-                    Rect::new()
+                    Container::new()
                         .position(Position::absolute(12.logical_px(), 36.logical_px()))
                         .size((32.logical_px(), 20.logical_px()))
                         .fill(Color::WHITE)
@@ -1128,7 +1130,7 @@ fn hidpi_rounded_rect_opacity_clip_and_offset_canvas_render_correctly() {
                     .background(Color::rgb(0, 0, 0))
                     // 1. Rounded rect at (0, 0) size 40x40, corner_radius 15 logical (= 30 physical at 2x).
                     .child(
-                        Rect::new()
+                        Container::new()
                             .position(Position::absolute(0.logical_px(), 0.logical_px()))
                             .size((40.logical_px(), 40.logical_px()))
                             .corner_radius(15.logical_px())
@@ -1136,28 +1138,30 @@ fn hidpi_rounded_rect_opacity_clip_and_offset_canvas_render_correctly() {
                     )
                     // 2. Container with opacity(0.5) containing an opaque white child at (50, 0).
                     .child(
-                        Column::new()
+                        column()
                             .position(Position::absolute(50.logical_px(), 0.logical_px()))
                             .size((40.logical_px(), 40.logical_px()))
                             .opacity(0.5)
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .size((40.logical_px(), 40.logical_px()))
                                     .fill(Color::rgb(255, 255, 255)),
                             ),
                     )
                     // 3. Rounded Clip at (0, 50) size 40x40 with a high-z_index child extending outside.
                     .child(
-                        Clip::new(
-                            Rect::new()
-                                .position(Position::absolute(0.logical_px(), 0.logical_px()))
-                                .size((60.logical_px(), 60.logical_px()))
-                                .z_index(100)
-                                .fill(Color::rgb(0, 255, 0)),
-                        )
-                        .position(Position::absolute(0.logical_px(), 50.logical_px()))
-                        .size((40.logical_px(), 40.logical_px()))
-                        .corner_radius(14.logical_px()),
+                        Container::new()
+                            .clip(true)
+                            .child(
+                                Container::new()
+                                    .position(Position::absolute(0.logical_px(), 0.logical_px()))
+                                    .size((60.logical_px(), 60.logical_px()))
+                                    .z_index(100)
+                                    .fill(Color::rgb(0, 255, 0)),
+                            )
+                            .position(Position::absolute(0.logical_px(), 50.logical_px()))
+                            .size((40.logical_px(), 40.logical_px()))
+                            .corner_radius(14.logical_px()),
                     )
                     // 4. Offset Canvas at (55, 55) size 30x30 painting blue inside its local box.
                     .child(
@@ -1369,47 +1373,53 @@ fn assert_rotated_cover_and_canvas_preserve_circular_clip(pref: RendererPreferen
                     .background(Color::rgb(0, 0, 0))
                     // 1. Square Image (ImageFit::Cover) rotated inside 20x20 circular Clip at (5, 5).
                     .child(
-                        Clip::new(
-                            Image::new(state.square_asset)
-                                .size((20.logical_px(), 20.logical_px()))
-                                .fit(ImageFit::Cover)
-                                .transform(spin),
-                        )
-                        .position(Position::absolute(5.logical_px(), 5.logical_px()))
-                        .size((20.logical_px(), 20.logical_px()))
-                        .corner_radius(CornerRadius::all(10.logical_px())),
+                        Container::new()
+                            .clip(true)
+                            .child(
+                                Image::new(state.square_asset)
+                                    .size((20.logical_px(), 20.logical_px()))
+                                    .fit(ImageFit::Cover)
+                                    .transform(spin),
+                            )
+                            .position(Position::absolute(5.logical_px(), 5.logical_px()))
+                            .size((20.logical_px(), 20.logical_px()))
+                            .corner_radius(CornerRadius::all(10.logical_px())),
                     )
                     // 2. Non-square 2:1 Image (ImageFit::Cover) rotated inside 20x20 circular Clip at (30, 5).
                     .child(
-                        Clip::new(
-                            Image::new(state.wide_asset)
-                                .size((20.logical_px(), 20.logical_px()))
-                                .fit(ImageFit::Cover)
-                                .transform(spin),
-                        )
-                        .position(Position::absolute(30.logical_px(), 5.logical_px()))
-                        .size((20.logical_px(), 20.logical_px()))
-                        .corner_radius(CornerRadius::all(10.logical_px())),
+                        Container::new()
+                            .clip(true)
+                            .child(
+                                Image::new(state.wide_asset)
+                                    .size((20.logical_px(), 20.logical_px()))
+                                    .fit(ImageFit::Cover)
+                                    .transform(spin),
+                            )
+                            .position(Position::absolute(30.logical_px(), 5.logical_px()))
+                            .size((20.logical_px(), 20.logical_px()))
+                            .corner_radius(CornerRadius::all(10.logical_px())),
                     )
                     // 3. Overflowing rotated Canvas inside 20x20 circular Clip at (55, 5).
                     .child(
-                        Clip::new(
-                            Canvas::new((20.logical_px(), 20.logical_px()), |p| {
-                                p.fill_rect(
-                                    Bounds::new(
-                                        (-10.0).logical_px(),
-                                        (-10.0).logical_px(),
-                                        40.logical_px(),
-                                        40.logical_px(),
-                                    ),
-                                    Color::rgb(0, 0, 255),
-                                );
-                            })
-                            .transform(spin),
-                        )
-                        .position(Position::absolute(55.logical_px(), 5.logical_px()))
-                        .size((20.logical_px(), 20.logical_px()))
-                        .corner_radius(CornerRadius::all(10.logical_px())),
+                        Container::new()
+                            .clip(true)
+                            .child(
+                                Canvas::new((20.logical_px(), 20.logical_px()), |p| {
+                                    p.fill_rect(
+                                        Bounds::new(
+                                            (-10.0).logical_px(),
+                                            (-10.0).logical_px(),
+                                            40.logical_px(),
+                                            40.logical_px(),
+                                        ),
+                                        Color::rgb(0, 0, 255),
+                                    );
+                                })
+                                .transform(spin),
+                            )
+                            .position(Position::absolute(55.logical_px(), 5.logical_px()))
+                            .size((20.logical_px(), 20.logical_px()))
+                            .corner_radius(CornerRadius::all(10.logical_px())),
                     ),
             );
             s
@@ -1494,4 +1504,238 @@ fn software_rotated_cover_image_and_canvas_preserve_circular_clip() {
 #[test]
 fn gpu_rotated_cover_image_and_canvas_preserve_circular_clip() {
     assert_rotated_cover_and_canvas_preserve_circular_clip(RendererPreference::Gpu);
+}
+
+#[cfg(feature = "renderer-software")]
+#[test]
+fn phase6_painter_arc_round_cap_dash_clip_save_restore_and_shapes() {
+    struct PainterApp;
+    impl Application for PainterApp {
+        type State = ();
+        type Message = ();
+        fn init(_: &mut EffectCtx<'_, ()>) -> Result<()> {
+            Ok(())
+        }
+        fn update(_: &mut (), _: (), _: &mut EffectCtx<'_, ()>) -> Result<()> {
+            Ok(())
+        }
+        fn view(_: &()) -> Surfaces<()> {
+            let mut s = Surfaces::new();
+            s.push(
+                Surface::floating("p6-canvas", Output::Primary)
+                    .size((120.logical_px(), 120.logical_px()))
+                    .background(Color::BLACK)
+                    .child(Canvas::new(Size::fill(), |p| {
+                        // 1. Arc progress ring: top half (-PI..0) centered at (30, 30), r=20, round cap.
+                        let ring_style = StrokeStyle::new(6.logical_px()).cap(LineCap::Round);
+                        p.arc(
+                            30.logical_px(),
+                            30.logical_px(),
+                            20.logical_px(),
+                            -std::f32::consts::PI,
+                            std::f32::consts::PI,
+                            &ring_style,
+                            Color::RED,
+                        );
+
+                        // 2. Dashed horizontal line at y=70, x=10..110 with [10, 10] dash intervals.
+                        let dash_style = StrokeStyle::new(4.logical_px())
+                            .dash(Dash::new([10.logical_px(), 10.logical_px()]));
+                        p.stroke_line_with(
+                            10.logical_px(),
+                            70.logical_px(),
+                            110.logical_px(),
+                            70.logical_px(),
+                            &dash_style,
+                            Color::GREEN,
+                        );
+
+                        // 3. save -> clip_rect -> fill_rect -> restore -> fill_rect.
+                        p.save();
+                        p.clip_rect(Bounds::from_xywh(10.0, 85.0, 20.0, 20.0));
+                        p.fill_rect(Bounds::from_xywh(0.0, 85.0, 60.0, 20.0), Color::BLUE);
+                        p.restore();
+                        p.fill_rect(Bounds::from_xywh(70.0, 85.0, 20.0, 20.0), Color::WHITE);
+
+                        // 4. stroke_circle & stroke_rounded_rect.
+                        p.stroke_circle(
+                            90.logical_px(),
+                            30.logical_px(),
+                            15.logical_px(),
+                            3.logical_px(),
+                            Color::rgb(255, 255, 0),
+                        );
+                    })),
+            );
+            s
+        }
+    }
+
+    let rt = HeadlessRuntime::<PainterApp>::new_with_renderer(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+        RendererPreference::Software,
+    )
+    .unwrap();
+    let buf = rt.rendered_buffer("p6-canvas").unwrap();
+    let px = |x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 120 + x) * 4;
+        [buf[i + 2], buf[i + 1], buf[i], buf[i + 3]] // RGBA
+    };
+
+    // 1. Arc top midpoint (30, 10) is RED; bottom open quadrant (30, 50) is BLACK.
+    assert!(px(30, 10)[0] > 200, "arc top must be red: {:?}", px(30, 10));
+    assert!(
+        px(30, 50)[0] < 10,
+        "arc open bottom must be black: {:?}",
+        px(30, 50)
+    );
+
+    // 2. Dashed line: x=15 (first dash 10..20) is GREEN; x=25 (first gap 20..30) is BLACK; x=35 (second dash 30..40) is GREEN!
+    assert!(
+        px(15, 70)[1] > 200,
+        "dash 1 must be green: {:?}",
+        px(15, 70)
+    );
+    assert!(
+        px(25, 70)[1] < 10,
+        "dash gap must be black: {:?}",
+        px(25, 70)
+    );
+    assert!(
+        px(35, 70)[1] > 200,
+        "dash 2 must be green: {:?}",
+        px(35, 70)
+    );
+
+    // 3. Clip rect (10..30, 85..105): inside (20, 95) is BLUE; outside (40, 95) stays BLACK;
+    //    after restore (80, 95) is WHITE!
+    assert!(
+        px(20, 95)[2] > 200,
+        "inside clip must be blue: {:?}",
+        px(20, 95)
+    );
+    assert!(
+        px(40, 95)[2] < 10,
+        "outside clip must be black: {:?}",
+        px(40, 95)
+    );
+    assert!(
+        px(80, 95)[0] > 200 && px(80, 95)[2] > 200,
+        "after restore must be white: {:?}",
+        px(80, 95)
+    );
+
+    // 4. Stroked circle around (90, 30) r=15: edge (90, 15) is YELLOW, center (90, 30) is BLACK.
+    assert!(
+        px(90, 15)[0] > 200 && px(90, 15)[1] > 200,
+        "circle edge must be yellow: {:?}",
+        px(90, 15)
+    );
+    assert!(
+        px(90, 30)[0] < 10,
+        "circle interior must be black: {:?}",
+        px(90, 30)
+    );
+}
+
+#[cfg(all(feature = "renderer-software", feature = "text"))]
+#[test]
+fn phase6_text_underline_strikethrough_and_letter_spacing() {
+    struct DecoApp;
+    impl Application for DecoApp {
+        type State = ();
+        type Message = ();
+        fn init(_: &mut EffectCtx<'_, ()>) -> Result<()> {
+            Ok(())
+        }
+        fn update(_: &mut (), _: (), _: &mut EffectCtx<'_, ()>) -> Result<()> {
+            Ok(())
+        }
+        fn view(_: &()) -> Surfaces<()> {
+            let mut s = Surfaces::new();
+            s.push(
+                Surface::floating("p6-text", Output::Primary)
+                    .size((320.logical_px(), 160.logical_px()))
+                    .background(Color::BLACK)
+                    .child(
+                        Text::new("Hello")
+                            .key("plain")
+                            .position(Position::absolute(10.logical_px(), 10.logical_px()))
+                            .font_size(20.logical_px())
+                            .color(Color::WHITE),
+                    )
+                    .child(
+                        Text::new("Hello")
+                            .key("under")
+                            .position(Position::absolute(10.logical_px(), 45.logical_px()))
+                            .font_size(20.logical_px())
+                            .color(Color::WHITE)
+                            .underline(true),
+                    )
+                    .child(
+                        Text::new("Hello")
+                            .key("strike")
+                            .position(Position::absolute(10.logical_px(), 80.logical_px()))
+                            .font_size(20.logical_px())
+                            .color(Color::WHITE)
+                            .strikethrough(true),
+                    )
+                    .child(
+                        Text::new("Hello")
+                            .key("tracked")
+                            .position(Position::absolute(10.logical_px(), 115.logical_px()))
+                            .font_size(20.logical_px())
+                            .color(Color::WHITE)
+                            .letter_spacing(6.logical_px()),
+                    ),
+            );
+            s
+        }
+    }
+
+    let rt = HeadlessRuntime::<DecoApp>::new_with_renderer(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+        RendererPreference::Software,
+    )
+    .unwrap();
+    let tree = rt.surface_node_layout("p6-text").unwrap();
+    let find = |k: &'static str| {
+        let target = ElementKey::from_hashable(&k);
+        tree.iter().find(|n| n.key == Some(target)).unwrap().bounds
+    };
+    let plain_b = find("plain");
+    let tracked_b = find("tracked");
+    assert!(
+        tracked_b.width.0 > plain_b.width.0 + 15.0,
+        "letter_spacing(6) must measurably widen text: plain={:?}, tracked={:?}",
+        plain_b,
+        tracked_b
+    );
+
+    let buf = rt.rendered_buffer("p6-text").unwrap();
+    let count_lit = |y0: usize, y1: usize| -> usize {
+        let mut count = 0;
+        for y in y0..y1 {
+            for x in 10..120 {
+                let i = (y * 320 + x) * 4;
+                if buf[i] > 20 || buf[i + 1] > 20 || buf[i + 2] > 20 {
+                    count += 1;
+                }
+            }
+        }
+        count
+    };
+    let plain_ink = count_lit(10, 42);
+    let under_ink = count_lit(45, 77);
+    let strike_ink = count_lit(80, 112);
+    assert!(
+        under_ink > plain_ink,
+        "underline must add visible ink pixels: plain={plain_ink}, under={under_ink}"
+    );
+    assert!(
+        strike_ink > plain_ink,
+        "strikethrough must add visible ink pixels: plain={plain_ink}, strike={strike_ink}"
+    );
 }

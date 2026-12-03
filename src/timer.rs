@@ -164,14 +164,22 @@ impl<M: Clone + 'static> TimerScheduler<M> {
             }
         }
 
-        let mut i = 0;
-        while i < self.imperative.len() {
-            if now >= self.imperative[i].0 {
-                let (_, msg) = self.imperative.swap_remove(i);
-                due.push(msg);
-            } else {
-                i += 1;
+        if self.imperative.iter().any(|(dl, _)| now >= *dl) {
+            let mut due_imp: Vec<(Instant, M)> = Vec::new();
+            let orig = std::mem::take(&mut self.imperative);
+            let mut keep = Vec::new();
+            for (dl, msg) in orig {
+                if now >= dl {
+                    due_imp.push((dl, msg));
+                } else {
+                    keep.push((dl, msg));
+                }
             }
+            self.imperative = keep;
+            if due_imp.len() > 1 {
+                due_imp.sort_by_key(|(dl, _)| *dl);
+            }
+            due.extend(due_imp.into_iter().map(|(_, msg)| msg));
         }
         due
     }
@@ -221,5 +229,20 @@ mod tests {
             .expect("repeating timer stays scheduled");
         assert!(next > after_suspend);
         assert!(next <= after_suspend + Duration::from_millis(1));
+    }
+
+    #[test]
+    fn imperative_timers_fire_in_chronological_deadline_order() {
+        let mut sched = TimerScheduler::<u32>::new();
+        let t0 = Instant::now();
+        sched.push_imperative(t0 + Duration::from_millis(80), 1);
+        sched.push_imperative(t0 + Duration::from_millis(140), 2);
+        sched.push_imperative(t0 + Duration::from_millis(220), 3);
+        sched.push_imperative(t0 + Duration::from_millis(140), 4);
+        sched.push_imperative(t0 + Duration::from_millis(500), 5);
+
+        let due = sched.collect_due(t0 + Duration::from_millis(300));
+        assert_eq!(due, vec![1, 2, 4, 3]);
+        assert_eq!(sched.next_deadline(), Some(t0 + Duration::from_millis(500)));
     }
 }

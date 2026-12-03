@@ -1685,7 +1685,7 @@ fn cursor_shape_and_hidden_cursor_wire_protocol() {
                     .size((300.logical_px(), 100.logical_px()))
                     .cursor(CursorShape::Crosshair)
                     .child(
-                        Rect::new()
+                        Container::new()
                             .position(Position::Absolute {
                                 x: 100.logical_px(),
                                 y: 0.logical_px(),
@@ -1694,7 +1694,7 @@ fn cursor_shape_and_hidden_cursor_wire_protocol() {
                             .cursor(CursorShape::Pointer),
                     )
                     .child(
-                        Rect::new()
+                        Container::new()
                             .position(Position::Absolute {
                                 x: 200.logical_px(),
                                 y: 0.logical_px(),

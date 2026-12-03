@@ -41,14 +41,17 @@ pub(crate) struct NodeTickCtx<'a, M> {
     pub(crate) next_deadline: &'a mut Option<Instant>,
     pub(crate) emitted_messages: &'a mut Vec<M>,
     pub(crate) transitions_changed: &'a mut bool,
+    pub(crate) needs_layout: &'a mut bool,
     pub(crate) has_active_transitions: &'a mut bool,
 }
 
 /// Single-pass top-down animation ticker for sprite timelines and retained element transitions.
 ///
 /// Recomputes world transforms directly from `node.local_affine.then(&parent_affine)` whenever a
-/// node or any ancestor changes transform, avoiding `Affine2D::inverse()` singularities (such as
-/// animating out of `Transform::scale(0.0)`) and visiting each descendant exactly once.
+/// node or any ancestor changes transform or FLIP layout offset, avoiding `Affine2D::inverse()`
+/// singularities (such as animating out of `Transform::scale(0.0)`). Paint-only transitions
+/// (`opacity`, `transform`, `fill`, `corner_radius`, `border`, `shadow`, FLIP `layout`) never
+/// trigger layout; only active `transition_size` sets `ctx.needs_layout = true`.
 pub(crate) fn tick_node_animations<M: Clone>(
     node: &mut RetainedNode<M>,
     parent_affine: Affine2D,
@@ -102,8 +105,14 @@ pub(crate) fn tick_node_animations<M: Clone>(
     }
 
     let old_bounds = node.world_bounds;
+    let old_dirty = if node.visual.has_paint() {
+        Some(node.visual.dirty_bounds(old_bounds))
+    } else {
+        None
+    };
     let mut opacity_changed = false;
     let mut local_transform_changed = false;
+    let mut style_changed = false;
 
     if cfg!(feature = "animation")
         && let Some(tr) = node.transitions.as_mut()
@@ -122,14 +131,58 @@ pub(crate) fn tick_node_animations<M: Clone>(
             if let Some(tf) = tr.transform.as_mut()
                 && tf.advance(ctx.now)
             {
-                let t = tf.value();
-                node.local_transform = t;
-                node.local_affine = if t.is_identity() {
+                node.local_transform = tf.value();
+                local_transform_changed = true;
+            }
+
+            if let Some(lt) = tr.layout_offset.as_mut()
+                && lt.offset.advance(ctx.now)
+            {
+                local_transform_changed = true;
+            }
+
+            if local_transform_changed {
+                let eff = tr.apply_layout_offset(node.local_transform);
+                node.local_affine = if eff.is_identity() {
                     Affine2D::IDENTITY
                 } else {
-                    t.to_affine_around(t.pivot_point(node.bounds))
+                    eff.to_affine_around(eff.pivot_point(node.bounds))
                 };
-                local_transform_changed = true;
+            }
+
+            if let RetainedVisual::Box(ref mut box_style) = node.visual {
+                if let Some(ft) = tr.fill.as_mut()
+                    && ft.advance(ctx.now)
+                {
+                    box_style.fill = ft.value().clone();
+                    style_changed = true;
+                }
+                if let Some(rt) = tr.corner_radius.as_mut()
+                    && rt.advance(ctx.now)
+                {
+                    box_style.corner_radius = *rt.value();
+                    style_changed = true;
+                }
+                if let Some(bt) = tr.border.as_mut()
+                    && bt.advance(ctx.now)
+                {
+                    box_style.border = bt.value().clone();
+                    style_changed = true;
+                }
+                if let Some(st) = tr.shadow.as_mut()
+                    && st.advance(ctx.now)
+                {
+                    box_style.shadows = st.value().clone();
+                    style_changed = true;
+                }
+            }
+
+            if let Some(sz_tr) = tr.size.as_mut()
+                && sz_tr.initialized
+                && sz_tr.motion.advance(ctx.now)
+            {
+                *ctx.needs_layout = true;
+                *ctx.transitions_changed = true;
             }
         }
 
@@ -146,19 +199,20 @@ pub(crate) fn tick_node_animations<M: Clone>(
     }
 
     let eff_opacity_changed = opacity_changed || parent_opacity_changed;
-    if eff_opacity_changed || affine_changed {
+    if eff_opacity_changed || affine_changed || style_changed {
         *ctx.transitions_changed = true;
-        if !matches!(node.visual, RetainedVisual::Container) {
-            let old_dirty = node.visual.dirty_bounds(old_bounds);
+        if let Some(prev_dirty) = old_dirty {
+            ctx.dirty_rects.push(prev_dirty);
+        }
+        if node.visual.has_paint() {
             let new_dirty = node.visual.dirty_bounds(node.world_bounds);
-            ctx.dirty_rects.push(old_dirty);
-            if new_dirty != old_dirty {
+            if old_dirty != Some(new_dirty) {
                 ctx.dirty_rects.push(new_dirty);
             }
         }
     }
 
-    let child_clip = if matches!(node.visual, RetainedVisual::Clip { .. }) {
+    let child_clip = if node.visual.is_clip() {
         match parent_clip {
             Some(prev_c) => prev_c.intersect(node.world_bounds),
             None => Some(node.world_bounds),
@@ -220,8 +274,7 @@ mod tests {
     use crate::asset::{AssetId, ImageAsset};
     use crate::geometry::Affine2D;
     use crate::image::ImageFilter;
-    use crate::input::AccessibleProps;
-    use crate::input::{EventHandlers, NodeId};
+    use crate::input::NodeId;
     use crate::sprite::{FpsExt, Frames, PlaybackMode, SpriteSheet, SpriteTimeline};
     use crate::text::SharedStr;
 
@@ -257,6 +310,12 @@ mod tests {
             },
             key: None,
             kind_tag: 3,
+            diff_flags: 0,
+            layout_props: crate::input::LayoutProps::default(),
+            container_layout: crate::geometry::Layout::Stack,
+            container_padding: crate::geometry::Edges::ZERO,
+            focus_trap: false,
+            layout_cache: crate::render::retained::NodeLayoutCache::default(),
             bounds: Bounds::ZERO,
             world_bounds: Bounds::ZERO,
             local_transform: crate::geometry::Transform::identity(),
@@ -266,10 +325,9 @@ mod tests {
             z_index: 0,
             visible: true,
             input_enabled: false,
-            is_flow_auto: true,
             opacity: 1.0,
             cursor: None,
-            handlers: EventHandlers::default(),
+            cold: None,
             visual: RetainedVisual::Sprite {
                 sheet,
                 asset_revision: 1,
@@ -280,7 +338,6 @@ mod tests {
                 resolved_frame: adv.frame,
                 filter: ImageFilter::Nearest,
             },
-            a11y: AccessibleProps::default(),
             sprite_timeline: Some(tl),
             on_animation_end: None,
             transitions: None,

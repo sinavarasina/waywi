@@ -103,19 +103,20 @@ fn map_explicit_role(role: AccessibleRole) -> Role {
 }
 
 fn infer_node_role<M>(node: &RetainedNode<M>) -> Role {
-    if let Some(explicit) = node.a11y.role {
+    if let Some(explicit) = node.a11y().and_then(|a| a.role) {
         return map_explicit_role(explicit);
     }
-    if node.handlers.on_click.is_some() || node.handlers.on_pointer_down.is_some() {
+    if node
+        .handlers()
+        .is_some_and(|h| h.on_click.is_some() || h.on_pointer_down.is_some())
+    {
         return Role::Button;
     }
     match node.visual {
         RetainedVisual::Text { .. } => Role::Label,
         RetainedVisual::Image { .. } | RetainedVisual::Sprite { .. } => Role::Image,
         RetainedVisual::Canvas { .. } => Role::Canvas,
-        RetainedVisual::Rect { .. } | RetainedVisual::Container | RetainedVisual::Clip { .. } => {
-            Role::GenericContainer
-        }
+        RetainedVisual::Box(_) => Role::GenericContainer,
     }
 }
 
@@ -124,7 +125,7 @@ fn push_retained_node<M>(
     out: &mut Vec<(AkNodeId, Node)>,
     live_ids: &mut HashSet<AkNodeId>,
 ) -> Option<AkNodeId> {
-    if !node.visible || node.a11y.hidden {
+    if !node.visible || node.is_ghost() || node.a11y().is_some_and(|a| a.hidden) {
         return None;
     }
 
@@ -132,7 +133,7 @@ fn push_retained_node<M>(
     live_ids.insert(ak_id);
 
     let mut ak_node = Node::new(infer_node_role(node));
-    if let Some(ref label) = node.a11y.label {
+    if let Some(label) = node.a11y().and_then(|a| a.label.as_ref()) {
         ak_node.set_label(label.as_str());
     } else if let RetainedVisual::Text { ref content, .. } = node.visual
         && !content.is_empty()
@@ -140,10 +141,10 @@ fn push_retained_node<M>(
         ak_node.set_label(content.as_str());
     }
 
-    if let Some(ref desc) = node.a11y.description {
+    if let Some(desc) = node.a11y().and_then(|a| a.description.as_ref()) {
         ak_node.set_description(desc.as_str());
     }
-    if let Some(ref val) = node.a11y.value {
+    if let Some(val) = node.a11y().and_then(|a| a.value.as_ref()) {
         ak_node.set_value(val.as_str());
     }
 
@@ -158,20 +159,23 @@ fn push_retained_node<M>(
     }
 
     let clickable = node.input_enabled
-        && (node.handlers.on_click.is_some() || node.handlers.on_pointer_down.is_some());
+        && node
+            .handlers()
+            .is_some_and(|h| h.on_click.is_some() || h.on_pointer_down.is_some());
     if clickable {
         ak_node.add_action(Action::Click);
         ak_node.add_action(Action::Focus);
     } else if node.input_enabled
-        && matches!(
-            node.a11y.role,
-            Some(
-                AccessibleRole::Button
-                    | AccessibleRole::Switch
-                    | AccessibleRole::CheckBox
-                    | AccessibleRole::Slider
-            )
-        )
+        && (node.cold.as_deref().is_some_and(|c| c.focusable)
+            || matches!(
+                node.a11y().and_then(|a| a.role),
+                Some(
+                    AccessibleRole::Button
+                        | AccessibleRole::Switch
+                        | AccessibleRole::CheckBox
+                        | AccessibleRole::Slider
+                )
+            ))
     {
         ak_node.add_action(Action::Focus);
     }
@@ -208,6 +212,7 @@ pub(crate) fn build_tree_update<M: 'static>(
 
     let mut root_children = Vec::with_capacity(sorted_keys.len());
     let mut focused_surface_ak_id = None;
+    let mut runtime_focused_ak_id = None;
 
     for rk in sorted_keys {
         let Some(surf) = surfaces.get(&rk) else {
@@ -254,6 +259,15 @@ pub(crate) fn build_tree_update<M: 'static>(
                 surf_children.push(cid);
             }
         }
+        if let Some(fid) = surf.focused_node
+            && (focused_surface == Some(rk)
+                || (focused_surface.is_none() && runtime_focused_ak_id.is_none()))
+        {
+            let ak_fid = element_to_accesskit_id(fid);
+            if live_ids.contains(&ak_fid) {
+                runtime_focused_ak_id = Some(ak_fid);
+            }
+        }
         if !surf_children.is_empty() {
             s_node.set_children(surf_children);
         }
@@ -277,8 +291,8 @@ pub(crate) fn build_tree_update<M: 'static>(
         state.focused_node = None;
     }
 
-    let focus = state
-        .focused_node
+    let focus = runtime_focused_ak_id
+        .or(state.focused_node)
         .or(focused_surface_ak_id)
         .unwrap_or(ROOT_NODE_ID);
 
@@ -296,7 +310,7 @@ pub(crate) fn build_tree_update<M: 'static>(
 
 fn find_visible_node<M>(nodes: &[RetainedNode<M>], target: NodeId) -> Option<&RetainedNode<M>> {
     for node in nodes {
-        if !node.visible || node.a11y.hidden {
+        if !node.visible || node.a11y().is_some_and(|a| a.hidden) {
             continue;
         }
         if node.node_id == target {
@@ -345,11 +359,14 @@ pub(crate) fn apply_accessibility_action<M: Clone + 'static>(
                     if !node.input_enabled {
                         return false;
                     }
-                    if let Some(ref on_click) = node.handlers.on_click {
+                    let Some(handlers) = node.handlers() else {
+                        return false;
+                    };
+                    if let Some(ref on_click) = handlers.on_click {
                         inbox.push_back(on_click.clone());
                         return true;
                     }
-                    if let Some(ref on_down) = node.handlers.on_pointer_down {
+                    if let Some(ref on_down) = handlers.on_pointer_down {
                         let cx = node.world_bounds.x.0 + node.world_bounds.width.0 * 0.5;
                         let cy = node.world_bounds.y.0 + node.world_bounds.height.0 * 0.5;
                         let lx = node.bounds.width.0 * 0.5;
@@ -430,6 +447,12 @@ mod tests {
             node_id: btn_id,
             key: None,
             kind_tag: 0,
+            diff_flags: 0,
+            layout_props: crate::input::LayoutProps::default(),
+            container_layout: crate::geometry::Layout::Stack,
+            container_padding: Edges::ZERO,
+            focus_trap: false,
+            layout_cache: crate::render::retained::NodeLayoutCache::default(),
             bounds: Bounds::new(
                 LogicalPx(10.0),
                 LogicalPx(4.0),
@@ -449,10 +472,19 @@ mod tests {
             z_index: 0,
             visible: true,
             input_enabled: true,
-            is_flow_auto: true,
             opacity: 1.0,
             cursor: None,
-            handlers: btn_handlers,
+            cold: Some(Box::new(crate::input::ColdProps {
+                handlers: btn_handlers,
+                a11y: AccessibleProps {
+                    role: Some(AccessibleRole::Button),
+                    label: Some(SharedStr::from_static("Launcher")),
+                    description: Some(SharedStr::from_static("Open app drawer")),
+                    value: None,
+                    hidden: false,
+                },
+                ..Default::default()
+            })),
             visual: RetainedVisual::Text {
                 content: SharedStr::from_static("Launch"),
                 spans: None,
@@ -465,13 +497,9 @@ mod tests {
                 bounds_mode: crate::text::TextBoundsMode::Typographic,
                 overflow: crate::text::TextOverflow::Clip,
                 max_lines: None,
-            },
-            a11y: AccessibleProps {
-                role: Some(AccessibleRole::Button),
-                label: Some(SharedStr::from_static("Launcher")),
-                description: Some(SharedStr::from_static("Open app drawer")),
-                value: None,
-                hidden: false,
+                underline: false,
+                strikethrough: false,
+                letter_spacing: LogicalPx::ZERO,
             },
             sprite_timeline: None,
             transitions: None,
@@ -513,6 +541,8 @@ mod tests {
             hit_nodes: Vec::new(),
             has_custom_cursors: false,
             hovered_node: None,
+            focused_node: None,
+            focused_key: None,
             on_close: None,
             on_key: None,
             on_ime: None,

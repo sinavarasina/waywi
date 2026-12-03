@@ -37,14 +37,14 @@ fn dispatch_pointer_leave<M: Clone + 'static>(rt: &mut LoopRuntime<M>, key: Reta
 }
 
 fn dispatch_pointer_button<M: Clone + 'static>(
-    rt: &LoopRuntime<M>,
+    rt: &mut LoopRuntime<M>,
     key: RetainedSurfaceKey,
     pos: Point,
     button: MouseButton,
     pressed: bool,
     modifiers: Modifiers,
 ) {
-    let Some(surf) = rt.core.reconciler.surfaces.get(&key) else {
+    let Some(surf) = rt.core.reconciler.surfaces.get_mut(&key) else {
         return;
     };
     let dispatch = if pressed {
@@ -52,6 +52,10 @@ fn dispatch_pointer_button<M: Clone + 'static>(
     } else {
         surf.dispatch_pointer_up_at(pos, button, modifiers)
     };
+    #[cfg(feature = "accessibility")]
+    if dispatch.focus_changed {
+        rt.a11y_dirty = true;
+    }
     rt.core
         .dispatch_pointer_result(dispatch, &mut rt.inbox.borrow_mut().messages);
 }
@@ -69,25 +73,32 @@ fn dispatch_scroll<M: Clone + 'static>(
 }
 
 fn dispatch_keyboard_key<M: Clone + 'static>(
-    rt: &LoopRuntime<M>,
+    rt: &mut LoopRuntime<M>,
     key: RetainedSurfaceKey,
     repeat: bool,
     logical_key: Key,
     modifiers: Modifiers,
     text: Option<String>,
 ) {
-    if let Some(surf) = rt.core.reconciler.surfaces.get(&key)
-        && let Some(ref on_key) = surf.on_key
-    {
-        let kev = KeyEvent {
-            key: logical_key,
-            modifiers,
-            repeat,
-            utf8: text.map(Into::into),
-        };
-        if let Some(msg) = on_key.call(kev) {
-            push_message(&rt.inbox, msg);
-        }
+    let Some(surf) = rt.core.reconciler.surfaces.get_mut(&key) else {
+        return;
+    };
+    let kev = KeyEvent {
+        key: logical_key,
+        modifiers,
+        repeat,
+        utf8: text.map(Into::into),
+    };
+    let mut out = Vec::new();
+    let (_, focus_changed) = surf.dispatch_key(kev, &mut out);
+    #[cfg(feature = "accessibility")]
+    if focus_changed {
+        rt.a11y_dirty = true;
+    }
+    #[cfg(not(feature = "accessibility"))]
+    let _ = focus_changed;
+    if !out.is_empty() {
+        rt.inbox.borrow_mut().messages.extend(out);
     }
 }
 
@@ -154,6 +165,8 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
                 let (dirty_surfs, _, anim_msgs) = rt.core.reconciler.tick_animations_scoped(
                     crate::reconcile::AnimationTickScope::SurfaceVSync(key),
                     now,
+                    &mut rt.core.renderer,
+                    &rt.core.assets,
                 );
                 if !anim_msgs.is_empty() {
                     rt.inbox.borrow_mut().messages.extend(anim_msgs);

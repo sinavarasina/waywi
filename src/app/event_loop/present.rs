@@ -123,13 +123,14 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
     rt: &mut LoopRuntime<A::Message>,
     wl: &mut WaylandState,
     state: &A::State,
-) -> Result<()> {
+    sync_subscriptions: bool,
+) -> Result<Vec<A::Message>> {
     rt.needs_view_sync = false;
     let now_sync = Instant::now();
 
     let report = {
         let _arena_guard = rt.core.arena.enter_scope();
-        {
+        if sync_subscriptions {
             let subs = A::subscriptions(state);
             let mut flat = Vec::new();
             flatten_specs(&subs, &mut flat);
@@ -311,7 +312,9 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
             .sync(&rt.core.reconciler.surfaces, wl.focused_keyboard_surface);
     }
 
-    Ok(())
+    let mut feedback = report.layout_events;
+    feedback.extend(report.focus_events);
+    Ok(feedback)
 }
 
 /// Phase 5: render and commit all configured dirty Wayland surfaces.

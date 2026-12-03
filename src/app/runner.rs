@@ -43,6 +43,7 @@ pub struct App {
     pub(crate) control_socket_override: Option<PathBuf>,
     pub(crate) renderer_preference: crate::render::RendererPreference,
     pub(crate) memory_config: MemoryConfig,
+    pub(crate) motion_preference: crate::animation::MotionPreference,
 }
 
 impl App {
@@ -67,6 +68,16 @@ impl App {
     #[must_use]
     pub fn memory(mut self, config: MemoryConfig) -> Self {
         self.memory_config = config;
+        self
+    }
+
+    /// Configures whether retained element transitions animate smoothly
+    /// ([`MotionPreference::Full`](crate::animation::MotionPreference::Full)) or snap immediately
+    /// to their target values
+    /// ([`MotionPreference::Reduced`](crate::animation::MotionPreference::Reduced)).
+    #[must_use]
+    pub fn motion(mut self, preference: crate::animation::MotionPreference) -> Self {
+        self.motion_preference = preference;
         self
     }
 

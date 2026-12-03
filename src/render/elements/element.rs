@@ -1,14 +1,13 @@
-use crate::arena::{FrameSharedFn, FrameVec};
+use crate::arena::FrameSharedFn;
 use crate::image::Image;
 use crate::input::{CommonProps, ElementKey, IntoElementKey};
 use crate::render::canvas::Canvas;
-use crate::render::elements::containers::{Clip, Column, Group, Row};
-use crate::render::elements::rect::Rect;
+use crate::render::elements::container::Container;
 use crate::render::memo::begin_memo_check;
 use crate::sprite::Sprite;
 use crate::text::Text;
 
-/// Unified element tree node.
+/// Unified element tree node (6 compact variants: 4 leaf types + `Container` + `MemoHit`).
 #[must_use]
 #[derive(Clone)]
 pub struct Element<M = ()> {
@@ -20,12 +19,8 @@ pub(crate) enum ElementKind<M> {
     Text(Text<M>),
     Image(Image<M>),
     Sprite(Sprite<M>),
-    Rect(Rect<M>),
     Canvas(Canvas<M>),
-    Group(Group<M>),
-    Row(Row<M>),
-    Column(Column<M>),
-    Clip(Clip<M>),
+    Container(Container<M>),
     /// $O(1)$ memoization hit emitted by `Element::memo`; skips subtree evaluation and diffing.
     MemoHit {
         key: ElementKey,
@@ -68,102 +63,26 @@ impl<M: 'static> Element<M> {
 
     pub(crate) fn map_with<N: 'static>(self, mapper: &FrameSharedFn<M, N>) -> Element<N> {
         let kind = match self.kind {
-            ElementKind::Text(t) => ElementKind::Text(Text {
-                common: t.common.map_with(mapper),
-                content: t.content,
-                spans: t.spans,
-                font_size: t.font_size,
-                line_height_multiplier: t.line_height_multiplier,
-                color: t.color,
-                font: t.font,
-                align: t.align,
-                bounds_mode: t.bounds_mode,
-                overflow: t.overflow,
-                max_lines: t.max_lines,
-            }),
-            ElementKind::Image(img) => ElementKind::Image(Image {
-                common: img.common.map_with(mapper),
-                asset: img.asset,
-                fit: img.fit,
-                filter: img.filter,
-                source_rect: img.source_rect,
-                flip_x: img.flip_x,
-                flip_y: img.flip_y,
-            }),
-            ElementKind::Sprite(sp) => ElementKind::Sprite(Sprite {
-                common: sp.common.map_with(mapper),
-                sheet: sp.sheet,
-                mode: sp.mode,
-                playback_override: sp.playback_override,
-                filter: sp.filter,
-                flip_x: sp.flip_x,
-                flip_y: sp.flip_y,
-                on_animation_end: sp.on_animation_end.map(|m| mapper.call(m)),
-            }),
-            ElementKind::Rect(r) => ElementKind::Rect(Rect {
-                common: r.common.map_with(mapper),
-                fill: r.fill,
-                corner_radius: r.corner_radius,
-                border: r.border,
-                shadow: r.shadow,
-            }),
-            ElementKind::Canvas(c) => ElementKind::Canvas(Canvas {
-                common: c.common.map_with(mapper),
-                cache_key: c.cache_key,
-                draw: c.draw,
-            }),
-            ElementKind::Group(g) => {
-                let mut children = FrameVec::with_capacity(g.children.len());
-                for ch in g.children {
-                    children.push(ch.map_with(mapper));
-                }
-                ElementKind::Group(Group {
-                    common: g.common.map_with(mapper),
-                    children,
-                })
-            }
-            ElementKind::Row(r) => {
-                let mut children = FrameVec::with_capacity(r.children.len());
-                for ch in r.children {
-                    children.push(ch.map_with(mapper));
-                }
-                ElementKind::Row(Row {
-                    common: r.common.map_with(mapper),
-                    gap: r.gap,
-                    align: r.align,
-                    justify: r.justify,
-                    padding: r.padding,
-                    children,
-                })
-            }
-            ElementKind::Column(c) => {
-                let mut children = FrameVec::with_capacity(c.children.len());
-                for ch in c.children {
-                    children.push(ch.map_with(mapper));
-                }
-                ElementKind::Column(Column {
-                    common: c.common.map_with(mapper),
-                    gap: c.gap,
-                    align: c.align,
-                    justify: c.justify,
-                    padding: c.padding,
-                    children,
-                })
-            }
-            ElementKind::Clip(c) => {
-                let mut children = FrameVec::with_capacity(c.child.len());
-                for ch in c.child {
-                    children.push(ch.map_with(mapper));
-                }
-                ElementKind::Clip(Clip {
-                    common: c.common.map_with(mapper),
-                    corner_radius: c.corner_radius,
-                    child: children,
-                })
-            }
+            ElementKind::Text(t) => ElementKind::Text(t.map_with(mapper)),
+            ElementKind::Image(img) => ElementKind::Image(img.map_with(mapper)),
+            ElementKind::Sprite(sp) => ElementKind::Sprite(sp.map_with(mapper)),
+            ElementKind::Canvas(c) => ElementKind::Canvas(c.map_with(mapper)),
+            ElementKind::Container(c) => ElementKind::Container(c.map_with(mapper)),
             ElementKind::MemoHit { key } => ElementKind::MemoHit { key },
         };
         Element { kind }
+    }
+
+    #[inline]
+    pub(crate) fn kind_tag(&self) -> u8 {
+        match &self.kind {
+            ElementKind::Text(_) => 1,
+            ElementKind::Image(_) => 2,
+            ElementKind::Sprite(_) => 3,
+            ElementKind::Canvas(_) => 4,
+            ElementKind::Container(_) => 5,
+            ElementKind::MemoHit { .. } => 6,
+        }
     }
 
     pub(crate) fn common(&self) -> Option<&CommonProps<M>> {
@@ -171,12 +90,8 @@ impl<M: 'static> Element<M> {
             ElementKind::Text(t) => Some(&t.common),
             ElementKind::Image(i) => Some(&i.common),
             ElementKind::Sprite(s) => Some(&s.common),
-            ElementKind::Rect(r) => Some(&r.common),
             ElementKind::Canvas(c) => Some(&c.common),
-            ElementKind::Group(g) => Some(&g.common),
-            ElementKind::Row(r) => Some(&r.common),
-            ElementKind::Column(c) => Some(&c.common),
-            ElementKind::Clip(c) => Some(&c.common),
+            ElementKind::Container(c) => Some(&c.common),
             ElementKind::MemoHit { .. } => None,
         }
     }
@@ -186,12 +101,8 @@ impl<M: 'static> Element<M> {
             ElementKind::Text(t) => Some(&mut t.common),
             ElementKind::Image(i) => Some(&mut i.common),
             ElementKind::Sprite(s) => Some(&mut s.common),
-            ElementKind::Rect(r) => Some(&mut r.common),
             ElementKind::Canvas(c) => Some(&mut c.common),
-            ElementKind::Group(g) => Some(&mut g.common),
-            ElementKind::Row(r) => Some(&mut r.common),
-            ElementKind::Column(c) => Some(&mut c.common),
-            ElementKind::Clip(c) => Some(&mut c.common),
+            ElementKind::Container(c) => Some(&mut c.common),
             ElementKind::MemoHit { .. } => None,
         }
     }
@@ -221,14 +132,6 @@ impl<M: 'static> From<Sprite<M>> for Element<M> {
     }
 }
 
-impl<M: 'static> From<Rect<M>> for Element<M> {
-    fn from(value: Rect<M>) -> Self {
-        Self {
-            kind: ElementKind::Rect(value),
-        }
-    }
-}
-
 impl<M: 'static> From<Canvas<M>> for Element<M> {
     fn from(value: Canvas<M>) -> Self {
         Self {
@@ -237,34 +140,10 @@ impl<M: 'static> From<Canvas<M>> for Element<M> {
     }
 }
 
-impl<M: 'static> From<Group<M>> for Element<M> {
-    fn from(value: Group<M>) -> Self {
+impl<M: 'static> From<Container<M>> for Element<M> {
+    fn from(value: Container<M>) -> Self {
         Self {
-            kind: ElementKind::Group(value),
-        }
-    }
-}
-
-impl<M: 'static> From<Row<M>> for Element<M> {
-    fn from(value: Row<M>) -> Self {
-        Self {
-            kind: ElementKind::Row(value),
-        }
-    }
-}
-
-impl<M: 'static> From<Column<M>> for Element<M> {
-    fn from(value: Column<M>) -> Self {
-        Self {
-            kind: ElementKind::Column(value),
-        }
-    }
-}
-
-impl<M: 'static> From<Clip<M>> for Element<M> {
-    fn from(value: Clip<M>) -> Self {
-        Self {
-            kind: ElementKind::Clip(value),
+            kind: ElementKind::Container(value),
         }
     }
 }

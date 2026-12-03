@@ -1,357 +1,582 @@
-use crate::animation::TransitionSpec;
+//! Regrouped element properties (`LayoutProps`, `PaintProps`, boxed `ColdProps`) and the
+//! [`ElementProps`] builder trait shared by all visual elements.
+
+use crate::animation::{ExitLayout, PresenceTransition, TransitionSpec};
 use crate::arena::FrameSharedFn;
-use crate::geometry::{ElementAnchor, LogicalPx, Position, Size, Transform};
+use crate::geometry::{
+    Bounds, Edges, ElementAnchor, LogicalPx, LogicalSize, Position, Size, Transform,
+};
+use crate::text::SharedStr;
 
-use super::a11y::AccessibleProps;
+use super::a11y::{AccessibleProps, AccessibleRole};
 use super::cursor::CursorShape;
-use super::events::EventHandlers;
-use super::keys::ElementKey;
+use super::events::{EventHandlers, GestureEvent, PointerEvent, ScrollEvent, TouchEvent};
+use super::keys::{ElementKey, IntoElementKey, KeyEvent};
+use super::tablet::TabletEvent;
 
-/// Shared layout and interaction fields on visual elements.
-#[derive(Clone)]
-pub(crate) struct CommonProps<M> {
-    pub(crate) key: Option<ElementKey>,
+/// Layout-affecting properties stored inline on every element (`Copy`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct LayoutProps {
     pub(crate) position: Position,
     pub(crate) size: Size,
+    pub(crate) margin: Edges,
     pub(crate) min_width: Option<LogicalPx>,
     pub(crate) max_width: Option<LogicalPx>,
     pub(crate) min_height: Option<LogicalPx>,
     pub(crate) max_height: Option<LogicalPx>,
     pub(crate) flex: f32,
+    pub(crate) aspect_ratio: Option<f32>,
     pub(crate) anchor: ElementAnchor,
+    pub(crate) col_span: u16,
+    pub(crate) row_span: u16,
+}
+
+impl Default for LayoutProps {
+    fn default() -> Self {
+        Self {
+            position: Position::Auto,
+            size: Size::auto(),
+            margin: Edges::ZERO,
+            min_width: None,
+            max_width: None,
+            min_height: None,
+            max_height: None,
+            flex: 0.0,
+            aspect_ratio: None,
+            anchor: ElementAnchor::TopLeft,
+            col_span: 1,
+            row_span: 1,
+        }
+    }
+}
+
+/// Hot paint/visibility properties stored inline on every element (`Copy`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PaintProps {
     pub(crate) visible: bool,
     pub(crate) opacity: f32,
     pub(crate) transform: Transform,
-    pub(crate) opacity_transition: Option<TransitionSpec>,
-    pub(crate) transform_transition: Option<TransitionSpec>,
     pub(crate) z_index: i32,
-    pub(crate) input_enabled: bool,
-    pub(crate) cursor: Option<CursorShape>,
+}
+
+impl Default for PaintProps {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            opacity: 1.0,
+            transform: Transform::identity(),
+            z_index: 0,
+        }
+    }
+}
+
+/// Opt-in declarative transition specs stored inside boxed [`ColdProps`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct ElementTransitions {
+    pub(crate) opacity: Option<TransitionSpec>,
+    pub(crate) transform: Option<TransitionSpec>,
+    pub(crate) fill: Option<TransitionSpec>,
+    pub(crate) corner_radius: Option<TransitionSpec>,
+    pub(crate) border: Option<TransitionSpec>,
+    pub(crate) shadow: Option<TransitionSpec>,
+    pub(crate) layout: Option<TransitionSpec>,
+    pub(crate) size: Option<TransitionSpec>,
+    pub(crate) enter: Option<PresenceTransition>,
+    pub(crate) exit: Option<(PresenceTransition, ExitLayout)>,
+}
+
+impl ElementTransitions {
+    #[inline]
+    pub(crate) fn any(&self) -> bool {
+        self.opacity.is_some()
+            || self.transform.is_some()
+            || self.fill.is_some()
+            || self.corner_radius.is_some()
+            || self.border.is_some()
+            || self.shadow.is_some()
+            || self.layout.is_some()
+            || self.size.is_some()
+            || self.enter.is_some()
+            || self.exit.is_some()
+    }
+}
+
+/// Cold interaction, accessibility, focus, layout-callback, and transition metadata allocated
+/// lazily only on elements that actually use them.
+#[derive(Clone)]
+pub(crate) struct ColdProps<M> {
     pub(crate) handlers: EventHandlers<M>,
     pub(crate) a11y: AccessibleProps,
+    pub(crate) transitions: ElementTransitions,
+    pub(crate) on_layout: Option<FrameSharedFn<Bounds, Option<M>>>,
+    pub(crate) last_emitted_layout: Option<Bounds>,
+    pub(crate) focusable: bool,
+    pub(crate) focus_order: Option<i32>,
+    pub(crate) on_focus: Option<M>,
+    pub(crate) on_blur: Option<M>,
+    pub(crate) on_key: Option<FrameSharedFn<KeyEvent, Option<M>>>,
+}
+
+impl<M> Default for ColdProps<M> {
+    fn default() -> Self {
+        Self {
+            handlers: EventHandlers::default(),
+            a11y: AccessibleProps::default(),
+            transitions: ElementTransitions::default(),
+            on_layout: None,
+            last_emitted_layout: None,
+            focusable: false,
+            focus_order: None,
+            on_focus: None,
+            on_blur: None,
+            on_key: None,
+        }
+    }
+}
+
+impl<M: 'static> ColdProps<M> {
+    fn map_with<N: 'static>(self, mapper: &FrameSharedFn<M, N>) -> ColdProps<N> {
+        let on_layout = self.on_layout.map(|cb| {
+            let m = mapper.clone();
+            FrameSharedFn::new(move |b: Bounds| cb.call(b).map(|msg| m.call(msg)))
+        });
+        let on_key = self.on_key.map(|cb| {
+            let m = mapper.clone();
+            FrameSharedFn::new(move |ev: KeyEvent| cb.call(ev).map(|msg| m.call(msg)))
+        });
+        ColdProps {
+            handlers: self.handlers.map(mapper),
+            a11y: self.a11y,
+            transitions: self.transitions,
+            on_layout,
+            last_emitted_layout: self.last_emitted_layout,
+            focusable: self.focusable,
+            focus_order: self.focus_order,
+            on_focus: self.on_focus.map(|msg| mapper.call(msg)),
+            on_blur: self.on_blur.map(|msg| mapper.call(msg)),
+            on_key,
+        }
+    }
+}
+
+/// Shared layout, paint, and lazily-boxed cold properties on every visual element.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct CommonProps<M> {
+    pub(crate) key: Option<ElementKey>,
+    pub(crate) layout: LayoutProps,
+    pub(crate) paint: PaintProps,
+    pub(crate) input_enabled: bool,
+    pub(crate) cursor: Option<CursorShape>,
+    pub(crate) cold: Option<Box<ColdProps<M>>>,
 }
 
 impl<M> Default for CommonProps<M> {
     fn default() -> Self {
         Self {
             key: None,
-            position: Position::Auto,
-            size: Size::auto(),
-            min_width: None,
-            max_width: None,
-            min_height: None,
-            max_height: None,
-            flex: 0.0,
-            anchor: ElementAnchor::TopLeft,
-            visible: true,
-            opacity: 1.0,
-            transform: Transform::identity(),
-            opacity_transition: None,
-            transform_transition: None,
-            z_index: 0,
+            layout: LayoutProps::default(),
+            paint: PaintProps::default(),
             input_enabled: true,
             cursor: None,
-            handlers: EventHandlers::default(),
-            a11y: AccessibleProps::default(),
+            cold: None,
         }
+    }
+}
+
+impl<M> CommonProps<M> {
+    #[inline]
+    pub(crate) fn cold_mut(&mut self) -> &mut ColdProps<M> {
+        self.cold
+            .get_or_insert_with(|| Box::new(ColdProps::default()))
+    }
+
+    #[inline]
+    pub(crate) fn transitions(&self) -> ElementTransitions {
+        self.cold
+            .as_ref()
+            .map_or_else(ElementTransitions::default, |c| c.transitions)
     }
 }
 
 impl<M: 'static> CommonProps<M> {
-    pub(crate) fn map<N: 'static, F>(self, f: F) -> CommonProps<N>
-    where
-        F: Fn(M) -> N + 'static,
-    {
-        let mapper = FrameSharedFn::new(f);
-        self.map_with(&mapper)
-    }
-
     pub(crate) fn map_with<N: 'static>(self, mapper: &FrameSharedFn<M, N>) -> CommonProps<N> {
         CommonProps {
             key: self.key,
-            position: self.position,
-            size: self.size,
-            min_width: self.min_width,
-            max_width: self.max_width,
-            min_height: self.min_height,
-            max_height: self.max_height,
-            flex: self.flex,
-            anchor: self.anchor,
-            visible: self.visible,
-            opacity: self.opacity,
-            transform: self.transform,
-            opacity_transition: self.opacity_transition,
-            transform_transition: self.transform_transition,
-            z_index: self.z_index,
+            layout: self.layout,
+            paint: self.paint,
             input_enabled: self.input_enabled,
             cursor: self.cursor,
-            handlers: self.handlers.map(mapper),
-            a11y: self.a11y,
+            cold: self.cold.map(|c| Box::new(c.map_with(mapper))),
         }
     }
 }
 
-macro_rules! impl_pointer_builders {
-    () => {
-        pub fn on_pointer_down<F>(mut self, handler: F) -> Self
-        where
-            F: Fn($crate::input::PointerEvent) -> Option<M> + 'static,
-        {
-            self.common.handlers.set_on_pointer_down(handler);
-            self
-        }
-
-        pub fn on_pointer_up<F>(mut self, handler: F) -> Self
-        where
-            F: Fn($crate::input::PointerEvent) -> Option<M> + 'static,
-        {
-            self.common.handlers.set_on_pointer_up(handler);
-            self
-        }
-
-        pub fn on_pointer_move<F>(mut self, handler: F) -> Self
-        where
-            F: Fn($crate::input::PointerEvent) -> Option<M> + 'static,
-        {
-            self.common.handlers.set_on_pointer_move(handler);
-            self
-        }
-    };
+/// Internal sealed accessor implemented by WayWi's built-in element types.
+#[doc(hidden)]
+pub trait SealedElement<M> {
+    #[doc(hidden)]
+    fn common_props_mut(&mut self) -> &mut CommonProps<M>;
 }
 
-macro_rules! impl_accessible_builders {
-    () => {
-        pub fn accessible_role(mut self, role: $crate::input::AccessibleRole) -> Self {
-            self.common.a11y.role = Some(role);
-            self
-        }
+/// Shared layout, paint, transition, input, focus, and accessibility builder methods implemented
+/// uniformly for every WayWi element (`Container`, `Text`, `Image`, `Sprite`, `Canvas`).
+pub trait ElementProps<M: 'static>: SealedElement<M> + Sized {
+    fn key<K: IntoElementKey>(mut self, key: K) -> Self {
+        self.common_props_mut().key = Some(key.into_element_key());
+        self
+    }
 
-        pub fn accessible_label(mut self, label: impl Into<$crate::text::SharedStr>) -> Self {
-            self.common.a11y.label = Some(label.into());
-            self
-        }
+    fn position(mut self, position: Position) -> Self {
+        self.common_props_mut().layout.position = position;
+        self
+    }
 
-        pub fn accessible_description(
-            mut self,
-            description: impl Into<$crate::text::SharedStr>,
-        ) -> Self {
-            self.common.a11y.description = Some(description.into());
-            self
-        }
+    fn size(mut self, size: impl Into<Size>) -> Self {
+        self.common_props_mut().layout.size = size.into();
+        self
+    }
 
-        pub fn accessible_value(mut self, value: impl Into<$crate::text::SharedStr>) -> Self {
-            self.common.a11y.value = Some(value.into());
-            self
-        }
+    /// Sets outer margin spacing around this element inside its parent layout.
+    fn margin(mut self, margin: impl Into<Edges>) -> Self {
+        self.common_props_mut().layout.margin = margin.into();
+        self
+    }
 
-        pub fn accessible_hidden(mut self, hidden: bool) -> Self {
-            self.common.a11y.hidden = hidden;
-            self
-        }
-    };
+    /// Sets the proportional flex weight along a flex parent's main axis (`0.0` = non-flexible).
+    fn flex(mut self, weight: f32) -> Self {
+        self.common_props_mut().layout.flex = if weight.is_finite() {
+            weight.max(0.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    /// Sets a preferred `width / height` aspect ratio applied when one dimension is `Length::Auto`.
+    fn aspect_ratio(mut self, ratio: f32) -> Self {
+        self.common_props_mut().layout.aspect_ratio =
+            (ratio.is_finite() && ratio > 0.0).then_some(ratio);
+        self
+    }
+
+    /// Sets grid column span (`>= 1`) when placed inside a grid container.
+    fn col_span(mut self, span: u16) -> Self {
+        self.common_props_mut().layout.col_span = span.max(1);
+        self
+    }
+
+    /// Sets grid row span (`>= 1`) when placed inside a grid container.
+    fn row_span(mut self, span: u16) -> Self {
+        self.common_props_mut().layout.row_span = span.max(1);
+        self
+    }
+
+    /// Sets a minimum width constraint in logical pixels.
+    fn min_width(mut self, width: LogicalPx) -> Self {
+        self.common_props_mut().layout.min_width = Some(width.max(LogicalPx::ZERO));
+        self
+    }
+
+    /// Sets a maximum width constraint in logical pixels.
+    fn max_width(mut self, width: LogicalPx) -> Self {
+        self.common_props_mut().layout.max_width = Some(width.max(LogicalPx::ZERO));
+        self
+    }
+
+    /// Sets a minimum height constraint in logical pixels.
+    fn min_height(mut self, height: LogicalPx) -> Self {
+        self.common_props_mut().layout.min_height = Some(height.max(LogicalPx::ZERO));
+        self
+    }
+
+    /// Sets a maximum height constraint in logical pixels.
+    fn max_height(mut self, height: LogicalPx) -> Self {
+        self.common_props_mut().layout.max_height = Some(height.max(LogicalPx::ZERO));
+        self
+    }
+
+    /// Sets minimum `(width, height)` constraints in logical pixels.
+    fn min_size(mut self, size: impl Into<LogicalSize>) -> Self {
+        let size = size.into();
+        let layout = &mut self.common_props_mut().layout;
+        layout.min_width = Some(size.width.max(LogicalPx::ZERO));
+        layout.min_height = Some(size.height.max(LogicalPx::ZERO));
+        self
+    }
+
+    /// Sets maximum `(width, height)` constraints in logical pixels.
+    fn max_size(mut self, size: impl Into<LogicalSize>) -> Self {
+        let size = size.into();
+        let layout = &mut self.common_props_mut().layout;
+        layout.max_width = Some(size.width.max(LogicalPx::ZERO));
+        layout.max_height = Some(size.height.max(LogicalPx::ZERO));
+        self
+    }
+
+    fn anchor(mut self, anchor: ElementAnchor) -> Self {
+        self.common_props_mut().layout.anchor = anchor;
+        self
+    }
+
+    fn visible(mut self, visible: bool) -> Self {
+        self.common_props_mut().paint.visible = visible;
+        self
+    }
+
+    fn opacity(mut self, opacity: f32) -> Self {
+        self.common_props_mut().paint.opacity = opacity.clamp(0.0, 1.0);
+        self
+    }
+
+    fn transform(mut self, transform: Transform) -> Self {
+        self.common_props_mut().paint.transform = transform;
+        self
+    }
+
+    /// Opt-in retained opacity transition evaluated on `wl_surface.frame` VSync without rebuilding
+    /// `view(state)`. Requires a stable `.key(...)`.
+    fn transition_opacity(mut self, spec: TransitionSpec) -> Self {
+        self.common_props_mut().cold_mut().transitions.opacity = Some(spec);
+        self
+    }
+
+    /// Opt-in retained transform transition evaluated on `wl_surface.frame` VSync without
+    /// rebuilding `view(state)`. Requires a stable `.key(...)`.
+    fn transition_transform(mut self, spec: TransitionSpec) -> Self {
+        self.common_props_mut().cold_mut().transitions.transform = Some(spec);
+        self
+    }
+
+    /// Opt-in retained position transition (FLIP visual offset, zero child relayout).
+    fn transition_layout(mut self, spec: TransitionSpec) -> Self {
+        self.common_props_mut().cold_mut().transitions.layout = Some(spec);
+        self
+    }
+
+    /// Opt-in retained layout-driven size transition (supports `Px`, `Percent`, `Fill`, and `Auto`).
+    fn transition_size(mut self, spec: TransitionSpec) -> Self {
+        self.common_props_mut().cold_mut().transitions.size = Some(spec);
+        self
+    }
+
+    fn z_index(mut self, z_index: i32) -> Self {
+        self.common_props_mut().paint.z_index = z_index;
+        self
+    }
+
+    fn input_enabled(mut self, enabled: bool) -> Self {
+        self.common_props_mut().input_enabled = enabled;
+        self
+    }
+
+    /// Requests a compositor cursor shape (`wp_cursor_shape_v1` or `CursorShape::Hidden`)
+    /// while the pointer hovers over this element.
+    fn cursor(mut self, shape: CursorShape) -> Self {
+        self.common_props_mut().cursor = Some(shape);
+        self
+    }
+
+    /// Registers a callback invoked only when this element's laid-out [`Bounds`] change.
+    fn on_layout<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(Bounds) -> Option<M> + 'static,
+    {
+        self.common_props_mut().cold_mut().on_layout = Some(FrameSharedFn::new(handler));
+        self
+    }
+
+    /// Marks whether this element participates in surface keyboard focus traversal (`Tab`).
+    fn focusable(mut self, focusable: bool) -> Self {
+        self.common_props_mut().cold_mut().focusable = focusable;
+        self
+    }
+
+    /// Sets an explicit focus traversal sort order (lower values visited first).
+    fn focus_order(mut self, order: i32) -> Self {
+        self.common_props_mut().cold_mut().focus_order = Some(order);
+        self
+    }
+
+    /// Emits `msg` when this element gains keyboard focus.
+    fn on_focus(mut self, msg: M) -> Self {
+        self.common_props_mut().cold_mut().on_focus = Some(msg);
+        self
+    }
+
+    /// Emits `msg` when this element loses keyboard focus.
+    fn on_blur(mut self, msg: M) -> Self {
+        self.common_props_mut().cold_mut().on_blur = Some(msg);
+        self
+    }
+
+    /// Handles keyboard events while this element has focus; returning `None` bubbles to surface.
+    fn on_key<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(KeyEvent) -> Option<M> + 'static,
+    {
+        self.common_props_mut().cold_mut().on_key = Some(FrameSharedFn::new(handler));
+        self
+    }
+
+    fn on_click(mut self, msg: M) -> Self {
+        self.common_props_mut().cold_mut().handlers.on_click = Some(msg);
+        self
+    }
+
+    fn on_pointer_down<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(PointerEvent) -> Option<M> + 'static,
+    {
+        self.common_props_mut()
+            .cold_mut()
+            .handlers
+            .set_on_pointer_down(handler);
+        self
+    }
+
+    fn on_pointer_up<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(PointerEvent) -> Option<M> + 'static,
+    {
+        self.common_props_mut()
+            .cold_mut()
+            .handlers
+            .set_on_pointer_up(handler);
+        self
+    }
+
+    fn on_pointer_move<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(PointerEvent) -> Option<M> + 'static,
+    {
+        self.common_props_mut()
+            .cold_mut()
+            .handlers
+            .set_on_pointer_move(handler);
+        self
+    }
+
+    fn on_hover(mut self, msg: M) -> Self {
+        self.common_props_mut().cold_mut().handlers.on_hover = Some(msg);
+        self
+    }
+
+    fn on_leave(mut self, msg: M) -> Self {
+        self.common_props_mut().cold_mut().handlers.on_leave = Some(msg);
+        self
+    }
+
+    #[cfg(any(
+        feature = "pipewire",
+        feature = "pulseaudio",
+        feature = "alsa",
+        feature = "audio-playback"
+    ))]
+    fn on_click_sound(mut self, sound: impl Into<crate::audio::SoundPlay>) -> Self {
+        self.common_props_mut().cold_mut().handlers.on_click_sound = Some(sound.into());
+        self
+    }
+
+    #[cfg(any(
+        feature = "pipewire",
+        feature = "pulseaudio",
+        feature = "alsa",
+        feature = "audio-playback"
+    ))]
+    fn on_hover_sound(mut self, sound: impl Into<crate::audio::SoundPlay>) -> Self {
+        self.common_props_mut().cold_mut().handlers.on_hover_sound = Some(sound.into());
+        self
+    }
+
+    fn on_scroll<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(ScrollEvent) -> Option<M> + 'static,
+    {
+        self.common_props_mut()
+            .cold_mut()
+            .handlers
+            .set_on_scroll(handler);
+        self
+    }
+
+    fn on_touch<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(TouchEvent) -> Option<M> + 'static,
+    {
+        self.common_props_mut()
+            .cold_mut()
+            .handlers
+            .set_on_touch(handler);
+        self
+    }
+
+    fn on_gesture<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(GestureEvent) -> Option<M> + 'static,
+    {
+        self.common_props_mut()
+            .cold_mut()
+            .handlers
+            .set_on_gesture(handler);
+        self
+    }
+
+    fn on_tablet<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(TabletEvent) -> Option<M> + 'static,
+    {
+        self.common_props_mut()
+            .cold_mut()
+            .handlers
+            .set_on_tablet(handler);
+        self
+    }
+
+    fn accessible_role(mut self, role: AccessibleRole) -> Self {
+        self.common_props_mut().cold_mut().a11y.role = Some(role);
+        self
+    }
+
+    fn accessible_label(mut self, label: impl Into<SharedStr>) -> Self {
+        self.common_props_mut().cold_mut().a11y.label = Some(label.into());
+        self
+    }
+
+    fn accessible_description(mut self, description: impl Into<SharedStr>) -> Self {
+        self.common_props_mut().cold_mut().a11y.description = Some(description.into());
+        self
+    }
+
+    fn accessible_value(mut self, value: impl Into<SharedStr>) -> Self {
+        self.common_props_mut().cold_mut().a11y.value = Some(value.into());
+        self
+    }
+
+    fn accessible_hidden(mut self, hidden: bool) -> Self {
+        self.common_props_mut().cold_mut().a11y.hidden = hidden;
+        self
+    }
+
+    /// Animates this keyed element into view on initial mount from `transition`'s starting
+    /// opacity/transform toward its declared target properties.
+    fn enter(mut self, transition: PresenceTransition) -> Self {
+        self.common_props_mut().cold_mut().transitions.enter = Some(transition);
+        self
+    }
+
+    /// Animates this keyed element out of view as a non-interactive ghost node upon removal
+    /// (keeping its slot in sibling flow until settled via [`ExitLayout::InFlow`]).
+    fn exit(mut self, transition: PresenceTransition) -> Self {
+        self.common_props_mut().cold_mut().transitions.exit =
+            Some((transition, ExitLayout::InFlow));
+        self
+    }
+
+    /// Animates this keyed element out of view with an explicit [`ExitLayout`] policy
+    /// (`InFlow` or `OutOfFlow`).
+    fn exit_with_layout(mut self, transition: PresenceTransition, layout: ExitLayout) -> Self {
+        self.common_props_mut().cold_mut().transitions.exit = Some((transition, layout));
+        self
+    }
 }
-
-macro_rules! impl_common_builders {
-    () => {
-        pub fn key<K: $crate::input::IntoElementKey>(mut self, key: K) -> Self {
-            self.common.key = Some(key.into_element_key());
-            self
-        }
-
-        pub fn position(mut self, position: $crate::geometry::Position) -> Self {
-            self.common.position = position;
-            self
-        }
-
-        pub fn size(mut self, size: impl Into<$crate::geometry::Size>) -> Self {
-            self.common.size = size.into();
-            self
-        }
-
-        /// Sets the proportional flex weight along the parent [`Row`](crate::render::Row) or
-        /// [`Column`](crate::render::Column) main axis (`0.0` = non-flexible default).
-        pub fn flex(mut self, weight: f32) -> Self {
-            self.common.flex = if weight.is_finite() {
-                weight.max(0.0)
-            } else {
-                0.0
-            };
-            self
-        }
-
-        /// Sets a minimum width constraint in logical pixels.
-        pub fn min_width(mut self, width: $crate::geometry::LogicalPx) -> Self {
-            self.common.min_width = Some(width.max($crate::geometry::LogicalPx::ZERO));
-            self
-        }
-
-        /// Sets a maximum width constraint in logical pixels.
-        pub fn max_width(mut self, width: $crate::geometry::LogicalPx) -> Self {
-            self.common.max_width = Some(width.max($crate::geometry::LogicalPx::ZERO));
-            self
-        }
-
-        /// Sets a minimum height constraint in logical pixels.
-        pub fn min_height(mut self, height: $crate::geometry::LogicalPx) -> Self {
-            self.common.min_height = Some(height.max($crate::geometry::LogicalPx::ZERO));
-            self
-        }
-
-        /// Sets a maximum height constraint in logical pixels.
-        pub fn max_height(mut self, height: $crate::geometry::LogicalPx) -> Self {
-            self.common.max_height = Some(height.max($crate::geometry::LogicalPx::ZERO));
-            self
-        }
-
-        /// Sets minimum `(width, height)` constraints in logical pixels.
-        pub fn min_size(mut self, size: impl Into<$crate::geometry::LogicalSize>) -> Self {
-            let size = size.into();
-            self.common.min_width = Some(size.width.max($crate::geometry::LogicalPx::ZERO));
-            self.common.min_height = Some(size.height.max($crate::geometry::LogicalPx::ZERO));
-            self
-        }
-
-        /// Sets maximum `(width, height)` constraints in logical pixels.
-        pub fn max_size(mut self, size: impl Into<$crate::geometry::LogicalSize>) -> Self {
-            let size = size.into();
-            self.common.max_width = Some(size.width.max($crate::geometry::LogicalPx::ZERO));
-            self.common.max_height = Some(size.height.max($crate::geometry::LogicalPx::ZERO));
-            self
-        }
-
-        pub fn anchor(mut self, anchor: $crate::geometry::ElementAnchor) -> Self {
-            self.common.anchor = anchor;
-            self
-        }
-
-        pub fn visible(mut self, visible: bool) -> Self {
-            self.common.visible = visible;
-            self
-        }
-
-        pub fn opacity(mut self, opacity: f32) -> Self {
-            self.common.opacity = opacity.clamp(0.0, 1.0);
-            self
-        }
-
-        pub fn transform(mut self, transform: $crate::geometry::Transform) -> Self {
-            self.common.transform = transform;
-            self
-        }
-
-        /// Opt-in retained opacity transition evaluated on `wl_surface.frame` VSync without
-        /// rebuilding `view(state)`.
-        ///
-        /// Newly mounted elements start immediately at their initial declared opacity (no implicit
-        /// mount animation). Requires a stable `.key(...)` on the element (checked with
-        /// `debug_assert!` in debug builds).
-        pub fn transition_opacity(mut self, spec: $crate::animation::TransitionSpec) -> Self {
-            self.common.opacity_transition = Some(spec);
-            self
-        }
-
-        /// Opt-in retained transform transition evaluated on `wl_surface.frame` VSync without
-        /// rebuilding `view(state)`.
-        ///
-        /// Newly mounted elements start immediately at their initial declared transform (no
-        /// implicit mount animation). Requires a stable `.key(...)` on the element (checked with
-        /// `debug_assert!` in debug builds).
-        pub fn transition_transform(mut self, spec: $crate::animation::TransitionSpec) -> Self {
-            self.common.transform_transition = Some(spec);
-            self
-        }
-
-        pub fn z_index(mut self, z_index: i32) -> Self {
-            self.common.z_index = z_index;
-            self
-        }
-
-        pub fn input_enabled(mut self, enabled: bool) -> Self {
-            self.common.input_enabled = enabled;
-            self
-        }
-
-        /// Requests a compositor cursor shape (`wp_cursor_shape_v1` or `CursorShape::Hidden`)
-        /// while the pointer hovers over this element.
-        pub fn cursor(mut self, shape: $crate::input::CursorShape) -> Self {
-            self.common.cursor = Some(shape);
-            self
-        }
-
-        pub fn on_click(mut self, msg: M) -> Self {
-            self.common.handlers.on_click = Some(msg);
-            self
-        }
-
-        $crate::input::impl_pointer_builders!();
-        $crate::input::impl_accessible_builders!();
-
-        pub fn on_hover(mut self, msg: M) -> Self {
-            self.common.handlers.on_hover = Some(msg);
-            self
-        }
-
-        #[cfg(any(
-            feature = "pipewire",
-            feature = "pulseaudio",
-            feature = "alsa",
-            feature = "audio-playback"
-        ))]
-        pub fn on_click_sound(mut self, sound: impl Into<$crate::audio::SoundPlay>) -> Self {
-            self.common.handlers.on_click_sound = Some(sound.into());
-            self
-        }
-
-        #[cfg(any(
-            feature = "pipewire",
-            feature = "pulseaudio",
-            feature = "alsa",
-            feature = "audio-playback"
-        ))]
-        pub fn on_hover_sound(mut self, sound: impl Into<$crate::audio::SoundPlay>) -> Self {
-            self.common.handlers.on_hover_sound = Some(sound.into());
-            self
-        }
-
-        pub fn on_leave(mut self, msg: M) -> Self {
-            self.common.handlers.on_leave = Some(msg);
-            self
-        }
-
-        pub fn on_scroll<F>(mut self, handler: F) -> Self
-        where
-            F: Fn($crate::input::ScrollEvent) -> Option<M> + 'static,
-        {
-            self.common.handlers.set_on_scroll(handler);
-            self
-        }
-
-        pub fn on_touch<F>(mut self, handler: F) -> Self
-        where
-            F: Fn($crate::input::TouchEvent) -> Option<M> + 'static,
-        {
-            self.common.handlers.set_on_touch(handler);
-            self
-        }
-
-        pub fn on_gesture<F>(mut self, handler: F) -> Self
-        where
-            F: Fn($crate::input::GestureEvent) -> Option<M> + 'static,
-        {
-            self.common.handlers.set_on_gesture(handler);
-            self
-        }
-
-        pub fn on_tablet<F>(mut self, handler: F) -> Self
-        where
-            F: Fn($crate::input::TabletEvent) -> Option<M> + 'static,
-        {
-            self.common.handlers.set_on_tablet(handler);
-            self
-        }
-    };
-}
-
-pub(crate) use impl_accessible_builders;
-pub(crate) use impl_common_builders;
-pub(crate) use impl_pointer_builders;

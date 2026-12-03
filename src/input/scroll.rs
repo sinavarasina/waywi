@@ -7,7 +7,8 @@ use super::events::ScrollEvent;
 /// Headless scroll offset and viewport range tracker for custom UI containers.
 ///
 /// Tracks `offset`, `viewport`, and `content` extents in [`LogicalPx`] without imposing any
-/// scrollbar visuals or element structure. Designed to pair with [`Clip`](crate::render::Clip) and
+/// scrollbar visuals or element structure. Designed to pair with
+/// [`Container::clip`](crate::render::Container::clip) and
 /// [`Transform::translate`](crate::geometry::Transform::translate).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ScrollState {

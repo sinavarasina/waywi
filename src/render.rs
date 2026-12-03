@@ -13,10 +13,11 @@ pub mod style;
 
 pub use backend::RendererPreference;
 pub use canvas::{Canvas, Painter, PathBuilder, PathOp};
-pub use elements::{Clip, Column, Element, Group, Rect, Row};
+pub use elements::{Container, Element, column, row, stack};
 pub use style::{
-    Align, Border, BoxShadow, Color, CornerRadius, Fill, GradientStop, Justify, LinearGradient,
-    NormalizedPoint, RadialGradient,
+    Align, Border, BorderSides, BoxShadow, BoxShadows, BoxStyle, Color, CornerRadius, Dash, Fill,
+    GradientStop, Justify, LineCap, LineJoin, LinearGradient, NormalizedPoint, Oklab,
+    RadialGradient, StrokeStyle,
 };
 
 use wayland_client::Connection;

@@ -133,6 +133,10 @@ pub struct TextSpan {
     pub color: Option<Color>,
     /// Optional font override (`None` inherits the parent [`Text`](super::element::Text) font).
     pub font: Option<Font>,
+    /// Draws a single underline beneath this span when `true`.
+    pub underline: bool,
+    /// Draws a horizontal strikethrough line across this span when `true`.
+    pub strikethrough: bool,
 }
 
 impl TextSpan {
@@ -143,6 +147,8 @@ impl TextSpan {
             text: text.into(),
             color: None,
             font: None,
+            underline: false,
+            strikethrough: false,
         }
     }
 
@@ -157,6 +163,20 @@ impl TextSpan {
     #[must_use]
     pub fn font(mut self, font: Font) -> Self {
         self.font = Some(font);
+        self
+    }
+
+    /// Enables or disables single-line underline decoration for this span.
+    #[must_use]
+    pub const fn underline(mut self, underline: bool) -> Self {
+        self.underline = underline;
+        self
+    }
+
+    /// Enables or disables strikethrough decoration for this span.
+    #[must_use]
+    pub const fn strikethrough(mut self, strikethrough: bool) -> Self {
+        self.strikethrough = strikethrough;
         self
     }
 }

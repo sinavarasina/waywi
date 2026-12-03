@@ -34,17 +34,17 @@ enum ChildMsg {
 }
 
 fn child_component(count: u32) -> Element<ChildMsg> {
-    Row::new()
+    row()
         .gap(6.logical_px())
         .child(
-            Rect::new()
+            Container::new()
                 .key("btn")
                 .size((80.logical_px(), 32.logical_px()))
                 .fill(Color::rgb(40, 120, 220))
                 .on_click(ChildMsg::Pressed),
         )
         .child(
-            Rect::new()
+            Container::new()
                 .key("indicator")
                 .size((20.logical_px(), 32.logical_px()))
                 .fill(if count > 0 { Color::GREEN } else { Color::GRAY }),
@@ -96,7 +96,7 @@ impl Application for ReconcileTestApp {
         let mapped_child = child_component(state.count).map(ReconcileMsg::Sub);
         let memo_el = Element::memo("memo-box", &state.memo_version, |_v| {
             MEMO_BUILDS.with(|c| c.set(c.get() + 1));
-            Rect::new()
+            Container::new()
                 .key("inner-memo")
                 .size((40.logical_px(), 20.logical_px()))
                 .fill(Color::RED)
@@ -108,7 +108,7 @@ impl Application for ReconcileTestApp {
                 .size((240.logical_px(), 80.logical_px()))
                 .background(Color::rgba(20, 20, 30, 220))
                 .child(
-                    Column::new()
+                    column()
                         .padding(Edges::all(8.logical_px()))
                         .gap(4.logical_px())
                         .child(mapped_child)
@@ -119,7 +119,7 @@ impl Application for ReconcileTestApp {
         surfaces.push(Surface::memo("static-badge", &state.memo_version, |_v| {
             Surface::floating("static-badge-surf", Output::Primary)
                 .size((40.logical_px(), 40.logical_px()))
-                .child(Rect::new().size(Size::fill()).fill(Color::BLUE))
+                .child(Container::new().size(Size::fill()).fill(Color::BLUE))
         }));
 
         let _ = state.keyed_tick;
@@ -287,7 +287,7 @@ fn pointer_buttons_and_surface_drag_routing() {
                 .on_pointer_up(|ev| Some(DragMsg::Up(ev)));
             if !state.deleted {
                 overlay = overlay.child(
-                    Rect::new()
+                    Container::new()
                         .key("pill")
                         .position(Position::Absolute {
                             x: LogicalPx(state.x),
@@ -411,7 +411,7 @@ fn headless_dispatches_hover_leave_and_click_sound() {
         }
 
         fn view(state: &Self::State) -> Surfaces<Self::Message> {
-            let btn = Rect::new()
+            let btn = Container::new()
                 .key("btn")
                 .size((100.logical_px(), 40.logical_px()))
                 .fill(Color::BLUE)
@@ -515,24 +515,28 @@ fn auto_group_with_fill_background_hugs_intrinsic_siblings() {
 
         fn view(_state: &Self::State) -> Surfaces<Self::Message> {
             let pill = |label: &str, msg: HugMsg| {
-                Group::new()
+                stack()
                     .size(Size::new(Length::Auto, 24.logical_px()))
                     .on_click(msg)
-                    .child(Rect::new().size(Size::fill()).fill(Color::rgb(24, 24, 37)))
                     .child(
-                        Row::new()
+                        Container::new()
+                            .size(Size::fill())
+                            .fill(Color::rgb(24, 24, 37)),
+                    )
+                    .child(
+                        row()
                             .size(Size::new(Length::Auto, 24.logical_px()))
                             .padding(Edges::symmetric(0.logical_px(), 6.logical_px()))
                             .align(Align::Center)
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .size((40.logical_px(), 12.logical_px()))
                                     .fill(Color::WHITE),
                             ),
                     )
                     .accessible_label(label.to_owned())
             };
-            let right_group = Row::new()
+            let right_group = row()
                 .position(Position::relative_to_parent(
                     Percent::new(100.0),
                     Percent::new(50.0),
@@ -545,9 +549,9 @@ fn auto_group_with_fill_background_hugs_intrinsic_siblings() {
                 Surface::panel("bar", Output::Primary)
                     .size(Size::new(Length::Fill, 24.logical_px()))
                     .child(
-                        Group::new()
+                        stack()
                             .size(Size::fill())
-                            .child(Row::new().child(pill("left", HugMsg::LeftHit)))
+                            .child(row().child(pill("left", HugMsg::LeftHit)))
                             .child(right_group),
                     ),
             );
@@ -621,13 +625,13 @@ fn floating_surface_resizes_dynamically_with_px_and_auto_sizes() {
                 Surface::floating("calendar", Output::Primary)
                     .anchor(Anchor::TOP | Anchor::RIGHT)
                     .size((w.logical_px(), h.logical_px()))
-                    .child(Rect::new().size(Size::fill()).fill(Color::BLACK)),
+                    .child(Container::new().size(Size::fill()).fill(Color::BLACK)),
             );
 
-            let mut col = Column::new().padding(Edges::all(8.logical_px()));
+            let mut col = column().padding(Edges::all(8.logical_px()));
             for i in 0..state.auto_lines {
                 col = col.child(
-                    Rect::new()
+                    Container::new()
                         .size((((80 + i * 30) as f32).logical_px(), 20.logical_px()))
                         .fill(Color::WHITE),
                 );
@@ -1057,14 +1061,14 @@ fn nested_memo_with_capturing_closures_preserves_entries_and_zero_arena_fallback
                 let captured = ov + 7;
                 let inner = Element::memo("inner-memo", &inner_ver, move |&_iv| {
                     INNER_BUILDS.with(|c| c.set(c.get() + 1));
-                    Rect::new()
+                    Container::new()
                         .key("inner-btn")
                         .size((48.logical_px(), 24.logical_px()))
                         .fill(Color::BLUE)
                         .on_pointer_down(move |_| Some(NestedMsg::Clicked(captured)))
                         .into()
                 });
-                Column::new().child(inner).into()
+                column().child(inner).into()
             });
 
             let mut surfaces = Surfaces::new();
@@ -1253,7 +1257,7 @@ fn surface_memo_and_nested_element_memo_invalidate_on_configure_resize() {
                     .size((200.logical_px(), 100.logical_px()))
                     .child(Element::memo("inner-rect", &1u32, |_| {
                         CHILD_BUILDS.with(|c| c.set(c.get() + 1));
-                        Rect::new().size(Size::fill()).fill(Color::BLUE).into()
+                        Container::new().size(Size::fill()).fill(Color::BLUE).into()
                     }))
             }));
             s
@@ -1354,17 +1358,17 @@ fn touch_capture_multitouch_and_primary_pointer_drag_fallback() {
                     .on_pointer_move(|e| Some(TouchMsg::SurfaceMove(e.position.x.0)))
                     .on_pointer_up(|_| Some(TouchMsg::SurfaceUp))
                     .child(
-                        Row::new()
+                        row()
                             .gap(10.logical_px())
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .key("canvas")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::BLUE)
                                     .on_touch(|ev| Some(TouchMsg::CanvasTouch(ev))),
                             )
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .key("slider-btn")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::GREEN)
@@ -1507,7 +1511,7 @@ fn scroll_metadata_and_gesture_dispatch() {
                     .size((200.logical_px(), 120.logical_px()))
                     .on_gesture(|g| Some(PadMsg::SurfaceGesture(g)))
                     .child(
-                        Rect::new()
+                        Container::new()
                             .key("viewport")
                             .position(Position::absolute(20.logical_px(), 10.logical_px()))
                             .size((150.logical_px(), 100.logical_px()))
@@ -1655,17 +1659,17 @@ fn tablet_stroke_capture_mixed_toolbar_fallback_and_pad() {
                     .on_pointer_move(|e| Some(TabMsg::SurfaceMove(e.position.x.0)))
                     .on_pointer_up(|_| Some(TabMsg::SurfaceUp))
                     .child(
-                        Row::new()
+                        row()
                             .gap(10.logical_px())
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .key("draw-canvas")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::WHITE)
                                     .on_tablet(|ev| Some(TabMsg::Canvas(ev))),
                             )
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .key("toolbar-btn")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::BLUE)
@@ -1858,7 +1862,7 @@ fn retained_transitions_advance_without_rebuilding_view_and_auto_stop() {
                     .size((100.logical_px(), 40.logical_px()))
                     .background(Color::BLACK)
                     .child(
-                        Rect::new()
+                        Container::new()
                             .key("box")
                             .size((20.logical_px(), 20.logical_px()))
                             .fill(Color::RED)
@@ -2013,7 +2017,7 @@ fn animation_frames_subscription_and_new_surface_props_headless() {
                     .on_relative_pointer(|ev| Some(Msg::Rel(ev)))
                     .on_dnd(|ev| Some(Msg::Dnd(ev)))
                     .child(
-                        Rect::new()
+                        Container::new()
                             .position(Position::Absolute {
                                 x: 10.logical_px(),
                                 y: 10.logical_px(),
@@ -2154,7 +2158,7 @@ fn container_transform_transition_from_zero_scale_and_backout_opacity_clamp() {
                     .size((100.logical_px(), 100.logical_px()))
                     .background(Color::BLACK)
                     .child(
-                        Group::new()
+                        stack()
                             .key("container")
                             .size((40.logical_px(), 40.logical_px()))
                             .transform(Transform::identity().scale(scale))
@@ -2163,7 +2167,7 @@ fn container_transform_transition_from_zero_scale_and_backout_opacity_clamp() {
                                 Easing::Linear,
                             ))
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .key("inner")
                                     .size((40.logical_px(), 40.logical_px()))
                                     .fill(Color::rgb(255, 0, 0))
@@ -2356,23 +2360,23 @@ fn flex_justify_and_min_max_layout_positions_children_accurately() {
                 Surface::floating("bar", Output::Primary)
                     .size((300.logical_px(), 40.logical_px()))
                     .child(
-                        Row::new()
+                        row()
                             .size((300.logical_px(), 40.logical_px()))
                             .justify(Justify::SpaceBetween)
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .size((30.logical_px(), 40.logical_px()))
                                     .fill(Color::RED)
                                     .on_click(LayoutMsg::Hit("left")),
                             )
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .size((30.logical_px(), 40.logical_px()))
                                     .fill(Color::GREEN)
                                     .on_click(LayoutMsg::Hit("center")),
                             )
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .size((30.logical_px(), 40.logical_px()))
                                     .fill(Color::BLUE)
                                     .on_click(LayoutMsg::Hit("right")),
@@ -2386,16 +2390,16 @@ fn flex_justify_and_min_max_layout_positions_children_accurately() {
                 Surface::floating("flex", Output::Primary)
                     .size((300.logical_px(), 40.logical_px()))
                     .child(
-                        Row::new()
+                        row()
                             .size((300.logical_px(), 40.logical_px()))
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .size((40.logical_px(), 40.logical_px()))
                                     .fill(Color::RED)
                                     .on_click(LayoutMsg::Hit("fixed")),
                             )
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .flex(1.0)
                                     .max_width(60.logical_px())
                                     .size((Length::Auto, 40.logical_px()))
@@ -2403,7 +2407,7 @@ fn flex_justify_and_min_max_layout_positions_children_accurately() {
                                     .on_click(LayoutMsg::Hit("f1")),
                             )
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .flex(2.0)
                                     .min_width(120.logical_px())
                                     .size((Length::Auto, 40.logical_px()))
@@ -2624,17 +2628,17 @@ fn memo_inside_auto_container_relocates_and_updates_hit_test() {
                 Surface::floating("memo-reloc", Output::Primary)
                     .size((120.logical_px(), 140.logical_px()))
                     .child(
-                        Column::new()
+                        column()
                             .size((120.logical_px(), Length::Auto))
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .key("hdr")
                                     .size((120.logical_px(), LogicalPx(state.header_h)))
                                     .fill(Color::GRAY),
                             )
                             // Dependency is constant `1u32`, yet preceding sibling grows by +40px.
                             .child(Element::memo("memo-btn", &1u32, |_| {
-                                Rect::new()
+                                Container::new()
                                     .key("inner-btn")
                                     .size((120.logical_px(), 30.logical_px()))
                                     .fill(Color::BLUE)
@@ -2674,18 +2678,18 @@ fn deep_nested_auto_layout_finishes_in_linear_time() {
 
     fn build_nested(depth: usize) -> Element<()> {
         if depth == 0 {
-            return Rect::new()
+            return Container::new()
                 .size((16.logical_px(), 16.logical_px()))
                 .fill(Color::WHITE)
                 .into();
         }
         if depth.is_multiple_of(2) {
-            Column::new()
+            column()
                 .size((Length::Auto, Length::Auto))
                 .child(build_nested(depth - 1))
                 .into()
         } else {
-            Row::new()
+            row()
                 .size((Length::Auto, Length::Auto))
                 .child(build_nested(depth - 1))
                 .into()
@@ -2805,4 +2809,228 @@ fn headless_multi_output_rendered_buffer_is_deterministic() {
             .map(<[u8]>::len),
         Some(40 * 20 * 4)
     );
+}
+
+#[test]
+fn phase7_focus_ring_trap_pointer_bubble_programmatic_and_removal() {
+    struct FocusAppState {
+        focus: FocusState,
+        log: Vec<&'static str>,
+        show_modal: bool,
+        show_c: bool,
+    }
+    #[derive(Clone)]
+    enum FocusMsg {
+        FocusEvent(FocusEvent),
+        KeyFromNode(&'static str),
+        KeyFromSurface,
+        OpenModal,
+        CloseModal,
+        HideC,
+        FocusB,
+        BlurAll,
+    }
+    struct FocusApp;
+    impl Application for FocusApp {
+        type State = FocusAppState;
+        type Message = FocusMsg;
+        fn init(ctx: &mut EffectCtx<'_, FocusMsg>) -> Result<FocusAppState> {
+            // Programmatic focus in init() should apply right after the initial view reconciles!
+            ctx.focus("win", "a");
+            Ok(FocusAppState {
+                focus: FocusState::new(),
+                log: Vec::new(),
+                show_modal: false,
+                show_c: true,
+            })
+        }
+        fn update(
+            state: &mut FocusAppState,
+            msg: FocusMsg,
+            ctx: &mut EffectCtx<'_, FocusMsg>,
+        ) -> Result<()> {
+            match msg {
+                FocusMsg::FocusEvent(ev) => {
+                    state.focus.apply(ev);
+                }
+                FocusMsg::KeyFromNode(tag) => state.log.push(tag),
+                FocusMsg::KeyFromSurface => state.log.push("surface"),
+                FocusMsg::OpenModal => state.show_modal = true,
+                FocusMsg::CloseModal => state.show_modal = false,
+                FocusMsg::HideC => state.show_c = false,
+                FocusMsg::FocusB => ctx.focus("win", "b"),
+                FocusMsg::BlurAll => ctx.blur("win"),
+            }
+            Ok(())
+        }
+        fn view(state: &FocusAppState) -> Surfaces<FocusMsg> {
+            let ka = "a".into_element_key();
+            let kb = "b".into_element_key();
+            let kc = "c".into_element_key();
+            let km1 = "m1".into_element_key();
+            let km2 = "m2".into_element_key();
+
+            let mut root = column()
+                .size(Size::fill())
+                // "b" appears first in tree but has focus_order(2) -> comes after "a" (order 1)!
+                .child(
+                    Container::new()
+                        .key("b")
+                        .size((100.logical_px(), 30.logical_px()))
+                        .focusable(true)
+                        .focus_order(2)
+                        .on_focus(FocusMsg::FocusEvent(FocusEvent::Focused(kb)))
+                        .on_blur(FocusMsg::FocusEvent(FocusEvent::Blurred(kb)))
+                        .on_key(|ev| {
+                            if ev.key == Key::Enter {
+                                Some(FocusMsg::KeyFromNode("b-enter"))
+                            } else {
+                                None
+                            }
+                        })
+                        // Non-focusable inner child: clicking it must still focus parent "b"!
+                        .child(Container::new().size(Size::fill())),
+                )
+                .child(
+                    Container::new()
+                        .key("a")
+                        .size((100.logical_px(), 30.logical_px()))
+                        .focusable(true)
+                        .focus_order(1)
+                        .on_focus(FocusMsg::FocusEvent(FocusEvent::Focused(ka)))
+                        .on_blur(FocusMsg::FocusEvent(FocusEvent::Blurred(ka))),
+                )
+                // Hidden & input-disabled nodes must be skipped by Tab traversal.
+                .child(
+                    Container::new()
+                        .key("hidden")
+                        .size((100.logical_px(), 10.logical_px()))
+                        .visible(false)
+                        .focusable(true),
+                )
+                .child(
+                    Container::new()
+                        .key("disabled")
+                        .size((100.logical_px(), 10.logical_px()))
+                        .input_enabled(false)
+                        .focusable(true),
+                );
+            if state.show_c {
+                root = root.child(
+                    Container::new()
+                        .key("c")
+                        .size((100.logical_px(), 30.logical_px()))
+                        .focusable(true)
+                        .focus_order(3)
+                        .on_focus(FocusMsg::FocusEvent(FocusEvent::Focused(kc)))
+                        .on_blur(FocusMsg::FocusEvent(FocusEvent::Blurred(kc))),
+                );
+            }
+            if state.show_modal {
+                root = root.child(
+                    Container::column()
+                        .key("modal")
+                        .focus_scope(true)
+                        .size((100.logical_px(), 60.logical_px()))
+                        .child(
+                            Container::new()
+                                .key("m1")
+                                .size((100.logical_px(), 30.logical_px()))
+                                .focusable(true)
+                                .on_focus(FocusMsg::FocusEvent(FocusEvent::Focused(km1)))
+                                .on_blur(FocusMsg::FocusEvent(FocusEvent::Blurred(km1))),
+                        )
+                        .child(
+                            Container::new()
+                                .key("m2")
+                                .size((100.logical_px(), 30.logical_px()))
+                                .focusable(true)
+                                .on_focus(FocusMsg::FocusEvent(FocusEvent::Focused(km2)))
+                                .on_blur(FocusMsg::FocusEvent(FocusEvent::Blurred(km2))),
+                        ),
+                );
+            }
+
+            let mut s = Surfaces::new();
+            s.push(
+                Surface::floating("win", Output::Primary)
+                    .size((200.logical_px(), 200.logical_px()))
+                    .on_key(|_| Some(FocusMsg::KeyFromSurface))
+                    .child(root),
+            );
+            s
+        }
+    }
+
+    let key = |k: Key, mods: Modifiers| KeyEvent {
+        key: k,
+        modifiers: mods,
+        repeat: false,
+        utf8: None,
+    };
+
+    let mut rt = HeadlessRuntime::<FocusApp>::new_with_renderer(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+        RendererPreference::Software,
+    )
+    .unwrap();
+    rt.step().unwrap();
+
+    // 1. Programmatic init() focus landed on "a" and mirrored into FocusState.
+    assert_eq!(rt.focused_element("win"), Some("a".into_element_key()));
+    assert!(rt.state().focus.is_focused("a"));
+
+    // 2. Tab advances a (order 1) -> b (order 2) -> c (order 3), skipping hidden/disabled.
+    assert!(rt.key_surface("win", key(Key::Tab, Modifiers::empty())));
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("win"), Some("b".into_element_key()));
+    assert!(rt.state().focus.is_focused("b"));
+
+    // 3. Focused node "b" consumes Enter; Escape returns None and bubbles to Surface::on_key!
+    assert!(rt.key_surface("win", key(Key::Enter, Modifiers::empty())));
+    assert!(rt.key_surface("win", key(Key::Escape, Modifiers::empty())));
+    rt.step().unwrap();
+    assert_eq!(rt.state().log, vec!["b-enter", "surface"]);
+
+    // 4. Tab -> "c", then removing "c" cleanly blurs & clears focus.
+    assert!(rt.key_surface("win", key(Key::Tab, Modifiers::empty())));
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("win"), Some("c".into_element_key()));
+    rt.enqueue(FocusMsg::HideC);
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("win"), None);
+    assert_eq!(rt.state().focus.focused(), None);
+
+    // 5. Pointer-down on child inside "b" (y=10) focuses "b".
+    assert!(rt.pointer_down_surface_point("win", 20.0, 10.0, MouseButton::Left));
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("win"), Some("b".into_element_key()));
+
+    // 6. Focus trap modal: Tab cycles strictly m1 <-> m2 and never escapes to a/b.
+    rt.enqueue(FocusMsg::OpenModal);
+    rt.step().unwrap();
+    assert!(rt.key_surface("win", key(Key::Tab, Modifiers::empty())));
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("win"), Some("m1".into_element_key()));
+    assert!(rt.key_surface("win", key(Key::Tab, Modifiers::empty())));
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("win"), Some("m2".into_element_key()));
+    assert!(rt.key_surface("win", key(Key::Tab, Modifiers::empty())));
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("win"), Some("m1".into_element_key()));
+    // Shift+Tab wraps backwards inside trap: m1 -> m2.
+    assert!(rt.key_surface("win", key(Key::Tab, Modifiers::SHIFT)));
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("win"), Some("m2".into_element_key()));
+
+    // 7. Close modal + programmatic ctx.focus("b") & ctx.blur().
+    rt.enqueue(FocusMsg::CloseModal);
+    rt.enqueue(FocusMsg::FocusB);
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("win"), Some("b".into_element_key()));
+    rt.enqueue(FocusMsg::BlurAll);
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("win"), None);
+    assert_eq!(rt.state().focus.focused(), None);
 }

@@ -2,6 +2,40 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Breaking Changes
+- **Unified `Container<M>` replacing `Row`, `Column`, `Group`, `Rect`, and `Clip` (`render`, `geometry`, `input`)**:
+  - Replaced the 5 separate container/box types (`Row`, `Column`, `Group`, `Rect`, `Clip`) with a single composable `Container<M>` combining `Layout` (`Stack`, `Flex`/`Wrap`, `Grid`) and `BoxStyle` (`fill`, `corner_radius`, per-side `BorderSides`, multi-layer `BoxShadows`, `clip`), plus prelude shorthand functions `row()`, `column()`, and `stack()`.
+  - Replaced element builder macros with the sealed `ElementProps<M>` trait and regrouped `CommonProps<M>` into inline `LayoutProps`/`PaintProps` + lazily-boxed `Option<Box<ColdProps<M>>>`.
+- **Oklab default color interpolation & `Lerp: Clone` (`animation`, `render::style`)**:
+  - Changed `Lerp for Color` to interpolate in perceptually uniform `Oklab` space with premultiplied alpha (256-entry sRGB-to-linear LUT); legacy sRGB mixing remains available via `Color::lerp_srgb`.
+  - Relaxed `Lerp` supertrait from `Copy` to `Clone` so `Fill` (gradients), `BorderSides`, and `BoxShadows` implement `Lerp` directly, and refactored `TransitionSpec` into a struct (`.tween()`, `.spring()`, `.delay()`, `.repeat()`).
+- **Extended `TextSpan` and `TextLayoutOptions` fields (`text`)**:
+  - Added `underline: bool` and `strikethrough: bool` to `TextSpan`, and `letter_spacing: LogicalPx` to `TextLayoutOptions`.
+
+### Added
+- **Unified motion engine (`animation`)**:
+  - Split `src/animation/` into focused submodules (`easing`, `lerp`, `spring`, `transition`, `tween`, `motion`, `animated`, `frames`) adding `Motion<T>`, `MotionTick<T>`, `Keyframe<T>`/`Keyframes<T>`, `RepeatMode::{Once, Loop, PingPong}`, `TransitionKind`, `MotionPreference::{Full, Reduced}` (`App::motion(...)`, `HeadlessRuntime::{motion_preference, set_motion_preference}`), `PresenceTransition`, and `ExitLayout::{InFlow, OutOfFlow}`.
+  - Added `Oklab` and `Color::{to_oklab, from_oklab, lerp_oklab, lerp_srgb}`.
+- **Modern layout primitives & `on_layout` (`geometry`, `reconcile`, `input`)**:
+  - Added `Container::wrap(Axis)` (multi-line horizontal/vertical flex wrapping with `gap`, `run_gap`, `align`, `justify`, and `Auto` cross-axis sizing), `Container::grid(columns)` (`Track::{Px, Percent, Fraction, Auto}`, `column_gap`, `row_gap`, `col_span`, `row_span`, implicit rows), `.margin(Edges)`, `.aspect_ratio(f32)`, and epsilon-guarded `.on_layout(|bounds| ...)` with a bounded max-4 relayout feedback guard per frame.
+- **Extended retained transitions & enter/exit presence lifecycle (`reconcile`, `render`, `input`)**:
+  - Added paint/compose-only retained transitions `.transition_fill`, `.transition_corner_radius`, `.transition_border`, `.transition_shadow`, and FLIP `.transition_layout` (0 layout passes per frame), plus layout-driven `.transition_size` supporting `Px`, `Percent`, `Fill`, and `Auto` with live sibling reflow and hit-testing (max 1 layout pass per frame, 0 wakeups on settle).
+  - Added `.enter(PresenceTransition)`, `.exit(PresenceTransition)` (`ExitLayout::InFlow` default), and `.exit_with_layout(..., ExitLayout)` ghost-node lifecycle with handler stripping, rapid-toggle resurrection from mid-exit state, 64-ghost cap, and 5s safety deadline.
+- **`Painter` stroke styles, arcs, clip stack & text decorations (`render`, `text`)**:
+  - Added `LineCap`, `LineJoin`, `Dash`, `StrokeStyle`, `PathBuilder::arc`, and `Painter::{save, restore, clip_rect, clip_path, stroke_path_with, stroke_line_with, stroke_rect_with, stroke_rounded_rect, stroke_rounded_rect_with, stroke_circle, stroke_circle_with, arc}` with CPU (`tiny-skia`) and GPU (`femtovg`) parity, plus multi-shadow and per-side `BorderSides` rendering in both backends.
+  - Added `Text::{underline, strikethrough, letter_spacing}` and `TextSpan::{underline, strikethrough}` backed by `cosmic-text` across both software and GPU renderers.
+- **Headless controllers & runtime keyboard focus ring (`input`, `reconcile`, `effect`, `app`, `accessibility`)**:
+  - Added `SliderState`, `ListSelectionState`, `FocusEvent`, and `FocusState`.
+  - Added per-surface runtime focus ring (`Tab`/`Shift+Tab`, `focus_order`, `Container::focus_scope(true)` focus trapping, pointer-down focusing, focused `Element::on_key` with bubbling to `Surface::on_key`, `EffectCtx::{focus, blur}`, `HeadlessRuntime::focused_element`, and AccessKit focus synchronization).
+- **Deterministic headless baselines (`app::headless`, `tests/layout-baseline.rs`)**:
+  - Added `HeadlessRuntime::{clock, advance, advance_animations, surface_node_layout, surface_last_dirty_rects}`, `HeadlessNodeLayout`, `size_of` guardrails, and per-frame allocation baselines.
+
+### Changed
+- **3-Pass `Diff -> Layout -> Compose` reconciler & zero-alloc idle frames (`reconcile`, `render`)**:
+  - Separated reconciliation into pure zero-geometry `Diff` (with zero-allocation in-place fast path), pure `Layout` (`layout/{stack,flex,grid}.rs` with node-resident `NodeLayoutCache` and pooled `LayoutScratch`, eliminating pointer-keyed `IntrinsicCache`), and pure `Compose` (world affines, dirty-rect comparison without duplicate snapshot fields, FLIP offsets, and `on_layout`), reducing `CommonProps<()>` from 408–472B to 176B, `Element<()>` from 520–584B to 368B, `RetainedNode<()>` from 584–648B to 560B, and steady-state idle/no-op heap allocations from 9 (`13496B`) to **0 (`0B`)**.
+
 ## [0.3.2] - 2026-12-02
 
 ### Breaking Changes

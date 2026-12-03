@@ -151,15 +151,21 @@ impl<M: 'static> Image<M> {
         self
     }
 
-    crate::input::impl_common_builders!();
-
     /// Maps emitted messages into a parent message type `N`.
     pub fn map<N: 'static, F>(self, f: F) -> Image<N>
     where
         F: Fn(M) -> N + 'static,
     {
+        let mapper = crate::arena::FrameSharedFn::new(f);
+        self.map_with(&mapper)
+    }
+
+    pub(crate) fn map_with<N: 'static>(
+        self,
+        mapper: &crate::arena::FrameSharedFn<M, N>,
+    ) -> Image<N> {
         Image {
-            common: self.common.map(f),
+            common: self.common.map_with(mapper),
             asset: self.asset,
             fit: self.fit,
             filter: self.filter,
@@ -169,3 +175,12 @@ impl<M: 'static> Image<M> {
         }
     }
 }
+
+impl<M> crate::input::SealedElement<M> for Image<M> {
+    #[inline]
+    fn common_props_mut(&mut self) -> &mut crate::input::CommonProps<M> {
+        &mut self.common
+    }
+}
+
+impl<M: 'static> crate::input::ElementProps<M> for Image<M> {}

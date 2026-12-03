@@ -43,9 +43,9 @@ impl Application for A11yTestApp {
             .title("Accessibility Test Panel")
             .accessible_description("Top status bar")
             .child(
-                Row::new()
+                row()
                     .child(
-                        Rect::new()
+                        Container::new()
                             .size((120.logical_px(), 32.logical_px()))
                             .fill(Color::rgb(40, 80, 120))
                             .accessible_role(AccessibleRole::Button)

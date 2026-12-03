@@ -1907,7 +1907,8 @@ fn socketpair_layer_xdg_popup_positioner_reposition_and_done() {
 #[test]
 fn socketpair_layer_closed_and_output_hotplug_recreates_memo_surfaces_without_quitting() {
     use std::sync::atomic::AtomicUsize;
-    use waywi::render::{Color, Element, Rect};
+    use waywi::input::ElementProps;
+    use waywi::render::{Color, Container, Element};
 
     #[derive(Clone)]
     enum HotplugMsg {
@@ -1973,13 +1974,15 @@ fn socketpair_layer_closed_and_output_hotplug_recreates_memo_surfaces_without_qu
                 Surface::panel("bar", Output::Primary)
                     .anchor(Anchor::TOP | Anchor::LEFT | Anchor::RIGHT)
                     .size((1920.logical_px(), 32.logical_px()))
-                    .child(Rect::new().size((40.logical_px(), 20.logical_px())).fill(
-                        if state.ticks % 2 == 0 {
-                            Color::RED
-                        } else {
-                            Color::GREEN
-                        },
-                    )),
+                    .child(
+                        Container::new()
+                            .size((40.logical_px(), 20.logical_px()))
+                            .fill(if state.ticks % 2 == 0 {
+                                Color::RED
+                            } else {
+                                Color::GREEN
+                            }),
+                    ),
             );
             s.push(Surface::memo("wallpaper", &1u32, |_| {
                 MEMO_SHELL_BUILDS.fetch_add(1, Ordering::Relaxed);
@@ -1987,7 +1990,7 @@ fn socketpair_layer_closed_and_output_hotplug_recreates_memo_surfaces_without_qu
                     .size((1920.logical_px(), 1080.logical_px()))
                     .child(Element::memo("wp-inner", &1u32, |_| {
                         MEMO_INNER_BUILDS.fetch_add(1, Ordering::Relaxed);
-                        Rect::new()
+                        Container::new()
                             .size((100.logical_px(), 100.logical_px()))
                             .fill(Color::BLUE)
                             .into()
@@ -2160,17 +2163,17 @@ fn socketpair_wl_touch_multitouch_shape_orientation_cancel_and_drag_fallback() {
                     .on_pointer_move(|e| Some(TouchWireMsg::SurfMove(e.position.x.0)))
                     .on_pointer_up(|_| Some(TouchWireMsg::SurfUp))
                     .child(
-                        Row::new()
+                        row()
                             .gap(10.logical_px())
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .key("touch-canvas")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::BLUE)
                                     .on_touch(|ev| Some(TouchWireMsg::CanvasTouch(ev))),
                             )
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .key("touch-btn")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::GREEN)
@@ -2275,7 +2278,7 @@ fn socketpair_touchpad_axis_metadata_and_pointer_gestures_v1() {
                 Surface::window("gesture-wire")
                     .size((200.logical_px(), 120.logical_px()))
                     .child(
-                        Rect::new()
+                        Container::new()
                             .key("touchpad-area")
                             .size((200.logical_px(), 120.logical_px()))
                             .fill(Color::GRAY)
@@ -2404,17 +2407,17 @@ fn socketpair_tablet_v2_stylus_frame_axes_fallback_and_pad() {
                         TabletEvent::Tool(_) => None,
                     })
                     .child(
-                        Row::new()
+                        row()
                             .gap(10.logical_px())
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .key("tab-canvas")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::WHITE)
                                     .on_tablet(|ev| Some(TabWireMsg::Canvas(ev))),
                             )
                             .child(
-                                Rect::new()
+                                Container::new()
                                     .key("tab-toolbar")
                                     .size((100.logical_px(), 100.logical_px()))
                                     .fill(Color::BLUE)

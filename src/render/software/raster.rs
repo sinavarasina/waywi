@@ -17,6 +17,8 @@ use crate::render::software::path::{
     build_rounded_rect_path, build_skia_fill_paint, draw_skia_box_shadow,
 };
 use crate::render::software::{CachedCanvasPixmap, SoftwareRenderer};
+#[cfg(feature = "renderer-software")]
+use crate::render::style::CornerRadius;
 use crate::render::style::Fill;
 
 #[cfg(feature = "text")]
@@ -47,18 +49,13 @@ impl SoftwareRenderer {
         let axis_aligned = cmd.affine.is_axis_aligned_unscaled();
 
         match &cmd.payload {
-            PaintPayload::Rect {
-                fill,
-                corner_radius,
-                border,
-                shadow,
-            } => {
-                if let Fill::Solid(solid) = fill
+            PaintPayload::Box(style) => {
+                if let Fill::Solid(solid) = &style.fill
                     && axis_aligned
                     && !tile.has_non_rect_clip
-                    && corner_radius.is_zero()
-                    && border.is_none()
-                    && shadow.is_none()
+                    && style.corner_radius.is_zero()
+                    && !style.border.is_visible()
+                    && !style.shadows.is_visible()
                 {
                     let eff_fill = solid.with_opacity(cmd.opacity);
                     let x = (cmd.local_rect.x.0 + cmd.affine.tx) * scale_f - tile.origin_x as f32;
@@ -83,33 +80,32 @@ impl SoftwareRenderer {
                         );
                         let mask_ref = tile.clip_mask;
 
-                        if let Some(sh) = shadow
-                            && sh.is_visible()
-                        {
-                            draw_skia_box_shadow(
-                                &mut pixmap,
-                                cmd.local_rect,
-                                *corner_radius,
-                                *sh,
-                                scale_f,
-                                cmd.opacity,
-                                skia_transform,
-                                mask_ref,
-                            );
+                        for sh in style.shadows.as_slice() {
+                            if sh.is_visible() {
+                                draw_skia_box_shadow(
+                                    &mut pixmap,
+                                    cmd.local_rect,
+                                    style.corner_radius,
+                                    *sh,
+                                    scale_f,
+                                    cmd.opacity,
+                                    skia_transform,
+                                    mask_ref,
+                                );
+                            }
                         }
 
-                        let stroke_border = border
-                            .filter(|b| b.width.0 > 0.0)
-                            .map(|b| (b.width.0, b.color.with_opacity(cmd.opacity)))
-                            .filter(|(_, c)| c.a > 0);
-                        let fill_paint = if fill.is_visible() {
-                            build_skia_fill_paint(fill, cmd.local_rect, scale_f, cmd.opacity)
+                        let fill_paint = if style.fill.is_visible() {
+                            build_skia_fill_paint(&style.fill, cmd.local_rect, scale_f, cmd.opacity)
                         } else {
                             None
                         };
                         if let Some(paint) = fill_paint
-                            && let Some(path) =
-                                build_rounded_rect_path(cmd.local_rect, *corner_radius, scale_f)
+                            && let Some(path) = build_rounded_rect_path(
+                                cmd.local_rect,
+                                style.corner_radius,
+                                scale_f,
+                            )
                         {
                             pixmap.fill_path(
                                 &path,
@@ -119,32 +115,84 @@ impl SoftwareRenderer {
                                 mask_ref,
                             );
                         }
-                        if let Some((bw, eff_b)) = stroke_border {
-                            // Inset stroke centerline by `bw * 0.5` to match GPU backend border bounds.
-                            let half = bw * 0.5;
-                            let inset = Bounds::new(
-                                LogicalPx(cmd.local_rect.x.0 + half),
-                                LogicalPx(cmd.local_rect.y.0 + half),
-                                LogicalPx((cmd.local_rect.width.0 - bw).max(0.0)),
-                                LogicalPx((cmd.local_rect.height.0 - bw).max(0.0)),
-                            );
-                            if let Some(border_path) =
-                                build_rounded_rect_path(inset, *corner_radius, scale_f)
-                            {
-                                let mut paint = tiny_skia::Paint::default();
-                                paint.set_color_rgba8(eff_b.r, eff_b.g, eff_b.b, eff_b.a);
-                                paint.anti_alias = true;
-                                let stroke = tiny_skia::Stroke {
-                                    width: bw * scale_f,
-                                    ..Default::default()
-                                };
-                                pixmap.stroke_path(
-                                    &border_path,
-                                    &paint,
-                                    &stroke,
-                                    skia_transform,
-                                    mask_ref,
+                        if let Some(b) = style.border.uniform() {
+                            let eff_b = b.color.with_opacity(cmd.opacity);
+                            if eff_b.a > 0 {
+                                let bw = b.width.0;
+                                // Inset stroke centerline by `bw * 0.5` to match GPU backend border bounds.
+                                let half = bw * 0.5;
+                                let inset = Bounds::new(
+                                    LogicalPx(cmd.local_rect.x.0 + half),
+                                    LogicalPx(cmd.local_rect.y.0 + half),
+                                    LogicalPx((cmd.local_rect.width.0 - bw).max(0.0)),
+                                    LogicalPx((cmd.local_rect.height.0 - bw).max(0.0)),
                                 );
+                                if let Some(border_path) =
+                                    build_rounded_rect_path(inset, style.corner_radius, scale_f)
+                                {
+                                    let mut paint = tiny_skia::Paint::default();
+                                    paint.set_color_rgba8(eff_b.r, eff_b.g, eff_b.b, eff_b.a);
+                                    paint.anti_alias = true;
+                                    let stroke = tiny_skia::Stroke {
+                                        width: bw * scale_f,
+                                        ..Default::default()
+                                    };
+                                    pixmap.stroke_path(
+                                        &border_path,
+                                        &paint,
+                                        &stroke,
+                                        skia_transform,
+                                        mask_ref,
+                                    );
+                                }
+                            }
+                        } else if style.border.is_visible() {
+                            let r = cmd.local_rect;
+                            let [top, right, bottom, left] = style.border.sides();
+                            let sides = [
+                                (top, Bounds::new(r.x, r.y, r.width, top.width)),
+                                (
+                                    right,
+                                    Bounds::new(
+                                        LogicalPx(r.x.0 + r.width.0 - right.width.0),
+                                        r.y,
+                                        right.width,
+                                        r.height,
+                                    ),
+                                ),
+                                (
+                                    bottom,
+                                    Bounds::new(
+                                        r.x,
+                                        LogicalPx(r.y.0 + r.height.0 - bottom.width.0),
+                                        r.width,
+                                        bottom.width,
+                                    ),
+                                ),
+                                (left, Bounds::new(r.x, r.y, left.width, r.height)),
+                            ];
+                            for (side, rect) in sides {
+                                if !side.is_visible() {
+                                    continue;
+                                }
+                                let eff_b = side.color.with_opacity(cmd.opacity);
+                                if eff_b.a == 0 {
+                                    continue;
+                                }
+                                if let Some(path) =
+                                    build_rounded_rect_path(rect, CornerRadius::ZERO, scale_f)
+                                {
+                                    let mut paint = tiny_skia::Paint::default();
+                                    paint.set_color_rgba8(eff_b.r, eff_b.g, eff_b.b, eff_b.a);
+                                    paint.anti_alias = true;
+                                    pixmap.fill_path(
+                                        &path,
+                                        &paint,
+                                        tiny_skia::FillRule::Winding,
+                                        skia_transform,
+                                        mask_ref,
+                                    );
+                                }
                             }
                         }
                     }
@@ -162,6 +210,9 @@ impl SoftwareRenderer {
                 overflow,
                 max_lines,
                 wrap_to_width,
+                underline,
+                strikethrough,
+                letter_spacing,
             } => {
                 #[cfg(feature = "text")]
                 {
@@ -186,6 +237,9 @@ impl SoftwareRenderer {
                             overflow: *overflow,
                             max_lines: *max_lines,
                             spans: spans.as_deref(),
+                            underline: *underline,
+                            strikethrough: *strikethrough,
+                            letter_spacing: *letter_spacing,
                         },
                         wrap_to_width: *wrap_to_width,
                         scale,
@@ -213,6 +267,9 @@ impl SoftwareRenderer {
                         overflow,
                         max_lines,
                         wrap_to_width,
+                        underline,
+                        strikethrough,
+                        letter_spacing,
                         frame_seq,
                     );
                 }

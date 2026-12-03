@@ -72,13 +72,13 @@ impl<const ROWS: usize, const COLS: usize, const TILE_PX: u32> Application
     }
 }
 
-fn build_grid(active_tick: u64, rows: usize, cols: usize, tile_px: f32) -> Column<BenchMsg> {
-    let mut col = Column::new()
+fn build_grid(active_tick: u64, rows: usize, cols: usize, tile_px: f32) -> Container<BenchMsg> {
+    let mut col = column()
         .padding(Edges::all(8.logical_px()))
         .gap(4.logical_px());
 
     for row_idx in 0..rows {
-        let mut row = Row::new().gap(4.logical_px());
+        let mut row = row().gap(4.logical_px());
         for col_idx in 0..cols {
             let idx = row_idx * cols + col_idx;
             let fill = if idx == 0 && active_tick % 2 == 1 {
@@ -87,7 +87,7 @@ fn build_grid(active_tick: u64, rows: usize, cols: usize, tile_px: f32) -> Colum
                 Color::rgb(46, 52, 64)
             };
             row = row.child(
-                Rect::new()
+                Container::new()
                     .key(("tile", idx))
                     .size((tile_px.logical_px(), tile_px.logical_px()))
                     .fill(fill)

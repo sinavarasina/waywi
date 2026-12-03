@@ -21,6 +21,9 @@ pub struct Text<M = ()> {
     pub(crate) bounds_mode: TextBoundsMode,
     pub(crate) overflow: TextOverflow,
     pub(crate) max_lines: Option<usize>,
+    pub(crate) underline: bool,
+    pub(crate) strikethrough: bool,
+    pub(crate) letter_spacing: LogicalPx,
 }
 
 impl<M: 'static> Text<M> {
@@ -38,6 +41,9 @@ impl<M: 'static> Text<M> {
             bounds_mode: TextBoundsMode::Typographic,
             overflow: TextOverflow::Clip,
             max_lines: None,
+            underline: false,
+            strikethrough: false,
+            letter_spacing: LogicalPx::ZERO,
         }
     }
 
@@ -127,15 +133,39 @@ impl<M: 'static> Text<M> {
         self
     }
 
-    crate::input::impl_common_builders!();
+    /// Enables or disables single-line underline decoration.
+    pub fn underline(mut self, underline: bool) -> Self {
+        self.underline = underline;
+        self
+    }
+
+    /// Enables or disables horizontal strikethrough decoration.
+    pub fn strikethrough(mut self, strikethrough: bool) -> Self {
+        self.strikethrough = strikethrough;
+        self
+    }
+
+    /// Sets additional horizontal tracking between glyphs in logical pixels (may be negative).
+    pub fn letter_spacing(mut self, spacing: LogicalPx) -> Self {
+        self.letter_spacing = spacing;
+        self
+    }
 
     /// Maps emitted messages into a parent message type `N`.
     pub fn map<N: 'static, F>(self, f: F) -> Text<N>
     where
         F: Fn(M) -> N + 'static,
     {
+        let mapper = crate::arena::FrameSharedFn::new(f);
+        self.map_with(&mapper)
+    }
+
+    pub(crate) fn map_with<N: 'static>(
+        self,
+        mapper: &crate::arena::FrameSharedFn<M, N>,
+    ) -> Text<N> {
         Text {
-            common: self.common.map(f),
+            common: self.common.map_with(mapper),
             content: self.content,
             spans: self.spans,
             font_size: self.font_size,
@@ -146,6 +176,18 @@ impl<M: 'static> Text<M> {
             bounds_mode: self.bounds_mode,
             overflow: self.overflow,
             max_lines: self.max_lines,
+            underline: self.underline,
+            strikethrough: self.strikethrough,
+            letter_spacing: self.letter_spacing,
         }
     }
 }
+
+impl<M> crate::input::SealedElement<M> for Text<M> {
+    #[inline]
+    fn common_props_mut(&mut self) -> &mut crate::input::CommonProps<M> {
+        &mut self.common
+    }
+}
+
+impl<M: 'static> crate::input::ElementProps<M> for Text<M> {}

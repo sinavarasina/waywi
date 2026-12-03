@@ -1,5 +1,7 @@
 pub(crate) mod animation;
+pub(crate) mod compose;
 pub(crate) mod diff;
+pub(crate) mod focus;
 pub(crate) mod layout;
 pub(crate) mod node_id;
 pub(crate) mod surface;

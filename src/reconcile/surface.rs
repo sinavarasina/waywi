@@ -3,13 +3,16 @@ use std::time::Instant;
 use crate::arena::FrameSharedFn;
 use crate::geometry::{Bounds, BufferRect, LogicalPx, LogicalSize, Point, ScaleFactor};
 use crate::input::{
-    CursorShape, DndEvent, GestureEvent, HitTestNode, ImeEvent, KeyEvent, Modifiers, MouseButton,
-    NodeId, PointerEvent, RelativePointerEvent, ScrollEvent, TabletEvent, TabletToolEventKind,
-    TabletToolId, TouchEvent, TouchPhase, hit_test, hit_test_cursor, hit_test_gesture,
-    hit_test_pointer_and_cursor, hit_test_scroll, hit_test_tablet, hit_test_touch,
+    CursorShape, DndEvent, ElementKey, GestureEvent, HitTestNode, ImeEvent, Key, KeyEvent,
+    Modifiers, MouseButton, NodeId, PointerEvent, RelativePointerEvent, ScrollEvent, TabletEvent,
+    TabletToolEventKind, TabletToolId, TouchEvent, TouchPhase, hit_test, hit_test_cursor,
+    hit_test_focusable, hit_test_gesture, hit_test_pointer_and_cursor, hit_test_scroll,
+    hit_test_tablet, hit_test_touch,
 };
 use crate::render::{DrawCommand, RetainedNode};
 pub(crate) use crate::surface::{RetainedSurfaceKey, SurfaceSpec};
+
+use super::focus;
 
 /// Retained state for one live visible surface.
 pub(crate) struct RetainedSurface<M> {
@@ -20,6 +23,8 @@ pub(crate) struct RetainedSurface<M> {
     pub(crate) hit_nodes: Vec<HitTestNode<M>>,
     pub(crate) has_custom_cursors: bool,
     pub(crate) hovered_node: Option<NodeId>,
+    pub(crate) focused_node: Option<NodeId>,
+    pub(crate) focused_key: Option<ElementKey>,
     pub(crate) on_close: Option<M>,
     pub(crate) on_key: Option<FrameSharedFn<KeyEvent, Option<M>>>,
     pub(crate) on_ime: Option<FrameSharedFn<ImeEvent, Option<M>>>,
@@ -72,6 +77,9 @@ impl<M: 'static> RetainedSurface<M> {
             on_click: node.handlers.on_click.clone(),
             on_pointer: None,
             on_surface: None,
+            on_blur: None,
+            on_focus: None,
+            focus_changed: false,
             #[cfg(any(
                 feature = "pipewire",
                 feature = "pulseaudio",
@@ -82,9 +90,10 @@ impl<M: 'static> RetainedSurface<M> {
         }
     }
 
-    /// Dispatches a pointer button press at `pos` against hit-tested nodes.
+    /// Dispatches a pointer button press at `pos` against hit-tested nodes and updates focus if a
+    /// focusable element (or descendant thereof) was pressed.
     pub(crate) fn dispatch_pointer_down_at(
-        &self,
+        &mut self,
         pos: Point,
         button: MouseButton,
         modifiers: Modifiers,
@@ -92,9 +101,22 @@ impl<M: 'static> RetainedSurface<M> {
     where
         M: Clone,
     {
+        let focus_hit = hit_test_focusable(&self.hit_nodes, pos);
         let Some((node, local)) = hit_test(&self.hit_nodes, pos) else {
-            return PointerDispatch::default();
+            let (focus_changed, on_blur, on_focus) = focus::apply_focus_change(
+                &self.roots,
+                &mut self.focused_node,
+                &mut self.focused_key,
+                focus_hit,
+            );
+            return PointerDispatch {
+                on_blur,
+                on_focus,
+                focus_changed,
+                ..PointerDispatch::default()
+            };
         };
+        let hit_id = node.node_id;
         let on_pointer = node.handlers.on_pointer_down.as_ref().and_then(|h| {
             h.call(PointerEvent {
                 position: pos,
@@ -103,18 +125,125 @@ impl<M: 'static> RetainedSurface<M> {
                 modifiers,
             })
         });
+        let on_click = node.handlers.on_click.clone();
+        #[cfg(any(
+            feature = "pipewire",
+            feature = "pulseaudio",
+            feature = "alsa",
+            feature = "audio-playback"
+        ))]
+        let click_sound = node.handlers.on_click_sound;
+
+        let target_focus = focus::find_focusable_ancestor_for_id(&self.roots, hit_id).or(focus_hit);
+        let (focus_changed, on_blur, on_focus) = focus::apply_focus_change(
+            &self.roots,
+            &mut self.focused_node,
+            &mut self.focused_key,
+            target_focus,
+        );
+
         PointerDispatch {
-            on_click: node.handlers.on_click.clone(),
+            on_click,
             on_pointer,
             on_surface: None,
+            on_blur,
+            on_focus,
+            focus_changed,
             #[cfg(any(
                 feature = "pipewire",
                 feature = "pulseaudio",
                 feature = "alsa",
                 feature = "audio-playback"
             ))]
-            click_sound: node.handlers.on_click_sound,
+            click_sound,
         }
+    }
+
+    /// Programmatically focuses the retained focusable element matching `element_key`.
+    pub(crate) fn focus_element_key(
+        &mut self,
+        element_key: ElementKey,
+    ) -> (bool, Option<M>, Option<M>)
+    where
+        M: Clone,
+    {
+        let Some(target) = focus::find_focusable_by_key(&self.roots, element_key) else {
+            return (false, None, None);
+        };
+        let target_id = target.node_id;
+        focus::apply_focus_change(
+            &self.roots,
+            &mut self.focused_node,
+            &mut self.focused_key,
+            Some(target_id),
+        )
+    }
+
+    /// Clears keyboard focus on this surface, returning `(changed, on_blur)`.
+    pub(crate) fn blur_focus(&mut self) -> (bool, Option<M>)
+    where
+        M: Clone,
+    {
+        let (changed, on_blur, _) = focus::apply_focus_change(
+            &self.roots,
+            &mut self.focused_node,
+            &mut self.focused_key,
+            None,
+        );
+        (changed, on_blur)
+    }
+
+    /// Dispatches a keyboard event:
+    /// 1. Focused element's `.on_key(...)` handler (if `Some(msg)`, consumes event).
+    /// 2. `Tab` / `Shift+Tab` focus ring traversal (respecting `Container::focus_scope(true)`).
+    /// 3. Surface-level `.on_key(...)` fallback.
+    ///
+    /// Returns `(handled, focus_changed)`.
+    pub(crate) fn dispatch_key(&mut self, event: KeyEvent, out_msgs: &mut Vec<M>) -> (bool, bool)
+    where
+        M: Clone,
+    {
+        if let Some(fid) = self.focused_node
+            && let Some(node) = focus::find_node_by_id(&self.roots, fid)
+            && let Some(on_key) = node.cold.as_deref().and_then(|c| c.on_key.as_ref())
+            && let Some(msg) = on_key.call(event.clone())
+        {
+            out_msgs.push(msg);
+            return (true, false);
+        }
+
+        if event.key == Key::Tab
+            && !event
+                .modifiers
+                .intersects(Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER)
+        {
+            let reverse = event.modifiers.contains(Modifiers::SHIFT);
+            let next = focus::advance_focus(&self.roots, self.focused_node, reverse);
+            if next.is_some() {
+                let (changed, on_blur, on_focus) = focus::apply_focus_change(
+                    &self.roots,
+                    &mut self.focused_node,
+                    &mut self.focused_key,
+                    next,
+                );
+                if let Some(m) = on_blur {
+                    out_msgs.push(m);
+                }
+                if let Some(m) = on_focus {
+                    out_msgs.push(m);
+                }
+                return (true, changed);
+            }
+        }
+
+        if let Some(ref on_key) = self.on_key
+            && let Some(msg) = on_key.call(event)
+        {
+            out_msgs.push(msg);
+            return (true, false);
+        }
+
+        (false, false)
     }
 
     /// Dispatches a pointer button release at `pos` against hit-tested nodes and surface fallback.
@@ -146,6 +275,9 @@ impl<M: 'static> RetainedSurface<M> {
             on_click: None,
             on_pointer,
             on_surface,
+            on_blur: None,
+            on_focus: None,
+            focus_changed: false,
             #[cfg(any(
                 feature = "pipewire",
                 feature = "pulseaudio",
@@ -436,6 +568,9 @@ pub(crate) struct PointerDispatch<M> {
     pub(crate) on_click: Option<M>,
     pub(crate) on_pointer: Option<M>,
     pub(crate) on_surface: Option<M>,
+    pub(crate) on_blur: Option<M>,
+    pub(crate) on_focus: Option<M>,
+    pub(crate) focus_changed: bool,
     #[cfg(any(
         feature = "pipewire",
         feature = "pulseaudio",
@@ -451,6 +586,9 @@ impl<M> Default for PointerDispatch<M> {
             on_click: None,
             on_pointer: None,
             on_surface: None,
+            on_blur: None,
+            on_focus: None,
+            focus_changed: false,
             #[cfg(any(
                 feature = "pipewire",
                 feature = "pulseaudio",
@@ -493,8 +631,8 @@ pub(crate) struct TabletDispatch<M> {
 }
 
 /// Output of one reconciliation pass across all declared surfaces.
-#[derive(Debug, Default)]
-pub(crate) struct ReconcileReport {
+#[derive(Debug)]
+pub(crate) struct ReconcileReport<M> {
     pub(crate) removed_surfaces: Vec<RetainedSurfaceKey>,
     pub(crate) created_surfaces: Vec<RetainedSurfaceKey>,
     pub(crate) updated_surfaces: Vec<RetainedSurfaceKey>,
@@ -502,4 +640,22 @@ pub(crate) struct ReconcileReport {
     pub(crate) skipped_memo_elements: usize,
     pub(crate) retired_node_ids: Vec<NodeId>,
     pub(crate) next_animation_deadline: Option<Instant>,
+    pub(crate) layout_events: Vec<M>,
+    pub(crate) focus_events: Vec<M>,
+}
+
+impl<M> Default for ReconcileReport<M> {
+    fn default() -> Self {
+        Self {
+            removed_surfaces: Vec::new(),
+            created_surfaces: Vec::new(),
+            updated_surfaces: Vec::new(),
+            skipped_memo_surfaces: 0,
+            skipped_memo_elements: 0,
+            retired_node_ids: Vec::new(),
+            next_animation_deadline: None,
+            layout_events: Vec::new(),
+            focus_events: Vec::new(),
+        }
+    }
 }

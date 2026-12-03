@@ -21,6 +21,7 @@ pub(crate) struct HitTestNode<M> {
     pub(crate) z_index: i32,
     pub(crate) paint_order: usize,
     pub(crate) cursor: Option<CursorShape>,
+    pub(crate) focusable: bool,
     pub(crate) handlers: EventHandlers<M>,
 }
 
@@ -99,6 +100,15 @@ pub(crate) fn hit_test<M: 'static>(
     point: Point,
 ) -> Option<(&HitTestNode<M>, Point)> {
     hit_test_where(nodes, point, |n| n.handlers.has_pointer_handlers())
+}
+
+/// Hit-tests surface-local `point` against retained `.focusable(true)` nodes, returning the
+/// topmost matching `NodeId`.
+pub(crate) fn hit_test_focusable<M: 'static>(
+    nodes: &[HitTestNode<M>],
+    point: Point,
+) -> Option<NodeId> {
+    hit_test_where(nodes, point, |n| n.focusable).map(|(n, _)| n.node_id)
 }
 
 /// Hit-tests surface-local `point` against retained nodes that declare an explicit [`CursorShape`],
