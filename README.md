@@ -55,19 +55,14 @@ impl Application for CounterApp {
                 .keyboard_interactivity(KeyboardInteractivity::OnDemand)
                 .on_key(|ev| (ev.key == Key::Escape).then_some(Msg::Quit))
                 .child(
-                    Rect::new()
+                    row()
                         .size(Size::fill())
+                        .align(Align::Center)
+                        .justify(Justify::Center)
                         .fill(Color::rgba(30, 34, 42, 235))
                         .corner_radius(12.logical_px())
-                        .on_click(Msg::Inc),
-                )
-                .child(
-                    Text::new(format!("Clicks: {}", state.count))
-                        .position(Position::relative_to_parent(
-                            Percent::new(50.0),
-                            Percent::new(50.0),
-                        ))
-                        .anchor(ElementAnchor::Center),
+                        .on_click(Msg::Inc)
+                        .child(Text::new(format!("Clicks: {}", state.count))),
                 ),
         );
         surfaces
