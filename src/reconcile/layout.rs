@@ -23,6 +23,7 @@ pub(crate) struct LayoutScratch {
     pub(super) main_overrides: Vec<Option<LogicalPx>>,
     pub(super) measured: Vec<LogicalSize>,
     pub(super) wrap_items: Vec<usize>,
+    pub(super) wrap_runs: Vec<(usize, usize, LogicalPx, LogicalPx)>,
     pub(super) grid_col_sizes: Vec<LogicalPx>,
     pub(super) grid_row_sizes: Vec<LogicalPx>,
     pub(super) grid_cells: Vec<(usize, usize, usize, usize, usize)>,
@@ -312,6 +313,7 @@ fn measure_node_intrinsic_ex<M: 'static, R: RenderBackend>(
                         run_gap,
                         align,
                         justify,
+                        align_content,
                         wrap,
                     } => {
                         let params = FlexParams {
@@ -320,6 +322,7 @@ fn measure_node_intrinsic_ex<M: 'static, R: RenderBackend>(
                             run_gap: *run_gap,
                             align: *align,
                             justify: *justify,
+                            align_content: *align_content,
                             wrap: *wrap,
                         };
                         measure_flex(&mut node.children, params, pad_w, pad_h, avail, ctx)
@@ -569,6 +572,7 @@ pub(super) fn layout_node_children<M: 'static, R: RenderBackend>(
             run_gap,
             align,
             justify,
+            align_content,
             wrap,
         } => {
             let params = FlexParams {
@@ -577,6 +581,7 @@ pub(super) fn layout_node_children<M: 'static, R: RenderBackend>(
                 run_gap: *run_gap,
                 align: *align,
                 justify: *justify,
+                align_content: *align_content,
                 wrap: *wrap,
             };
             layout_flex(&mut node.children, inner_rect, params, ctx);

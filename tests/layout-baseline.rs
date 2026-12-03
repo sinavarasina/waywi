@@ -1019,6 +1019,134 @@ fn golden_wrap_layout_horizontal_vertical_and_auto_cross() {
     assert_bounds(find_by_key(&tree, "v2"), 256.0, 0.0, 25.0, 45.0, "vwrap v2");
 }
 
+#[test]
+fn golden_wrap_align_content_variants() {
+    struct AlignContentApp;
+    impl Application for AlignContentApp {
+        type State = Justify;
+        type Message = Justify;
+        fn init(_: &mut EffectCtx<'_, Justify>) -> Result<Justify> {
+            Ok(Justify::Start)
+        }
+        fn update(state: &mut Justify, msg: Justify, _: &mut EffectCtx<'_, Justify>) -> Result<()> {
+            *state = msg;
+            Ok(())
+        }
+        fn view(state: &Justify) -> Surfaces<Justify> {
+            // Container 100x120, run_gap=10, 2 wrapped rows of 80x20 (each wraps to its own line):
+            // total_runs_cross = 40, total_run_gaps = 10 -> free_cross = 120 - 50 = 70.
+            let mut s = Surfaces::new();
+            s.push(
+                Surface::floating("ac", Output::Primary)
+                    .size((200.logical_px(), 200.logical_px()))
+                    .child(
+                        Container::wrap(Axis::Horizontal)
+                            .key("wrap")
+                            .size((100.logical_px(), 120.logical_px()))
+                            .run_gap(10.logical_px())
+                            .align_content(*state)
+                            .child(
+                                Container::new()
+                                    .key("r0")
+                                    .size((80.logical_px(), 20.logical_px())),
+                            )
+                            .child(
+                                Container::new()
+                                    .key("r1")
+                                    .size((80.logical_px(), 20.logical_px())),
+                            ),
+                    ),
+            );
+            s
+        }
+    }
+
+    let mut rt = software_rt::<AlignContentApp>();
+    // Start: y0 = 0, y1 = 20 + 10 = 30.
+    rt.step().unwrap();
+    let tree = rt.surface_node_layout("ac").unwrap();
+    assert_bounds(find_by_key(&tree, "r0"), 0.0, 0.0, 80.0, 20.0, "Start r0");
+    assert_bounds(find_by_key(&tree, "r1"), 0.0, 30.0, 80.0, 20.0, "Start r1");
+
+    // Center: cross_start = 70/2 = 35 -> y0 = 35, y1 = 65.
+    rt.enqueue(Justify::Center);
+    rt.step().unwrap();
+    let tree = rt.surface_node_layout("ac").unwrap();
+    assert_bounds(find_by_key(&tree, "r0"), 0.0, 35.0, 80.0, 20.0, "Center r0");
+    assert_bounds(find_by_key(&tree, "r1"), 0.0, 65.0, 80.0, 20.0, "Center r1");
+
+    // End: cross_start = 70 -> y0 = 70, y1 = 100.
+    rt.enqueue(Justify::End);
+    rt.step().unwrap();
+    let tree = rt.surface_node_layout("ac").unwrap();
+    assert_bounds(find_by_key(&tree, "r0"), 0.0, 70.0, 80.0, 20.0, "End r0");
+    assert_bounds(find_by_key(&tree, "r1"), 0.0, 100.0, 80.0, 20.0, "End r1");
+
+    // SpaceBetween: cross_start = 0, extra_run_gap = 70 -> y0 = 0, y1 = 20 + 10 + 70 = 100.
+    rt.enqueue(Justify::SpaceBetween);
+    rt.step().unwrap();
+    let tree = rt.surface_node_layout("ac").unwrap();
+    assert_bounds(
+        find_by_key(&tree, "r0"),
+        0.0,
+        0.0,
+        80.0,
+        20.0,
+        "SpaceBetween r0",
+    );
+    assert_bounds(
+        find_by_key(&tree, "r1"),
+        0.0,
+        100.0,
+        80.0,
+        20.0,
+        "SpaceBetween r1",
+    );
+
+    // SpaceAround: extra = 70/2 = 35, start = 17.5 -> y0 = 17.5, y1 = 17.5 + 20 + 10 + 35 = 82.5.
+    rt.enqueue(Justify::SpaceAround);
+    rt.step().unwrap();
+    let tree = rt.surface_node_layout("ac").unwrap();
+    assert_bounds(
+        find_by_key(&tree, "r0"),
+        0.0,
+        17.5,
+        80.0,
+        20.0,
+        "SpaceAround r0",
+    );
+    assert_bounds(
+        find_by_key(&tree, "r1"),
+        0.0,
+        82.5,
+        80.0,
+        20.0,
+        "SpaceAround r1",
+    );
+
+    // SpaceEvenly: step = 70/3 -> y0 = 23.3333, y1 = 23.3333 + 20 + 10 + 23.3333 = 76.6667.
+    rt.enqueue(Justify::SpaceEvenly);
+    rt.step().unwrap();
+    let tree = rt.surface_node_layout("ac").unwrap();
+    let step = 70.0 / 3.0;
+    assert_bounds(
+        find_by_key(&tree, "r0"),
+        0.0,
+        step,
+        80.0,
+        20.0,
+        "SpaceEvenly r0",
+    );
+    assert_bounds(
+        find_by_key(&tree, "r1"),
+        0.0,
+        step + 30.0 + step,
+        80.0,
+        20.0,
+        "SpaceEvenly r1",
+    );
+}
+
 // ---- 10. Fase 4: Grid layout (Px/Fraction/Auto/Percent tracks, col_span, row_span, implicit rows) ----
 
 #[test]

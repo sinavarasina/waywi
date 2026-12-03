@@ -6,8 +6,7 @@ use std::time::{Duration, Instant};
 use crate::animation::{ExitLayout, MotionPreference, ScalarMotion};
 use crate::arena::FrameVec;
 use crate::asset::AssetCache;
-use crate::geometry::Bounds;
-use crate::input::{ElementKey, NodeId};
+use crate::input::ElementKey;
 use crate::render::retained::{
     NODE_FLAG_GHOST, NODE_FLAG_IS_MEMO_HIT, RetainedTransformTransition,
 };
@@ -15,6 +14,7 @@ use crate::render::{Element, ElementKind, RetainedNode};
 
 use super::diff::Reconciler;
 use super::layout::element_kind_tag;
+use super::pass::PassOutput;
 
 /// Hard safety cap on simultaneous exiting ghost nodes per surface to prevent memory bloat under
 /// rapid churn.
@@ -23,13 +23,10 @@ pub(super) const MAX_GHOSTS_PER_SURFACE: usize = 64;
 /// Absolute maximum wall-clock lifetime of any exiting ghost node before forced cleanup.
 pub(super) const MAX_GHOST_LIFETIME: Duration = Duration::from_secs(5);
 
-pub(super) struct DiffPass<'a> {
+pub(super) struct DiffPass<'a, M> {
     pub(super) assets: &'a AssetCache,
     pub(super) now: Instant,
-    pub(super) dirty_rects: &'a mut Vec<Bounds>,
-    pub(super) skipped_memo: &'a mut usize,
-    pub(super) retired_ids: &'a mut Vec<NodeId>,
-    pub(super) ghost_count: &'a mut usize,
+    pub(super) out: &'a mut PassOutput<M>,
 }
 
 #[inline]
@@ -137,7 +134,7 @@ impl<M: Clone + 'static> Reconciler<M> {
         &mut self,
         declared: FrameVec<Element<M>>,
         prev_nodes: &mut Vec<RetainedNode<M>>,
-        pass: &mut DiffPass<'_>,
+        pass: &mut DiffPass<'_, M>,
     ) -> bool {
         // Fast path: identical sibling count, no ghosts, and matching keys/kind_tags -> update in
         // place with zero Vec/HashMap heap allocations.
@@ -150,11 +147,14 @@ impl<M: Clone + 'static> Reconciler<M> {
             let mut any_layout_dirty = false;
             for (el, prev) in declared.into_iter().zip(prev_nodes.iter_mut()) {
                 if matches!(el.kind, ElementKind::MemoHit { .. }) {
-                    *pass.skipped_memo += 1;
+                    pass.out.skipped_memo += 1;
                     prev.diff_flags = NODE_FLAG_IS_MEMO_HIT;
                 } else if self.update_node_in_place(el, prev, pass) {
                     any_layout_dirty = true;
                 }
+            }
+            if any_layout_dirty {
+                pass.out.needs_layout = true;
             }
             return any_layout_dirty;
         }
@@ -202,7 +202,7 @@ impl<M: Clone + 'static> Reconciler<M> {
                 if let Some(mut retained) = take_by_key(key, &mut prev_slots, &keyed_map)
                     && !retained.is_ghost()
                 {
-                    *pass.skipped_memo += 1;
+                    pass.out.skipped_memo += 1;
                     retained.diff_flags = NODE_FLAG_IS_MEMO_HIT;
                     out.push(retained);
                 }
@@ -259,7 +259,7 @@ impl<M: Clone + 'static> Reconciler<M> {
                 &mut leftover,
                 self.motion_preference,
                 pass.now,
-                pass.ghost_count,
+                &mut pass.out.ghost_count,
             ) {
                 match exit_layout {
                     ExitLayout::InFlow => {
@@ -271,28 +271,24 @@ impl<M: Clone + 'static> Reconciler<M> {
                     }
                 }
             } else {
-                self.retire_node_recursive(leftover, pass.dirty_rects, pass.retired_ids);
+                self.retire_node_recursive(leftover, pass.out);
             }
         }
         out.extend(out_of_flow_ghosts);
 
         *prev_nodes = out;
+        pass.out.needs_layout = true;
         true
     }
 
-    pub(super) fn retire_node_recursive(
-        &mut self,
-        node: RetainedNode<M>,
-        dirty_rects: &mut Vec<Bounds>,
-        out: &mut Vec<NodeId>,
-    ) {
+    pub(super) fn retire_node_recursive(&mut self, node: RetainedNode<M>, out: &mut PassOutput<M>) {
         if node.visible && node.visual.has_paint() {
-            dirty_rects.push(node.visual.dirty_bounds(node.world_bounds));
+            out.push_dirty(node.visual.dirty_bounds(node.world_bounds));
         }
-        out.push(node.node_id);
+        out.retired_ids.push(node.node_id);
         self.node_ids.free(node.node_id);
         for child in node.children {
-            self.retire_node_recursive(child, dirty_rects, out);
+            self.retire_node_recursive(child, out);
         }
     }
 }

@@ -686,13 +686,25 @@ impl<A: Application> HeadlessRuntime<A> {
         }
     }
 
-    /// Returns the currently reconciled [`ImeConfig`] for a retained surface, if present.
+    /// Returns the currently reconciled effective [`ImeConfig`] for a retained surface (taking
+    /// any focused element's `.ime(...)` override into account), if present.
     #[must_use]
     pub fn surface_ime_config(
         &self,
         surface_key: impl crate::surface::IntoSurfaceKey,
     ) -> Option<&ImeConfig> {
         self.surface_by_key(surface_key).map(|surf| &surf.spec.ime)
+    }
+
+    /// Returns how many times the effective [`ImeConfig`] on `surface_key` actually changed and
+    /// would have been committed to Wayland (`zwp_text_input_v3`).
+    #[must_use]
+    pub fn surface_ime_sync_count(
+        &self,
+        surface_key: impl crate::surface::IntoSurfaceKey,
+    ) -> usize {
+        self.surface_by_key(surface_key)
+            .map_or(0, |surf| surf.ime_sync_count)
     }
 
     /// Resolves the effective [`CursorShape`] at surface-local `(x, y)`.

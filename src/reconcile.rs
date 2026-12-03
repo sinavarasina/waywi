@@ -4,6 +4,7 @@ pub(crate) mod diff;
 pub(crate) mod focus;
 pub(crate) mod layout;
 pub(crate) mod node_id;
+pub(crate) mod pass;
 pub(crate) mod surface;
 pub(crate) mod tree;
 

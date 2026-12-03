@@ -163,6 +163,19 @@ impl<M: 'static> Container<M> {
         self
     }
 
+    /// Sets cross-axis distribution of wrapped lines inside a wrapping flex container.
+    ///
+    /// Defaults to [`Justify::Start`]. Has no effect on non-wrapping flex, stack, or grid layouts.
+    pub fn align_content(mut self, align_content: Justify) -> Self {
+        if let Layout::Flex {
+            align_content: ac, ..
+        } = &mut self.layout
+        {
+            *ac = align_content;
+        }
+        self
+    }
+
     /// Sets the fill brush (`Color`, `LinearGradient`, `RadialGradient`, or `Fill`).
     pub fn fill(mut self, fill: impl Into<Fill>) -> Self {
         self.style.fill = fill.into();

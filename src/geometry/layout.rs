@@ -74,6 +74,7 @@ pub enum Layout {
         run_gap: LogicalPx,
         align: Align,
         justify: Justify,
+        align_content: Justify,
         wrap: bool,
     },
     /// Two-dimensional track-based grid layout.
@@ -90,6 +91,7 @@ impl Layout {
             run_gap: LogicalPx::ZERO,
             align: Align::Start,
             justify: Justify::Start,
+            align_content: Justify::Start,
             wrap: false,
         }
     }
@@ -103,6 +105,7 @@ impl Layout {
             run_gap: LogicalPx::ZERO,
             align: Align::Start,
             justify: Justify::Start,
+            align_content: Justify::Start,
             wrap: false,
         }
     }
@@ -116,6 +119,7 @@ impl Layout {
             run_gap: LogicalPx::ZERO,
             align: Align::Start,
             justify: Justify::Start,
+            align_content: Justify::Start,
             wrap: true,
         }
     }

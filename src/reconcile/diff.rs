@@ -18,6 +18,7 @@ use super::layout::{
     resolve_surface_size_from_roots,
 };
 use super::node_id::NodeIdAllocator;
+use super::pass::PassOutput;
 use super::surface::{ReconcileReport, RetainedSurface, RetainedSurfaceKey, SurfaceSpec};
 use super::tree::DiffPass;
 
@@ -51,6 +52,7 @@ struct SurfacePass<'a, M, R> {
     now: Instant,
     seen_keys: HashSet<RetainedSurfaceKey>,
     layout_scratch: LayoutScratch,
+    pass_output: PassOutput<M>,
     report: ReconcileReport<M>,
 }
 
@@ -62,6 +64,7 @@ pub(crate) struct Reconciler<M> {
     pub(crate) motion_preference: crate::animation::MotionPreference,
     seen_keys_scratch: HashSet<RetainedSurfaceKey>,
     layout_scratch: LayoutScratch,
+    pass_output: PassOutput<M>,
 }
 
 impl<M: Clone + 'static> Default for Reconciler<M> {
@@ -79,6 +82,7 @@ impl<M: Clone + 'static> Reconciler<M> {
             motion_preference: crate::animation::MotionPreference::Full,
             seen_keys_scratch: HashSet::new(),
             layout_scratch: LayoutScratch::default(),
+            pass_output: PassOutput::default(),
         }
     }
 
@@ -95,6 +99,7 @@ impl<M: Clone + 'static> Reconciler<M> {
         let mut seen_keys = std::mem::take(&mut self.seen_keys_scratch);
         seen_keys.clear();
         let layout_scratch = std::mem::take(&mut self.layout_scratch);
+        let pass_output = std::mem::take(&mut self.pass_output);
         let mut pass = SurfacePass {
             targets,
             renderer,
@@ -102,6 +107,7 @@ impl<M: Clone + 'static> Reconciler<M> {
             now,
             seen_keys,
             layout_scratch,
+            pass_output,
             report: ReconcileReport::default(),
         };
 
@@ -215,6 +221,7 @@ impl<M: Clone + 'static> Reconciler<M> {
             .drop_canvas_cache_for(&pass.report.retired_node_ids);
         self.seen_keys_scratch = pass.seen_keys;
         self.layout_scratch = pass.layout_scratch;
+        self.pass_output = pass.pass_output;
         pass.report
     }
 
@@ -251,6 +258,7 @@ impl<M: Clone + 'static> Reconciler<M> {
         let mut prev_focused_node = None;
         let mut prev_focused_key = None;
         let mut prev_focused_blur = None;
+        let mut prev_ime_sync_count = 0usize;
         let mut prev_touch_captures = Vec::new();
         let mut prev_tablet_captures = Vec::new();
         let mut prev_spec = None;
@@ -269,6 +277,7 @@ impl<M: Clone + 'static> Reconciler<M> {
             prev_selective_rects = prev.selective_input_rects;
             prev_focused_node = prev.focused_node;
             prev_focused_key = prev.focused_key;
+            prev_ime_sync_count = prev.ime_sync_count;
             prev_focused_blur = prev.focused_node.and_then(|fid| {
                 super::focus::find_node_by_id(&prev.roots, fid)
                     .and_then(|n| n.cold.as_deref())
@@ -284,16 +293,15 @@ impl<M: Clone + 'static> Reconciler<M> {
             prev_tablet_captures = prev.tablet_captures;
         }
 
+        pass.pass_output.clear();
+        std::mem::swap(&mut pass.pass_output.dirty_rects, &mut dirty_rects);
+
         // Pass 1 (Pure Diff, zero geometry): update retained nodes in place when structure matches.
         {
-            let mut ghost_count = 0usize;
             let mut diff_pass = DiffPass {
                 assets: pass.assets,
                 now: pass.now,
-                dirty_rects: &mut dirty_rects,
-                skipped_memo: &mut pass.report.skipped_memo_elements,
-                retired_ids: &mut pass.report.retired_node_ids,
-                ghost_count: &mut ghost_count,
+                out: &mut pass.pass_output,
             };
             self.reconcile_children_diff(surf.children, &mut roots, &mut diff_pass);
         }
@@ -347,18 +355,17 @@ impl<M: Clone + 'static> Reconciler<M> {
 
         // Pass 3 (Pure Compose): compute world affines, world bounds, clips, dirty rects,
         // epsilon-guarded `on_layout` callbacks, and animation deadlines/active flags.
-        let mut anim_deadline: Option<Instant> = None;
-        let mut has_active_transitions = false;
         {
             let mut compose_ctx = ComposeCtx {
                 now: pass.now,
-                dirty_rects: &mut dirty_rects,
-                layout_events: &mut pass.report.layout_events,
-                anim_deadline: &mut anim_deadline,
-                has_active_transitions: &mut has_active_transitions,
+                out: &mut pass.pass_output,
             };
             compose_roots(&mut roots, &mut compose_ctx);
         }
+        std::mem::swap(&mut pass.pass_output.dirty_rects, &mut dirty_rects);
+        let anim_deadline = pass.pass_output.next_deadline;
+        let has_active_transitions = pass.pass_output.has_active_transitions;
+        pass.report.merge_pass(&mut pass.pass_output);
 
         let popup = surf.popup.map(|mut p| {
             p.desired_size = Some(declared_size);
@@ -375,6 +382,24 @@ impl<M: Clone + 'static> Reconciler<M> {
         } else {
             surf.namespace
         };
+
+        let (focused_node, focused_key) = if let Some(fid) = prev_focused_node {
+            if let Some(live) = super::focus::find_node_by_id(&roots, fid)
+                && super::focus::is_node_focusable(live)
+            {
+                (Some(fid), live.key.or(prev_focused_key))
+            } else {
+                if let Some(blur_msg) = prev_focused_blur {
+                    pass.report.focus_events.push(blur_msg);
+                }
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+        let surface_ime = surf.ime;
+        let effective_ime = super::focus::resolve_effective_ime(&roots, focused_node, &surface_ime);
 
         let spec = SurfaceSpec {
             kind: surf.kind,
@@ -403,11 +428,12 @@ impl<M: Clone + 'static> Reconciler<M> {
             accepts_dnd: surf.on_dnd.is_some(),
             dnd_mime_types: surf.dnd_mime_types,
             a11y: surf.a11y,
-            ime: surf.ime,
+            ime: effective_ime,
         };
 
-        let (config_dirty, full_redraw, prev_spec_input_mode) = match prev_spec {
+        let (config_dirty, full_redraw, prev_spec_input_mode, ime_sync_count) = match prev_spec {
             Some(prev) => {
+                let ime_changed = prev.ime != spec.ime;
                 let cfg_dirty = prev.kind != spec.kind
                     || prev.layer != spec.layer
                     || prev.anchor != spec.anchor
@@ -426,15 +452,16 @@ impl<M: Clone + 'static> Reconciler<M> {
                     || prev.pointer_constraint != spec.pointer_constraint
                     || prev.accepts_dnd != spec.accepts_dnd
                     || prev.dnd_mime_types != spec.dnd_mime_types
-                    || prev.ime != spec.ime
+                    || ime_changed
                     || prev_scale != scale;
                 let f_redraw = prev_full_redraw
                     || prev.background != spec.background
                     || prev.logical_size != spec.logical_size
                     || prev_scale != scale;
-                (cfg_dirty, f_redraw, Some(prev.input_mode))
+                let next_ime_syncs = prev_ime_sync_count + usize::from(ime_changed);
+                (cfg_dirty, f_redraw, Some(prev.input_mode), next_ime_syncs)
             }
-            None => (true, true, None),
+            None => (true, true, None, usize::from(spec.ime.enabled)),
         };
 
         let has_custom_cursors = collect_draw_and_hit(&roots, &mut commands, &mut hit_nodes);
@@ -450,20 +477,6 @@ impl<M: Clone + 'static> Reconciler<M> {
         let needs_redraw = prev_needs_redraw || full_redraw || !dirty_rects.is_empty();
 
         let hovered_node = prev_hovered.filter(|id| hit_nodes.iter().any(|n| n.node_id == *id));
-        let (focused_node, focused_key) = if let Some(fid) = prev_focused_node {
-            if let Some(live) = super::focus::find_node_by_id(&roots, fid)
-                && super::focus::is_node_focusable(live)
-            {
-                (Some(fid), live.key.or(prev_focused_key))
-            } else {
-                if let Some(blur_msg) = prev_focused_blur {
-                    pass.report.focus_events.push(blur_msg);
-                }
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
         prev_touch_captures.retain(|(_, id)| hit_nodes.iter().any(|n| n.node_id == *id));
         prev_tablet_captures.retain(|(_, id)| hit_nodes.iter().any(|n| n.node_id == *id));
 
@@ -477,6 +490,8 @@ impl<M: Clone + 'static> Reconciler<M> {
             hovered_node,
             focused_node,
             focused_key,
+            surface_ime,
+            ime_sync_count,
             on_close: surf.on_close,
             on_key: surf.on_key,
             on_ime: surf.on_ime,
@@ -503,13 +518,6 @@ impl<M: Clone + 'static> Reconciler<M> {
             pass.report.created_surfaces.push(rk);
         } else if needs_redraw || config_dirty || input_region_dirty {
             pass.report.updated_surfaces.push(rk);
-        }
-        if let Some(dl) = anim_deadline {
-            pass.report.next_animation_deadline = Some(
-                pass.report
-                    .next_animation_deadline
-                    .map_or(dl, |prev| prev.min(dl)),
-            );
         }
     }
 
@@ -553,6 +561,7 @@ impl<M: Clone + 'static> Reconciler<M> {
         };
 
         let mut layout_scratch = std::mem::take(&mut self.layout_scratch);
+        let mut pass_output = std::mem::take(&mut self.pass_output);
         let frame_seq = self.frame_seq;
         let Self {
             surfaces, node_ids, ..
@@ -575,23 +584,20 @@ impl<M: Clone + 'static> Reconciler<M> {
                 continue;
             }
             let mut changed_frames: Vec<(NodeId, SourceRect)> = Vec::new();
-            let mut surf_deadline: Option<Instant> = None;
-            let mut surf_dirty_rects = Vec::new();
             let mut transitions_changed = false;
-            let mut needs_layout = false;
-            let mut still_active_transitions = false;
+            pass_output.clear();
 
             {
                 let mut tick_ctx = NodeTickCtx {
                     now,
                     tick_transitions,
                     changed_frames: &mut changed_frames,
-                    dirty_rects: &mut surf_dirty_rects,
-                    next_deadline: &mut surf_deadline,
-                    emitted_messages: &mut emitted_messages,
+                    dirty_rects: &mut pass_output.dirty_rects,
+                    next_deadline: &mut pass_output.next_deadline,
+                    emitted_messages: &mut pass_output.layout_events,
                     transitions_changed: &mut transitions_changed,
-                    needs_layout: &mut needs_layout,
-                    has_active_transitions: &mut still_active_transitions,
+                    needs_layout: &mut pass_output.needs_layout,
+                    has_active_transitions: &mut pass_output.has_active_transitions,
                 };
                 for node in &mut surface.roots {
                     tick_node_animations(
@@ -610,15 +616,15 @@ impl<M: Clone + 'static> Reconciler<M> {
                     &mut surface.roots,
                     now,
                     node_ids,
-                    &mut surf_dirty_rects,
-                    &mut all_retired_ids,
-                    &mut needs_layout,
+                    &mut pass_output.dirty_rects,
+                    &mut pass_output.retired_ids,
+                    &mut pass_output.needs_layout,
                 )
             {
                 transitions_changed = true;
             }
 
-            if needs_layout {
+            if pass_output.needs_layout {
                 let mut layout_ctx = LayoutCtx {
                     scale: surface.scale,
                     surface_size: surface.spec.logical_size,
@@ -635,20 +641,23 @@ impl<M: Clone + 'static> Reconciler<M> {
                 );
                 let mut compose_ctx = ComposeCtx {
                     now,
-                    dirty_rects: &mut surf_dirty_rects,
-                    layout_events: &mut emitted_messages,
-                    anim_deadline: &mut surf_deadline,
-                    has_active_transitions: &mut still_active_transitions,
+                    out: &mut pass_output,
                 };
                 compose_roots(&mut surface.roots, &mut compose_ctx);
             }
 
-            surface.next_animation_deadline = surf_deadline;
+            surface.next_animation_deadline = pass_output.next_deadline;
             if tick_transitions {
-                surface.has_active_transitions = still_active_transitions;
+                surface.has_active_transitions = pass_output.has_active_transitions;
             }
-            if let Some(dl) = surf_deadline {
+            if let Some(dl) = pass_output.next_deadline {
                 next_deadline = Some(next_deadline.map_or(dl, |p| p.min(dl)));
+            }
+            if !pass_output.layout_events.is_empty() {
+                emitted_messages.append(&mut pass_output.layout_events);
+            }
+            if !pass_output.retired_ids.is_empty() {
+                all_retired_ids.append(&mut pass_output.retired_ids);
             }
 
             if transitions_changed {
@@ -666,7 +675,9 @@ impl<M: Clone + 'static> Reconciler<M> {
                         surface.input_region_dirty = true;
                     }
                 }
-                surface.dirty_logical_rects.extend(surf_dirty_rects);
+                surface
+                    .dirty_logical_rects
+                    .append(&mut pass_output.dirty_rects);
                 surface.needs_redraw = true;
                 dirty_surfaces.push(rk);
             } else if !changed_frames.is_empty() {
@@ -681,7 +692,9 @@ impl<M: Clone + 'static> Reconciler<M> {
                         *source_rect = Some(next_rect);
                     }
                 }
-                surface.dirty_logical_rects.extend(surf_dirty_rects);
+                surface
+                    .dirty_logical_rects
+                    .append(&mut pass_output.dirty_rects);
                 surface.needs_redraw = true;
                 dirty_surfaces.push(rk);
             }
@@ -691,6 +704,7 @@ impl<M: Clone + 'static> Reconciler<M> {
             renderer.drop_canvas_cache_for(&all_retired_ids);
         }
         self.layout_scratch = layout_scratch;
+        self.pass_output = pass_output;
         (dirty_surfaces, next_deadline, emitted_messages)
     }
 

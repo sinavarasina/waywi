@@ -817,7 +817,10 @@ impl WaylandState {
         key: RetainedSurfaceKey,
         cfg: &crate::input::ImeConfig,
     ) {
-        let Some(wl_id) = self.surfaces.get(&key).map(|s| s.wl_surface_id.clone()) else {
+        let Some(wl_id) = self.surfaces.get_mut(&key).map(|s| {
+            s.spec.ime = cfg.clone();
+            s.wl_surface_id.clone()
+        }) else {
             return;
         };
         // `zwp_text_input_v3.commit()` commits IME state directly; no `wl_surface.commit()` needed.

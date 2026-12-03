@@ -3034,3 +3034,208 @@ fn phase7_focus_ring_trap_pointer_bubble_programmatic_and_removal() {
     assert_eq!(rt.focused_element("win"), None);
     assert_eq!(rt.state().focus.focused(), None);
 }
+
+#[test]
+fn focus_driven_ime_sync_dedup_fallback_and_removal() {
+    struct FocusImeState {
+        show_pw: bool,
+        surface_fallback_enabled: bool,
+    }
+
+    #[derive(Clone)]
+    enum FocusImeMsg {
+        Focus(&'static str),
+        Blur,
+        HidePw,
+        EnableSurfaceFallback,
+    }
+
+    struct FocusImeApp;
+
+    impl Application for FocusImeApp {
+        type State = FocusImeState;
+        type Message = FocusImeMsg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(FocusImeState {
+                show_pw: true,
+                surface_fallback_enabled: false,
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                FocusImeMsg::Focus(k) => ctx.focus("ime-win", k),
+                FocusImeMsg::Blur => ctx.blur("ime-win"),
+                FocusImeMsg::HidePw => state.show_pw = false,
+                FocusImeMsg::EnableSurfaceFallback => state.surface_fallback_enabled = true,
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let shared_cfg = ImeConfig::enabled()
+                .content_purpose(ImeContentPurpose::Normal)
+                .cursor_rect(Bounds::from_xywh(12.0, 34.0, 2.0, 18.0));
+
+            let mut root = column()
+                // Input A: enabled IME without explicit cursor_rect -> inherits world_bounds!
+                .child(
+                    Container::new()
+                        .key("input-auto")
+                        .size((120.logical_px(), 28.logical_px()))
+                        .focusable(true)
+                        .ime(ImeConfig::enabled().content_purpose(ImeContentPurpose::Email)),
+                )
+                // Input B & C: explicit identical ImeConfig -> switching B <-> C must NOT resync!
+                .child(
+                    Container::new()
+                        .key("input-same-1")
+                        .size((120.logical_px(), 28.logical_px()))
+                        .focusable(true)
+                        .ime(shared_cfg.clone()),
+                )
+                .child(
+                    Container::new()
+                        .key("input-same-2")
+                        .size((120.logical_px(), 28.logical_px()))
+                        .focusable(true)
+                        .ime(shared_cfg),
+                )
+                // Non-IME focusable button -> falls back to Surface::ime.
+                .child(
+                    Container::new()
+                        .key("btn")
+                        .size((80.logical_px(), 24.logical_px()))
+                        .focusable(true),
+                );
+
+            if state.show_pw {
+                root = root.child(
+                    Container::new()
+                        .key("input-pw")
+                        .size((120.logical_px(), 28.logical_px()))
+                        .focusable(true)
+                        .ime(
+                            ImeConfig::enabled()
+                                .content_purpose(ImeContentPurpose::Password)
+                                .content_hint(ImeContentHint::SENSITIVE_DATA),
+                        ),
+                );
+            }
+
+            let mut surf = Surface::window("ime-win")
+                .size((240.logical_px(), 200.logical_px()))
+                .child(root);
+            if state.surface_fallback_enabled {
+                surf = surf.ime(ImeConfig::enabled().content_purpose(ImeContentPurpose::Digits));
+            }
+            let mut s = Surfaces::new();
+            s.push(surf);
+            s
+        }
+    }
+
+    let tab = KeyEvent {
+        key: Key::Tab,
+        modifiers: Modifiers::empty(),
+        repeat: false,
+        utf8: None,
+    };
+
+    let mut rt = HeadlessRuntime::<FocusImeApp>::new(Capabilities::default(), vec![]).unwrap();
+    rt.step().unwrap();
+
+    // Initially unfocused -> IME disabled, 0 syncs.
+    assert!(!rt.surface_ime_config("ime-win").unwrap().enabled);
+    assert_eq!(rt.surface_ime_sync_count("ime-win"), 0);
+
+    // 1. Tab focuses "input-auto" -> IME activates with Email purpose and auto world_bounds rect!
+    assert!(rt.key_surface("ime-win", tab.clone()));
+    assert_eq!(
+        rt.focused_element("ime-win"),
+        Some("input-auto".into_element_key())
+    );
+    let cfg = rt.surface_ime_config("ime-win").unwrap();
+    assert!(cfg.enabled);
+    assert_eq!(cfg.content_purpose, ImeContentPurpose::Email);
+    assert_eq!(
+        cfg.cursor_rect,
+        Some(Bounds::from_xywh(0.0, 0.0, 120.0, 28.0))
+    );
+    assert_eq!(rt.surface_ime_sync_count("ime-win"), 1);
+
+    // 2. Tab to "input-same-1" -> config changes -> sync count increments to 2.
+    assert!(rt.key_surface("ime-win", tab.clone()));
+    assert_eq!(
+        rt.focused_element("ime-win"),
+        Some("input-same-1".into_element_key())
+    );
+    assert_eq!(
+        rt.surface_ime_config("ime-win").unwrap().content_purpose,
+        ImeContentPurpose::Normal
+    );
+    assert_eq!(rt.surface_ime_sync_count("ime-win"), 2);
+
+    // 3. Tab to "input-same-2" -> IDENTICAL effective ImeConfig -> MUST NOT re-sync!
+    assert!(rt.key_surface("ime-win", tab.clone()));
+    assert_eq!(
+        rt.focused_element("ime-win"),
+        Some("input-same-2".into_element_key())
+    );
+    assert_eq!(rt.surface_ime_sync_count("ime-win"), 2);
+
+    // 4. Tab to non-IME "btn" -> reverts to surface fallback (disabled) -> sync count 3.
+    assert!(rt.key_surface("ime-win", tab.clone()));
+    assert_eq!(
+        rt.focused_element("ime-win"),
+        Some("btn".into_element_key())
+    );
+    assert!(!rt.surface_ime_config("ime-win").unwrap().enabled);
+    assert_eq!(rt.surface_ime_sync_count("ime-win"), 3);
+
+    // 5. Programmatic ctx.focus("input-pw") -> Password + SENSITIVE_DATA -> sync count 4.
+    rt.enqueue(FocusImeMsg::Focus("input-pw"));
+    rt.step().unwrap();
+    let pw = rt.surface_ime_config("ime-win").unwrap();
+    assert!(pw.enabled);
+    assert_eq!(pw.content_purpose, ImeContentPurpose::Password);
+    assert_eq!(pw.content_hint, ImeContentHint::SENSITIVE_DATA);
+    assert_eq!(rt.surface_ime_sync_count("ime-win"), 4);
+
+    // 6. Removing focused "input-pw" from view reverts to surface fallback (disabled) -> count 5.
+    rt.enqueue(FocusImeMsg::HidePw);
+    rt.step().unwrap();
+    assert_eq!(rt.focused_element("ime-win"), None);
+    assert!(!rt.surface_ime_config("ime-win").unwrap().enabled);
+    assert_eq!(rt.surface_ime_sync_count("ime-win"), 5);
+
+    // 7. Surface fallback Digits + focus/blur cycle: focused element wins, blur restores fallback.
+    rt.enqueue(FocusImeMsg::EnableSurfaceFallback);
+    rt.step().unwrap();
+    assert_eq!(
+        rt.surface_ime_config("ime-win").unwrap().content_purpose,
+        ImeContentPurpose::Digits
+    );
+    assert_eq!(rt.surface_ime_sync_count("ime-win"), 6);
+
+    rt.enqueue(FocusImeMsg::Focus("input-auto"));
+    rt.step().unwrap();
+    assert_eq!(
+        rt.surface_ime_config("ime-win").unwrap().content_purpose,
+        ImeContentPurpose::Email
+    );
+    assert_eq!(rt.surface_ime_sync_count("ime-win"), 7);
+
+    rt.enqueue(FocusImeMsg::Blur);
+    rt.step().unwrap();
+    assert_eq!(
+        rt.surface_ime_config("ime-win").unwrap().content_purpose,
+        ImeContentPurpose::Digits
+    );
+    assert_eq!(rt.surface_ime_sync_count("ime-win"), 8);
+}

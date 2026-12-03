@@ -9,6 +9,7 @@ use crate::render::{RetainedNode, RetainedVisual};
 use crate::sprite::SpriteSourceState;
 
 use super::animation::collect_subtree_animation_state;
+use super::pass::PassOutput;
 
 const LAYOUT_EVENT_EPSILON: f32 = 1e-3;
 
@@ -38,17 +39,7 @@ pub(crate) fn compose_node_affine(
 
 pub(crate) struct ComposeCtx<'a, M> {
     pub(crate) now: Instant,
-    pub(crate) dirty_rects: &'a mut Vec<Bounds>,
-    pub(crate) layout_events: &'a mut Vec<M>,
-    pub(crate) anim_deadline: &'a mut Option<Instant>,
-    pub(crate) has_active_transitions: &'a mut bool,
-}
-
-#[inline]
-fn push_dirty_dedup(dirty_rects: &mut Vec<Bounds>, rect: Bounds) {
-    if dirty_rects.last().copied() != Some(rect) {
-        dirty_rects.push(rect);
-    }
+    pub(crate) out: &'a mut PassOutput<M>,
 }
 
 /// Pass 3 (Compose): computes world affines, world bounds, and clip rects for the retained tree,
@@ -110,7 +101,11 @@ fn compose_node<M: 'static>(
 
     // Fast path for untouched memo-hit subtrees: no geometry, clip, or ancestor visibility change.
     if is_memo_hit && !geom_changed && !parent_vis_or_opacity_changed {
-        collect_subtree_animation_state(node, ctx.anim_deadline, ctx.has_active_transitions);
+        collect_subtree_animation_state(
+            node,
+            &mut ctx.out.next_deadline,
+            &mut ctx.out.has_active_transitions,
+        );
         return;
     }
 
@@ -124,14 +119,17 @@ fn compose_node<M: 'static>(
 
     if is_new {
         if node.visible && node.visual.has_paint() {
-            push_dirty_dedup(ctx.dirty_rects, node.visual.dirty_bounds(next_world_bounds));
+            ctx.out
+                .push_dirty(node.visual.dirty_bounds(next_world_bounds));
         }
     } else if geom_changed || prop_changed || parent_vis_or_opacity_changed {
         if !prev_dirty_emitted && node.visible && node.visual.has_paint() {
-            push_dirty_dedup(ctx.dirty_rects, node.visual.dirty_bounds(node.world_bounds));
+            ctx.out
+                .push_dirty(node.visual.dirty_bounds(node.world_bounds));
         }
         if node.visible && node.visual.has_paint() {
-            push_dirty_dedup(ctx.dirty_rects, node.visual.dirty_bounds(next_world_bounds));
+            ctx.out
+                .push_dirty(node.visual.dirty_bounds(next_world_bounds));
         }
     }
 
@@ -152,7 +150,7 @@ fn compose_node<M: 'static>(
         if should_emit {
             cold.last_emitted_layout = Some(node.bounds);
             if let Some(msg) = cb.call(node.bounds) {
-                ctx.layout_events.push(msg);
+                ctx.out.layout_events.push(msg);
             }
         }
     }
@@ -167,10 +165,10 @@ fn compose_node<M: 'static>(
         ) = (&node.sprite_timeline, &node.visual)
             && let Some(dl) = tl.next_deadline
         {
-            *ctx.anim_deadline = Some(ctx.anim_deadline.map_or(dl, |p| p.min(dl)));
+            ctx.out.next_deadline = Some(ctx.out.next_deadline.map_or(dl, |p| p.min(dl)));
         }
         if node.transitions.as_ref().is_some_and(|t| t.is_active()) {
-            *ctx.has_active_transitions = true;
+            ctx.out.has_active_transitions = true;
         }
     }
 

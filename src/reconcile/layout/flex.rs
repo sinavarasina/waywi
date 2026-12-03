@@ -14,6 +14,7 @@ pub(super) struct FlexParams {
     pub(super) run_gap: LogicalPx,
     pub(super) align: Align,
     pub(super) justify: Justify,
+    pub(super) align_content: Justify,
     pub(super) wrap: bool,
 }
 
@@ -390,7 +391,8 @@ fn layout_flex_wrap<M: 'static, R: RenderBackend>(
     }
 
     let item_count = ctx.scratch.wrap_items.len() - r_base;
-    let mut cursor_cross = LogicalPx::ZERO;
+    let runs_base = ctx.scratch.wrap_runs.len();
+    let mut total_runs_cross = LogicalPx::ZERO;
     let mut start = 0usize;
 
     while start < item_count {
@@ -418,19 +420,42 @@ fn layout_flex_wrap<M: 'static, R: RenderBackend>(
             end += 1;
         }
 
-        let run_len = end - start;
+        total_runs_cross = total_runs_cross + run_cross;
+        ctx.scratch
+            .wrap_runs
+            .push((start, end, run_main, run_cross));
+        start = end;
+    }
+
+    let run_count = ctx.scratch.wrap_runs.len() - runs_base;
+    let avail_cross = if is_row {
+        inner_rect.height
+    } else {
+        inner_rect.width
+    };
+    let total_run_gaps = if run_count > 1 {
+        params.run_gap * ((run_count - 1) as f32)
+    } else {
+        LogicalPx::ZERO
+    };
+    let free_cross = (avail_cross - total_runs_cross - total_run_gaps).max(LogicalPx::ZERO);
+    let (cross_start, extra_run_gap) = justify_offsets(params.align_content, free_cross, run_count);
+    let eff_run_gap = params.run_gap + extra_run_gap;
+    let mut cursor_cross = cross_start;
+
+    for run_i in 0..run_count {
+        let (run_start, run_end, run_main, run_cross) = ctx.scratch.wrap_runs[runs_base + run_i];
+        let run_len = run_end - run_start;
         let free_space = (avail_main - run_main).max(LogicalPx::ZERO);
         let (start_offset, extra_gap) = justify_offsets(params.justify, free_space, run_len);
         let eff_gap = params.gap + extra_gap;
         let mut cursor_main = start_offset;
 
-        for pos in start..end {
+        for pos in run_start..run_end {
             let idx = ctx.scratch.wrap_items[r_base + pos];
             let sz = ctx.scratch.measured[m_base + idx];
             let ch = &mut children[idx];
             let lp = ch.layout_props;
-            // If a wrapped item had Length::Fill on main axis, clamp to avail_main already handled;
-            // if cross axis was Fill, keep resolved size.
             let _ = Length::Fill;
             let (ow, oh) = apply_margin_outer(sz.width, sz.height, lp.margin);
             let (raw_x, raw_y) = if is_row {
@@ -454,10 +479,10 @@ fn layout_flex_wrap<M: 'static, R: RenderBackend>(
             layout_node_children(ch, ctx);
         }
 
-        cursor_cross = cursor_cross + run_cross + params.run_gap;
-        start = end;
+        cursor_cross = cursor_cross + run_cross + eff_run_gap;
     }
 
+    ctx.scratch.wrap_runs.truncate(runs_base);
     ctx.scratch.measured.truncate(m_base);
     ctx.scratch.wrap_items.truncate(r_base);
 }

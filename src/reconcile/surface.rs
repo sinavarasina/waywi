@@ -3,11 +3,11 @@ use std::time::Instant;
 use crate::arena::FrameSharedFn;
 use crate::geometry::{Bounds, BufferRect, LogicalPx, LogicalSize, Point, ScaleFactor};
 use crate::input::{
-    CursorShape, DndEvent, ElementKey, GestureEvent, HitTestNode, ImeEvent, Key, KeyEvent,
-    Modifiers, MouseButton, NodeId, PointerEvent, RelativePointerEvent, ScrollEvent, TabletEvent,
-    TabletToolEventKind, TabletToolId, TouchEvent, TouchPhase, hit_test, hit_test_cursor,
-    hit_test_focusable, hit_test_gesture, hit_test_pointer_and_cursor, hit_test_scroll,
-    hit_test_tablet, hit_test_touch,
+    CursorShape, DndEvent, ElementKey, GestureEvent, HitTestNode, ImeConfig, ImeEvent, Key,
+    KeyEvent, Modifiers, MouseButton, NodeId, PointerEvent, RelativePointerEvent, ScrollEvent,
+    TabletEvent, TabletToolEventKind, TabletToolId, TouchEvent, TouchPhase, hit_test,
+    hit_test_cursor, hit_test_focusable, hit_test_gesture, hit_test_pointer_and_cursor,
+    hit_test_scroll, hit_test_tablet, hit_test_touch,
 };
 use crate::render::{DrawCommand, RetainedNode};
 pub(crate) use crate::surface::{RetainedSurfaceKey, SurfaceSpec};
@@ -25,6 +25,10 @@ pub(crate) struct RetainedSurface<M> {
     pub(crate) hovered_node: Option<NodeId>,
     pub(crate) focused_node: Option<NodeId>,
     pub(crate) focused_key: Option<ElementKey>,
+    /// Declared surface-level `Surface::ime` fallback when no focused element overrides IME.
+    pub(crate) surface_ime: ImeConfig,
+    /// Monotonic count of effective `ImeConfig` transitions on this surface (for dedup testing).
+    pub(crate) ime_sync_count: usize,
     pub(crate) on_close: Option<M>,
     pub(crate) on_key: Option<FrameSharedFn<KeyEvent, Option<M>>>,
     pub(crate) on_ime: Option<FrameSharedFn<ImeEvent, Option<M>>>,
@@ -51,6 +55,19 @@ pub(crate) struct RetainedSurface<M> {
 impl<M: 'static> RetainedSurface<M> {
     pub(crate) fn effective_logical_size(&self) -> LogicalSize {
         self.spec.logical_size
+    }
+
+    /// Recomputes `self.spec.ime` from the currently focused element (falling back to
+    /// `self.surface_ime`). Returns `true` only when the effective [`ImeConfig`] actually changed.
+    pub(crate) fn refresh_effective_ime(&mut self) -> bool {
+        let next = focus::resolve_effective_ime(&self.roots, self.focused_node, &self.surface_ime);
+        if next != self.spec.ime {
+            self.spec.ime = next;
+            self.ime_sync_count += 1;
+            true
+        } else {
+            false
+        }
     }
 
     /// Resolves the effective [`CursorShape`] at surface-local `pos`, checking the topmost
@@ -80,6 +97,7 @@ impl<M: 'static> RetainedSurface<M> {
             on_blur: None,
             on_focus: None,
             focus_changed: false,
+            ime_changed: false,
             #[cfg(any(
                 feature = "pipewire",
                 feature = "pulseaudio",
@@ -109,10 +127,12 @@ impl<M: 'static> RetainedSurface<M> {
                 &mut self.focused_key,
                 focus_hit,
             );
+            let ime_changed = focus_changed && self.refresh_effective_ime();
             return PointerDispatch {
                 on_blur,
                 on_focus,
                 focus_changed,
+                ime_changed,
                 ..PointerDispatch::default()
             };
         };
@@ -141,6 +161,7 @@ impl<M: 'static> RetainedSurface<M> {
             &mut self.focused_key,
             target_focus,
         );
+        let ime_changed = focus_changed && self.refresh_effective_ime();
 
         PointerDispatch {
             on_click,
@@ -149,6 +170,7 @@ impl<M: 'static> RetainedSurface<M> {
             on_blur,
             on_focus,
             focus_changed,
+            ime_changed,
             #[cfg(any(
                 feature = "pipewire",
                 feature = "pulseaudio",
@@ -159,28 +181,31 @@ impl<M: 'static> RetainedSurface<M> {
         }
     }
 
-    /// Programmatically focuses the retained focusable element matching `element_key`.
+    /// Programmatically focuses the retained focusable element matching `element_key`,
+    /// returning `(focus_changed, ime_changed, on_blur, on_focus)`.
     pub(crate) fn focus_element_key(
         &mut self,
         element_key: ElementKey,
-    ) -> (bool, Option<M>, Option<M>)
+    ) -> (bool, bool, Option<M>, Option<M>)
     where
         M: Clone,
     {
         let Some(target) = focus::find_focusable_by_key(&self.roots, element_key) else {
-            return (false, None, None);
+            return (false, false, None, None);
         };
         let target_id = target.node_id;
-        focus::apply_focus_change(
+        let (changed, on_blur, on_focus) = focus::apply_focus_change(
             &self.roots,
             &mut self.focused_node,
             &mut self.focused_key,
             Some(target_id),
-        )
+        );
+        let ime_changed = changed && self.refresh_effective_ime();
+        (changed, ime_changed, on_blur, on_focus)
     }
 
-    /// Clears keyboard focus on this surface, returning `(changed, on_blur)`.
-    pub(crate) fn blur_focus(&mut self) -> (bool, Option<M>)
+    /// Clears keyboard focus on this surface, returning `(focus_changed, ime_changed, on_blur)`.
+    pub(crate) fn blur_focus(&mut self) -> (bool, bool, Option<M>)
     where
         M: Clone,
     {
@@ -190,7 +215,8 @@ impl<M: 'static> RetainedSurface<M> {
             &mut self.focused_key,
             None,
         );
-        (changed, on_blur)
+        let ime_changed = changed && self.refresh_effective_ime();
+        (changed, ime_changed, on_blur)
     }
 
     /// Dispatches a keyboard event:
@@ -198,8 +224,12 @@ impl<M: 'static> RetainedSurface<M> {
     /// 2. `Tab` / `Shift+Tab` focus ring traversal (respecting `Container::focus_scope(true)`).
     /// 3. Surface-level `.on_key(...)` fallback.
     ///
-    /// Returns `(handled, focus_changed)`.
-    pub(crate) fn dispatch_key(&mut self, event: KeyEvent, out_msgs: &mut Vec<M>) -> (bool, bool)
+    /// Returns `(handled, focus_changed, ime_changed)`.
+    pub(crate) fn dispatch_key(
+        &mut self,
+        event: KeyEvent,
+        out_msgs: &mut Vec<M>,
+    ) -> (bool, bool, bool)
     where
         M: Clone,
     {
@@ -209,7 +239,7 @@ impl<M: 'static> RetainedSurface<M> {
             && let Some(msg) = on_key.call(event.clone())
         {
             out_msgs.push(msg);
-            return (true, false);
+            return (true, false, false);
         }
 
         if event.key == Key::Tab
@@ -226,13 +256,14 @@ impl<M: 'static> RetainedSurface<M> {
                     &mut self.focused_key,
                     next,
                 );
+                let ime_changed = changed && self.refresh_effective_ime();
                 if let Some(m) = on_blur {
                     out_msgs.push(m);
                 }
                 if let Some(m) = on_focus {
                     out_msgs.push(m);
                 }
-                return (true, changed);
+                return (true, changed, ime_changed);
             }
         }
 
@@ -240,10 +271,10 @@ impl<M: 'static> RetainedSurface<M> {
             && let Some(msg) = on_key.call(event)
         {
             out_msgs.push(msg);
-            return (true, false);
+            return (true, false, false);
         }
 
-        (false, false)
+        (false, false, false)
     }
 
     /// Dispatches a pointer button release at `pos` against hit-tested nodes and surface fallback.
@@ -278,6 +309,7 @@ impl<M: 'static> RetainedSurface<M> {
             on_blur: None,
             on_focus: None,
             focus_changed: false,
+            ime_changed: false,
             #[cfg(any(
                 feature = "pipewire",
                 feature = "pulseaudio",
@@ -571,6 +603,8 @@ pub(crate) struct PointerDispatch<M> {
     pub(crate) on_blur: Option<M>,
     pub(crate) on_focus: Option<M>,
     pub(crate) focus_changed: bool,
+    #[cfg_attr(not(feature = "ime"), allow(dead_code))]
+    pub(crate) ime_changed: bool,
     #[cfg(any(
         feature = "pipewire",
         feature = "pulseaudio",
@@ -589,6 +623,7 @@ impl<M> Default for PointerDispatch<M> {
             on_blur: None,
             on_focus: None,
             focus_changed: false,
+            ime_changed: false,
             #[cfg(any(
                 feature = "pipewire",
                 feature = "pulseaudio",
@@ -642,6 +677,24 @@ pub(crate) struct ReconcileReport<M> {
     pub(crate) next_animation_deadline: Option<Instant>,
     pub(crate) layout_events: Vec<M>,
     pub(crate) focus_events: Vec<M>,
+}
+
+impl<M> ReconcileReport<M> {
+    /// Merges one surface's [`PassOutput`](super::pass::PassOutput) into the frame report,
+    /// draining its per-surface buffers while leaving their heap capacities intact for reuse.
+    pub(crate) fn merge_pass(&mut self, pass: &mut super::pass::PassOutput<M>) {
+        self.skipped_memo_elements += pass.skipped_memo;
+        if !pass.retired_ids.is_empty() {
+            self.retired_node_ids.append(&mut pass.retired_ids);
+        }
+        if !pass.layout_events.is_empty() {
+            self.layout_events.append(&mut pass.layout_events);
+        }
+        if let Some(dl) = pass.next_deadline {
+            self.next_animation_deadline =
+                Some(self.next_animation_deadline.map_or(dl, |prev| prev.min(dl)));
+        }
+    }
 }
 
 impl<M> Default for ReconcileReport<M> {

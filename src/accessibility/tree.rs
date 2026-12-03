@@ -543,6 +543,8 @@ mod tests {
             hovered_node: None,
             focused_node: None,
             focused_key: None,
+            surface_ime: crate::input::ImeConfig::disabled(),
+            ime_sync_count: 0,
             on_close: None,
             on_key: None,
             on_ime: None,

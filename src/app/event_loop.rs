@@ -170,6 +170,13 @@ impl<M: Clone + 'static> LoopRuntime<M> {
         }
 
         let mut flush_wayland = false;
+        #[cfg(feature = "ime")]
+        for rk in post.ime_changed_surfaces {
+            if let Some(surf) = self.core.reconciler.surfaces.get(&rk) {
+                wl.sync_ime_for_surface(rk, &surf.spec.ime);
+                flush_wayland = true;
+            }
+        }
         for (app_id, cb) in post.activation_requests {
             let req_id = self.next_activation_req_id;
             self.next_activation_req_id = self.next_activation_req_id.wrapping_add(1);

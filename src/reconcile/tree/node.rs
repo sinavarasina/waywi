@@ -263,7 +263,7 @@ impl<M: Clone + 'static> Reconciler<M> {
     pub(super) fn build_new_node(
         &mut self,
         el: Element<M>,
-        pass: &mut DiffPass<'_>,
+        pass: &mut DiffPass<'_, M>,
     ) -> RetainedNode<M> {
         let kind_tag = element_kind_tag(&el);
         let common = el.common().expect("non-memo element has common props");
@@ -449,7 +449,7 @@ impl<M: Clone + 'static> Reconciler<M> {
         &mut self,
         el: Element<M>,
         node: &mut RetainedNode<M>,
-        pass: &mut DiffPass<'_>,
+        pass: &mut DiffPass<'_, M>,
     ) -> bool {
         let kind_tag = element_kind_tag(&el);
         let common = el.common().expect("non-memo element has common props");
@@ -685,7 +685,7 @@ impl<M: Clone + 'static> Reconciler<M> {
 
         if !is_container && !node.children.is_empty() {
             for old_child in node.children.drain(..) {
-                self.retire_node_recursive(old_child, pass.dirty_rects, pass.retired_ids);
+                self.retire_node_recursive(old_child, pass.out);
             }
             layout_dirty = true;
         }
@@ -728,8 +728,8 @@ impl<M: Clone + 'static> Reconciler<M> {
             && prev_visible
             && node.visual.has_paint()
         {
-            pass.dirty_rects
-                .push(node.visual.dirty_bounds(node.world_bounds));
+            pass.out
+                .push_dirty(node.visual.dirty_bounds(node.world_bounds));
             flags |= NODE_FLAG_PREV_DIRTY_EMITTED;
         }
 

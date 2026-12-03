@@ -84,7 +84,7 @@ pub(crate) struct MeasureKey {
     pub(crate) scale_120ths: u32,
 }
 
-/// Node-resident intrinsic measurement cache (replaces pointer-keyed `IntrinsicCache`).
+/// Node-resident intrinsic measurement cache keyed by available space and surface scale.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct NodeLayoutCache {
     pub(crate) key: MeasureKey,

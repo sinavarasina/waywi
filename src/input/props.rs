@@ -11,6 +11,7 @@ use crate::text::SharedStr;
 use super::a11y::{AccessibleProps, AccessibleRole};
 use super::cursor::CursorShape;
 use super::events::{EventHandlers, GestureEvent, PointerEvent, ScrollEvent, TouchEvent};
+use super::ime::ImeConfig;
 use super::keys::{ElementKey, IntoElementKey, KeyEvent};
 use super::tablet::TabletEvent;
 
@@ -115,6 +116,7 @@ pub(crate) struct ColdProps<M> {
     pub(crate) on_focus: Option<M>,
     pub(crate) on_blur: Option<M>,
     pub(crate) on_key: Option<FrameSharedFn<KeyEvent, Option<M>>>,
+    pub(crate) ime: Option<ImeConfig>,
 }
 
 impl<M> Default for ColdProps<M> {
@@ -130,6 +132,7 @@ impl<M> Default for ColdProps<M> {
             on_focus: None,
             on_blur: None,
             on_key: None,
+            ime: None,
         }
     }
 }
@@ -155,6 +158,7 @@ impl<M: 'static> ColdProps<M> {
             on_focus: self.on_focus.map(|msg| mapper.call(msg)),
             on_blur: self.on_blur.map(|msg| mapper.call(msg)),
             on_key,
+            ime: self.ime,
         }
     }
 }
@@ -577,6 +581,17 @@ pub trait ElementProps<M: 'static>: SealedElement<M> + Sized {
     /// (`InFlow` or `OutOfFlow`).
     fn exit_with_layout(mut self, transition: PresenceTransition, layout: ExitLayout) -> Self {
         self.common_props_mut().cold_mut().transitions.exit = Some((transition, layout));
+        self
+    }
+
+    /// Associates a Wayland IME (`zwp_text_input_v3`) configuration with this element.
+    ///
+    /// While this element holds runtime keyboard focus (requires `.focusable(true)`), its
+    /// [`ImeConfig`] overrides the parent surface's [`Surface::ime`](crate::surface::Surface::ime)
+    /// configuration. If `config.enabled` is `true` and `config.cursor_rect` is `None`, the
+    /// element's composed `world_bounds` are automatically used as the candidate-window anchor.
+    fn ime(mut self, config: ImeConfig) -> Self {
+        self.common_props_mut().cold_mut().ime = Some(config);
         self
     }
 }

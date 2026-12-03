@@ -38,6 +38,7 @@ fn dispatch_pointer_leave<M: Clone + 'static>(rt: &mut LoopRuntime<M>, key: Reta
 
 fn dispatch_pointer_button<M: Clone + 'static>(
     rt: &mut LoopRuntime<M>,
+    wl: &mut WaylandState,
     key: RetainedSurfaceKey,
     pos: Point,
     button: MouseButton,
@@ -52,6 +53,12 @@ fn dispatch_pointer_button<M: Clone + 'static>(
     } else {
         surf.dispatch_pointer_up_at(pos, button, modifiers)
     };
+    #[cfg(feature = "ime")]
+    if dispatch.ime_changed {
+        wl.sync_ime_for_surface(key, &surf.spec.ime);
+    }
+    #[cfg(not(feature = "ime"))]
+    let _ = wl;
     #[cfg(feature = "accessibility")]
     if dispatch.focus_changed {
         rt.a11y_dirty = true;
@@ -74,6 +81,7 @@ fn dispatch_scroll<M: Clone + 'static>(
 
 fn dispatch_keyboard_key<M: Clone + 'static>(
     rt: &mut LoopRuntime<M>,
+    wl: &mut WaylandState,
     key: RetainedSurfaceKey,
     repeat: bool,
     logical_key: Key,
@@ -90,7 +98,13 @@ fn dispatch_keyboard_key<M: Clone + 'static>(
         utf8: text.map(Into::into),
     };
     let mut out = Vec::new();
-    let (_, focus_changed) = surf.dispatch_key(kev, &mut out);
+    let (_, focus_changed, ime_changed) = surf.dispatch_key(kev, &mut out);
+    #[cfg(feature = "ime")]
+    if ime_changed {
+        wl.sync_ime_for_surface(key, &surf.spec.ime);
+    }
+    #[cfg(not(feature = "ime"))]
+    let _ = (wl, ime_changed);
     #[cfg(feature = "accessibility")]
     if focus_changed {
         rt.a11y_dirty = true;
@@ -247,6 +261,7 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
             } => {
                 dispatch_pointer_button(
                     rt,
+                    wl,
                     key,
                     Point::new(LogicalPx(x), LogicalPx(y)),
                     button,
@@ -307,7 +322,7 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
                 text,
             } => {
                 if pressed {
-                    dispatch_keyboard_key(rt, key, repeat, logical_key, modifiers, text);
+                    dispatch_keyboard_key(rt, wl, key, repeat, logical_key, modifiers, text);
                 }
             }
             WaylandEvent::KeyboardLayoutChanged(info) => {

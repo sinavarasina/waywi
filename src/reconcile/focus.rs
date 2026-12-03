@@ -1,8 +1,32 @@
 //! Per-surface keyboard focus ring traversal, focus-scope trapping, and focus/blur message
 //! resolution over the retained node tree.
 
-use crate::input::{ElementKey, NodeId};
+use crate::input::{ElementKey, ImeConfig, NodeId};
 use crate::render::RetainedNode;
+
+/// Computes the effective [`ImeConfig`] for a surface from its currently focused focusable
+/// element (when it declares `.ime(...)`), falling back to `surface_ime`.
+///
+/// When the focused element provides an enabled [`ImeConfig`] with `cursor_rect == None`, its
+/// composed `world_bounds` are automatically filled in as the candidate-window anchor rectangle.
+#[must_use]
+pub(crate) fn resolve_effective_ime<M>(
+    roots: &[RetainedNode<M>],
+    focused_node: Option<NodeId>,
+    surface_ime: &ImeConfig,
+) -> ImeConfig {
+    if let Some(fid) = focused_node
+        && let Some(node) = find_node_by_id(roots, fid)
+        && is_node_focusable(node)
+        && let Some(mut cfg) = node.cold.as_deref().and_then(|c| c.ime.clone())
+    {
+        if cfg.enabled && cfg.cursor_rect.is_none() {
+            cfg.cursor_rect = Some(node.world_bounds);
+        }
+        return cfg;
+    }
+    surface_ime.clone()
+}
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FocusEntry {

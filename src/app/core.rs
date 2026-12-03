@@ -64,6 +64,8 @@ pub(crate) struct EffectPostWork<M> {
     pub(crate) inline_messages: Vec<M>,
     #[cfg(feature = "accessibility")]
     pub(crate) focus_changed: bool,
+    #[cfg(feature = "ime")]
+    pub(crate) ime_changed_surfaces: Vec<RetainedSurfaceKey>,
     pub(crate) trim_requested: bool,
 }
 
@@ -340,8 +342,9 @@ impl<M: Clone + 'static> CoreEngine<M> {
         }
         #[cfg_attr(not(feature = "accessibility"), allow(unused_mut, unused_variables))]
         let mut focus_changed = false;
+        let mut ime_changed_surfaces = Vec::new();
         for action in focus_actions {
-            if !self.apply_focus_action(action, &mut inline_messages) {
+            if !self.apply_focus_action(action, &mut inline_messages, &mut ime_changed_surfaces) {
                 self.deferred_focus_actions.push(action);
             } else {
                 #[cfg(feature = "accessibility")]
@@ -350,6 +353,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 }
             }
         }
+        #[cfg(not(feature = "ime"))]
+        let _ = ime_changed_surfaces;
 
         (
             result,
@@ -370,6 +375,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 inline_messages,
                 #[cfg(feature = "accessibility")]
                 focus_changed,
+                #[cfg(feature = "ime")]
+                ime_changed_surfaces,
                 trim_requested,
             },
         )
@@ -379,6 +386,7 @@ impl<M: Clone + 'static> CoreEngine<M> {
         &mut self,
         action: crate::effect::FocusAction,
         out_msgs: &mut Vec<M>,
+        ime_changed_surfaces: &mut Vec<RetainedSurfaceKey>,
     ) -> bool {
         let mut matched_surface = false;
         match action {
@@ -388,7 +396,10 @@ impl<M: Clone + 'static> CoreEngine<M> {
                         continue;
                     }
                     matched_surface = true;
-                    let (_, on_blur, on_focus) = surf.focus_element_key(element_key);
+                    let (_, ime_changed, on_blur, on_focus) = surf.focus_element_key(element_key);
+                    if ime_changed && !ime_changed_surfaces.contains(&rk) {
+                        ime_changed_surfaces.push(rk);
+                    }
                     if let Some(m) = on_blur {
                         out_msgs.push(m);
                     }
@@ -403,7 +414,10 @@ impl<M: Clone + 'static> CoreEngine<M> {
                         continue;
                     }
                     matched_surface = true;
-                    let (_, on_blur) = surf.blur_focus();
+                    let (_, ime_changed, on_blur) = surf.blur_focus();
+                    if ime_changed && !ime_changed_surfaces.contains(&rk) {
+                        ime_changed_surfaces.push(rk);
+                    }
                     if let Some(m) = on_blur {
                         out_msgs.push(m);
                     }
@@ -514,8 +528,19 @@ impl<M: Clone + 'static> CoreEngine<M> {
         };
         if !self.deferred_focus_actions.is_empty() {
             let deferred = std::mem::take(&mut self.deferred_focus_actions);
+            let mut deferred_ime_changed = Vec::new();
             for action in deferred {
-                let _ = self.apply_focus_action(action, &mut report.focus_events);
+                let _ = self.apply_focus_action(
+                    action,
+                    &mut report.focus_events,
+                    &mut deferred_ime_changed,
+                );
+            }
+            for rk in deferred_ime_changed {
+                if !report.created_surfaces.contains(&rk) && !report.updated_surfaces.contains(&rk)
+                {
+                    report.updated_surfaces.push(rk);
+                }
             }
         }
         self.memo_store.prune_stale();
