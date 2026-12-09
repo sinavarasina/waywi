@@ -11,6 +11,7 @@ pub mod network;
 pub mod os;
 pub mod privacy;
 pub mod providers;
+pub(crate) mod sampler_worker;
 pub(crate) mod sysfs;
 pub mod time;
 pub mod units;

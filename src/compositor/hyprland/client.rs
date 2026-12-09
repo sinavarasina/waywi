@@ -20,6 +20,23 @@ const MAX_IPC_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 ///
 /// Opens the Unix socket for each request and closes it immediately afterward so no idle file
 /// descriptors are held.
+///
+/// # Blocking I/O
+/// Every query and command method on `HyprlandClient` performs synchronous Unix socket I/O
+/// (bounded by [`Self::with_timeout`], default 2s). In interactive UI callbacks (`init`/`update`),
+/// clone the client handle and offload calls to
+/// [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) so the UI thread never
+/// stalls waiting on the compositor:
+///
+/// ```no_run
+/// # use waywi::compositor::hyprland::HyprlandClient;
+/// # fn example(client: &HyprlandClient) -> waywi::Result<()> {
+/// let client = client.clone();
+/// // ctx.spawn_blocking(move || client.workspaces(), Msg::WorkspacesLoaded);
+/// let _ = client.workspaces()?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct HyprlandClient {
     sockets: HyprlandSockets,
@@ -74,6 +91,10 @@ impl HyprlandClient {
     /// Supports both legacy numeric workspace IDs and Hyprland v0.57+ string-addressed special
     /// and named workspaces (which omit `"id"`), exposing per-workspace `tiledLayout` (`layout`),
     /// `workspace_type`, `address`, `has_fullscreen`, `is_persistent`, and last-window metadata.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; clone the client and run inside
+    /// [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) from UI handlers.
     pub fn workspaces(&self) -> Result<Vec<WorkspaceInfo>> {
         let mut parts = self.batch(&["j/activeworkspace", "j/workspaces"])?;
         let (active, raw_list) = if parts.len() == 2 && parts[1].starts_with('[') {
@@ -103,6 +124,9 @@ impl HyprlandClient {
 
     /// Queries the currently active workspace (`j/activeworkspace`), including its active tiling
     /// layout (`tiledLayout`) and full metadata.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn active_workspace(&self) -> Result<WorkspaceInfo> {
         let raw = self.request("j/activeworkspace")?;
         let mut parsed: WorkspaceInfo = serde_json::from_str(&raw).map_err(|e| {
@@ -115,6 +139,9 @@ impl HyprlandClient {
     }
 
     /// Queries all configured workspace rules (`j/workspacerules`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn workspace_rules(&self) -> Result<Vec<WorkspaceRuleInfo>> {
         let raw = self.request("j/workspacerules")?;
         serde_json::from_str(&raw).map_err(|e| {
@@ -124,6 +151,9 @@ impl HyprlandClient {
 
     /// Queries the global default tiling layout configured under `general:layout` (`dwindle`,
     /// `master`, `monocle`, `scrolling`, or a custom layout plugin).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn default_layout(&self) -> Result<HyprlandLayout> {
         let opt = self.get_option("general:layout")?;
         Ok(opt
@@ -135,6 +165,9 @@ impl HyprlandClient {
 
     /// Updates the global default tiling layout (`general:layout`) at runtime, supporting both
     /// legacy `keyword` and Hyprland v0.55+/v0.57+ `eval hl.config(...)`.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn set_default_layout(&self, layout: &HyprlandLayout) -> Result<()> {
         let raw = layout.as_str();
         if !layout.is_known() || raw.is_empty() {
@@ -149,6 +182,9 @@ impl HyprlandClient {
     /// Sends a layout-specific message (`layoutmsg <message>` on Hyprlang, `hl.dsp.layout(...)`
     /// on HyprLua v0.55+/v0.57+), such as `"togglesplit"`, `"swapsplit"`, `"swapwithmaster"`,
     /// `"orientationnext"`, `"cyclenext"`, or `"swapcol l"`.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn layout_message(&self, message: &str) -> Result<()> {
         validate_arg(message)?;
         let trimmed = message.trim();
@@ -166,6 +202,9 @@ impl HyprlandClient {
     }
 
     /// Queries the active client window (`j/activewindow`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn active_client(&self) -> Result<Option<ClientInfo>> {
         let raw = self.request("j/activewindow")?;
         let trimmed = raw.trim();
@@ -183,6 +222,9 @@ impl HyprlandClient {
     }
 
     /// Queries all open client windows (`j/clients`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn clients(&self) -> Result<Vec<ClientInfo>> {
         let raw = self.request("j/clients")?;
         serde_json::from_str(&raw).map_err(|e| {
@@ -191,6 +233,9 @@ impl HyprlandClient {
     }
 
     /// Queries connected monitors (`j/monitors`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn monitors(&self) -> Result<Vec<MonitorInfo>> {
         let raw = self.request("j/monitors")?;
         serde_json::from_str(&raw).map_err(|e| {
@@ -199,6 +244,9 @@ impl HyprlandClient {
     }
 
     /// Queries input devices (`j/devices`), including active keyboard XKB layouts and mice.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn devices(&self) -> Result<HyprlandDevices> {
         let raw = self.request("j/devices")?;
         serde_json::from_str(&raw).map_err(|e| {
@@ -207,6 +255,9 @@ impl HyprlandClient {
     }
 
     /// Queries running Hyprland build/version metadata (`j/version`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn version(&self) -> Result<HyprlandVersion> {
         let raw = self.request("j/version")?;
         serde_json::from_str(&raw).map_err(|e| {
@@ -215,6 +266,9 @@ impl HyprlandClient {
     }
 
     /// Queries the current global compositor cursor coordinates (`j/cursorpos`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn cursor_pos(&self) -> Result<CursorPos> {
         let raw = self.request("j/cursorpos")?;
         serde_json::from_str(&raw).map_err(|e| {
@@ -224,6 +278,9 @@ impl HyprlandClient {
 
     /// Queries a Hyprland runtime option (`j/getoption <name>`), e.g. `"general:gaps_out"` or
     /// `"decoration:rounding"`.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn get_option(&self, name: &str) -> Result<HyprlandOption> {
         validate_token("option", name)?;
         let raw = self.request(&format!("j/getoption {name}"))?;
@@ -236,6 +293,9 @@ impl HyprlandClient {
 
     /// Switches workspace without spawning a shell, supporting numeric IDs, named/special
     /// workspaces, relative steps, and `"previous"` across both Hyprlang and HyprLua v0.55+.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn switch_workspace<'a>(&self, target: impl Into<WorkspaceTarget<'a>>) -> Result<()> {
         match target.into() {
             WorkspaceTarget::Id(id) => self.dispatch_with_lua_fallback(
@@ -291,6 +351,9 @@ impl HyprlandClient {
 
     /// Moves `workspace` (e.g. `"2"`, `"name:code"`, `"special:magic"`) to `monitor` (e.g.
     /// `"DP-1"`, `"+1"`, `"-1"`, `"l"`, `"r"`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn move_workspace_to_monitor(&self, workspace: &str, monitor: &str) -> Result<()> {
         validate_arg(workspace)?;
         let ws = workspace.trim();
@@ -314,6 +377,9 @@ impl HyprlandClient {
 
     /// Renames workspace `id` to `new_name`. Pass an empty string (`""`) to reset the workspace
     /// back to its default numeric name.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn rename_workspace(&self, id: WorkspaceId, new_name: &str) -> Result<()> {
         validate_arg(new_name)?;
         let trimmed = new_name.trim();
@@ -339,6 +405,9 @@ impl HyprlandClient {
 
     /// Focuses a window matching `selector` (e.g. `"0x55a8f1234560"`, `"address:0x55a8f1234560"`,
     /// `"class:firefox"`, `"pid:1234"`). Raw `"0x..."` addresses are prefixed with `"address:"`.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn focus_window(&self, selector: &str) -> Result<()> {
         let sel = normalize_window_selector(selector)?;
         let escaped = escape_lua_string(&sel);
@@ -351,6 +420,9 @@ impl HyprlandClient {
 
     /// Closes a window matching `selector` (raw `"0x..."` addresses are prefixed with
     /// `"address:"`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn close_window(&self, selector: &str) -> Result<()> {
         let sel = normalize_window_selector(selector)?;
         let escaped = escape_lua_string(&sel);
@@ -363,6 +435,9 @@ impl HyprlandClient {
 
     /// Moves a window matching `selector` to `workspace` (e.g. `"2"`, `"name:code"`,
     /// `"special:magic"`). Set `silent = true` to move without switching workspace focus.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn move_window_to_workspace(
         &self,
         selector: &str,
@@ -396,6 +471,9 @@ impl HyprlandClient {
     }
 
     /// Toggles a special workspace (scratchpad). Pass `None` for the default special workspace.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn toggle_special_workspace(&self, name: Option<&str>) -> Result<()> {
         match name {
             Some(n) if !n.is_empty() => {
@@ -417,6 +495,9 @@ impl HyprlandClient {
 
     /// Sets a Hyprland runtime configuration option (`keyword <key> <value>` on legacy Hyprlang,
     /// automatically falling back to `eval hl.config({ ... })` on Hyprland v0.55+ Lua / v0.57+).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn keyword(&self, key: &str, value: &str) -> Result<()> {
         validate_token("keyword", key)?;
         validate_arg(value)?;
@@ -438,6 +519,9 @@ impl HyprlandClient {
     /// Evaluates a Lua expression inside Hyprland's embedded Lua runtime (`eval <lua_code>`),
     /// supported on Hyprland v0.55+ Lua and v0.57+.
     ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
+    ///
     /// # Trust boundary
     /// Runs on Hyprland's main thread; callers must never pass untrusted input to `eval`.
     pub fn eval(&self, lua_code: &str) -> Result<String> {
@@ -452,6 +536,9 @@ impl HyprlandClient {
 
     /// Executes multiple Hyprland IPC commands in a single Unix socket roundtrip using
     /// `[[BATCH]]cmd1;cmd2;...`, returning one trimmed response per command.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn batch(&self, commands: &[&str]) -> Result<Vec<String>> {
         if commands.is_empty() {
             return Ok(Vec::new());
@@ -479,6 +566,9 @@ impl HyprlandClient {
     }
 
     /// Turns monitor DPMS off (`monitor = None` targets all monitors).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn dpms_off(&self, monitor: Option<&str>) -> Result<()> {
         match monitor {
             Some(m) => {
@@ -498,6 +588,9 @@ impl HyprlandClient {
     }
 
     /// Turns monitor DPMS on (`monitor = None` targets all monitors).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn dpms_on(&self, monitor: Option<&str>) -> Result<()> {
         match monitor {
             Some(m) => {
@@ -547,16 +640,25 @@ impl HyprlandClient {
     }
 
     /// Switches all keyboards to the next XKB layout (`switchxkblayout all next`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn next_keyboard_layout(&self) -> Result<()> {
         self.switch_keyboard_layout_for("all", KeyboardLayoutSwitch::Next)
     }
 
     /// Switches all keyboards to a specific zero-based XKB layout index (`switchxkblayout all <index>`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn switch_keyboard_layout(&self, index: u32) -> Result<()> {
         self.switch_keyboard_layout_for("all", KeyboardLayoutSwitch::Index(index))
     }
 
     /// Sends a typed `switchxkblayout <device> <action>` command directly over `.socket.sock`.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn switch_keyboard_layout_for(
         &self,
         device: &str,
@@ -573,6 +675,9 @@ impl HyprlandClient {
 
     /// Sends a validated Hyprland `dispatch <dispatcher> <arg>` IPC command directly over
     /// `.socket.sock` (no shell execution).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn dispatch(&self, dispatcher: &str, arg: &str) -> Result<()> {
         validate_token("dispatcher", dispatcher)?;
         validate_arg(arg)?;
@@ -597,6 +702,9 @@ impl HyprlandClient {
     }
 
     /// Low-level raw IPC request without shell execution.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     ///
     /// # Trust boundary
     /// Callers must validate untrusted strings before passing them to `raw_command`.

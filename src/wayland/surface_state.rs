@@ -226,6 +226,11 @@ pub(crate) enum WaylandEvent {
     #[cfg(feature = "session-lock")]
     SessionLock(crate::wayland_ext::SessionLockEvent),
     #[cfg(feature = "screencopy")]
+    ScreencopyReady {
+        request_id: u64,
+        raw: crate::wayland::screencopy::RawScreencopyBuffer,
+    },
+    #[cfg(feature = "screencopy")]
     ScreencopyDone {
         request_id: u64,
         result: crate::error::Result<crate::wayland_ext::ScreencopyFrame>,

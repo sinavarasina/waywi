@@ -325,6 +325,7 @@ pub(crate) fn present_dirty_surfaces<M: Clone + 'static>(
     let frame_seq = rt.core.reconciler.frame_seq;
     let renderer = &mut rt.core.renderer;
     let assets = &mut rt.core.assets;
+    let asset_worker = &rt.core.asset_worker;
     let conn = &rt.conn;
     let mut reclaim_candidates: Vec<AssetId> = Vec::new();
 
@@ -342,7 +343,16 @@ pub(crate) fn present_dirty_surfaces<M: Clone + 'static>(
             }
             continue;
         }
-        assets.ensure_decoded_for_commands(&surf.commands);
+        // Non-blocking re-decode for `ReclaimAfterPresent` / trimmed assets on live Wayland:
+        // defer presenting this surface while background decoding is in flight so the compositor
+        // keeps showing the previous intact frame without a 1-frame blank flicker.
+        let (to_redecode, waiting_redecode) = assets.collect_evicted_for_commands(&surf.commands);
+        for (asset_id, source, revision) in to_redecode {
+            asset_worker.submit_redecode(asset_id, source, revision);
+        }
+        if waiting_redecode {
+            continue;
+        }
         let logical_size = surf.effective_logical_size();
         let scale = surf.scale;
         let scene = FrameScene {
@@ -458,6 +468,8 @@ pub(crate) fn shutdown_surfaces<M: Clone + 'static>(
     #[cfg(feature = "clipboard")]
     wl.clipboard.cleanup();
     rt.sub_mgr.cleanup(&rt.loop_handle);
+    rt.core.system_samplers.stop_worker();
     rt.core.system.stop_idle_workers();
+    crate::sync::drain_retired_threads();
     let _ = conn.flush();
 }

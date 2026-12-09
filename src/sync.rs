@@ -1,16 +1,121 @@
 //! Internal Layer-0 synchronization and one-time initialization primitives shared across
 //! background worker subsystems without cross-subsystem coupling.
 
+use std::collections::VecDeque;
 #[cfg(feature = "dbus")]
 use std::future::Future;
 #[cfg(feature = "dbus")]
 use std::pin::Pin;
 #[cfg(feature = "dbus")]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 #[cfg(feature = "dbus")]
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 #[cfg(feature = "dbus")]
 use std::task::{Context, Poll, Waker};
+use std::thread::{self, JoinHandle};
+
+struct ReaperState {
+    pending: VecDeque<JoinHandle<()>>,
+    worker_running: bool,
+    in_flight: usize,
+}
+
+struct ThreadReaper {
+    state: Mutex<ReaperState>,
+    drained: Condvar,
+}
+
+fn global_reaper() -> &'static ThreadReaper {
+    static REAPER: OnceLock<ThreadReaper> = OnceLock::new();
+    REAPER.get_or_init(|| ThreadReaper {
+        state: Mutex::new(ReaperState {
+            pending: VecDeque::new(),
+            worker_running: false,
+            in_flight: 0,
+        }),
+        drained: Condvar::new(),
+    })
+}
+
+/// Retires a background worker [`JoinHandle`] without blocking the calling (UI) thread.
+///
+/// Callers must trigger the worker's stop signal before calling `retire_thread`. If the worker has
+/// already finished, it is joined inline in O(1); otherwise it is handed to a single lazy
+/// `"waywi-reaper"` thread that exits automatically once the queue drains (zero idle threads).
+pub(crate) fn retire_thread(handle: JoinHandle<()>) {
+    if handle.is_finished() {
+        let _ = handle.join();
+        return;
+    }
+    let reaper = global_reaper();
+    let should_spawn = {
+        let mut st = reaper.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending.push_back(handle);
+        if !st.worker_running {
+            st.worker_running = true;
+            true
+        } else {
+            false
+        }
+    };
+    if should_spawn
+        && thread::Builder::new()
+            .name("waywi-reaper".to_owned())
+            .spawn(run_reaper_loop)
+            .is_err()
+    {
+        // Fallback if OS thread creation fails: drain inline so handles are not silently lost.
+        let mut st = reaper.state.lock().unwrap_or_else(|e| e.into_inner());
+        let drained: Vec<JoinHandle<()>> = st.pending.drain(..).collect();
+        st.worker_running = false;
+        reaper.drained.notify_all();
+        drop(st);
+        for h in drained {
+            let _ = h.join();
+        }
+    }
+}
+
+fn run_reaper_loop() {
+    let reaper = global_reaper();
+    loop {
+        let next = {
+            let mut st = reaper.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(h) = st.pending.pop_front() {
+                st.in_flight += 1;
+                Some(h)
+            } else {
+                st.worker_running = false;
+                if st.in_flight == 0 {
+                    reaper.drained.notify_all();
+                }
+                None
+            }
+        };
+        let Some(handle) = next else {
+            return;
+        };
+        let _ = handle.join();
+        let mut st = reaper.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.in_flight = st.in_flight.saturating_sub(1);
+        if st.pending.is_empty() && st.in_flight == 0 {
+            reaper.drained.notify_all();
+        }
+    }
+}
+
+/// Waits until all retired background worker handles have been joined cleanly.
+///
+/// Called only during application shutdown so mid-run unsubscribes never stall the UI thread while
+/// process teardown still exits with zero leaked worker threads.
+pub(crate) fn drain_retired_threads() {
+    let reaper = global_reaper();
+    let mut st = reaper.state.lock().unwrap_or_else(|e| e.into_inner());
+    while !st.pending.is_empty() || st.in_flight > 0 || st.worker_running {
+        st = reaper.drained.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
+}
 
 #[cfg(feature = "pipewire")]
 static PW_INIT: std::sync::Once = std::sync::Once::new();
@@ -143,5 +248,37 @@ impl<T> Future for AsyncReplyFuture<'_, T> {
         }
         guard.waker = Some(cx.waker().clone());
         Poll::Pending
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn retire_thread_returns_immediately_and_drain_waits_for_completion() {
+        let finished = Arc::new(AtomicBool::new(false));
+        let f_cl = Arc::clone(&finished);
+        let handle = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            f_cl.store(true, Ordering::Release);
+        });
+
+        let t0 = Instant::now();
+        retire_thread(handle);
+        assert!(
+            t0.elapsed() < Duration::from_millis(30),
+            "retire_thread must not block caller while worker finishes (took {:?})",
+            t0.elapsed()
+        );
+
+        drain_retired_threads();
+        assert!(
+            finished.load(Ordering::Acquire),
+            "drain_retired_threads must wait until retired worker finishes"
+        );
     }
 }

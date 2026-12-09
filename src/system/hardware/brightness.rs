@@ -373,7 +373,7 @@ impl DdcWorker {
             let _ = tx.send(DdcCmd::Shutdown);
         }
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            crate::sync::retire_thread(j);
         }
         self.refresh_pending.store(false, Ordering::Release);
         if let Ok(mut g) = self.latest.lock() {

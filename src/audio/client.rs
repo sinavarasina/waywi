@@ -16,13 +16,13 @@ use super::types::{
 
 struct RunningWorker {
     sender: Box<dyn AudioCommandSender>,
+    stop_flag: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
 struct AudioClientInner {
     shared: Arc<Mutex<SharedAudioState>>,
     has_pending: Arc<AtomicBool>,
-    stop_flag: Arc<AtomicBool>,
     subscriber_attached: AtomicBool,
     backends: Vec<Box<dyn AudioBackend>>,
     worker: Mutex<Option<RunningWorker>>,
@@ -30,15 +30,15 @@ struct AudioClientInner {
 
 impl AudioClientInner {
     fn stop_worker(&self) {
-        self.stop_flag.store(true, Ordering::Release);
         let running = {
             let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
             guard.take()
         };
         if let Some(mut running) = running {
+            running.stop_flag.store(true, Ordering::Release);
             let _ = running.sender.send(AudioCommand::Shutdown);
             if let Some(handle) = running.join.take() {
-                let _ = handle.join();
+                crate::sync::retire_thread(handle);
             }
         }
         if let Ok(mut shared) = self.shared.lock() {
@@ -93,7 +93,6 @@ impl AudioClient {
             inner: Arc::new(AudioClientInner {
                 shared: Arc::new(Mutex::new(SharedAudioState::new(Arc::clone(&has_pending)))),
                 has_pending,
-                stop_flag: Arc::new(AtomicBool::new(false)),
                 subscriber_attached: AtomicBool::new(false),
                 backends,
                 worker: Mutex::new(None),
@@ -123,13 +122,13 @@ impl AudioClient {
             *guard = None;
         }
 
-        self.inner.stop_flag.store(false, Ordering::Release);
         for backend in &self.inner.backends {
             let shared = Arc::clone(&self.inner.shared);
-            let stop_flag = Arc::clone(&self.inner.stop_flag);
-            if let Some((sender, join)) = backend.start(shared, stop_flag) {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            if let Some((sender, join)) = backend.start(shared, Arc::clone(&stop_flag)) {
                 *guard = Some(RunningWorker {
                     sender,
+                    stop_flag,
                     join: Some(join),
                 });
                 return true;
@@ -471,8 +470,9 @@ mod tests {
             .unwrap();
         client.set_card_profile(45, "pro-audio").unwrap();
 
-        // stop_if_idle shuts down the worker gracefully.
+        // stop_if_idle retires the worker non-blockingly; draining retired threads waits for exit.
         client.stop_if_idle();
+        crate::sync::drain_retired_threads();
         assert_eq!(stops.load(Ordering::Acquire), 1);
         assert!(!client.has_pending());
 
@@ -489,6 +489,7 @@ mod tests {
         assert!(client.ensure_started());
         assert_eq!(starts.load(Ordering::Acquire), 2);
         client.stop_if_idle();
+        crate::sync::drain_retired_threads();
         assert_eq!(stops.load(Ordering::Acquire), 2);
     }
 }

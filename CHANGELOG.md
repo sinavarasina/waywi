@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Changed
+- **End-to-end UI-thread non-blocking runtime hardening (`sync`, `system`, `audio`, `wayland`, `asset`, `effect`, `app`, `compositor`)**:
+  - **Shared lazy `ThreadReaper` (`sync`)**: Mid-run unsubscribe/drop across D-Bus workers (`DbusWorkerHandle`), compositor streams (`StreamWorkerHandle`), `PrivacyMonitor`, `DdcWorker`, `AudioClient` (with per-worker stop flags), and `AudioCaptureWorker` retires handles off-thread via a lazy self-terminating reaper thread (0 idle threads when empty; cleanly drained on app shutdown).
+  - **Off-thread `SystemSamplerWorker` (`system`)**: Moved subscribed I/O system samplers (`Cpu`, `Memory`, `Gpu`, `Disk`, `Network`, `Battery`, `Sensors`, `Uptime`, `Brightness`) onto a single lazy background thread with completion-relative anti-overlap scheduling and latest-only coalescing (0 idle threads when unsubscribed; `Time` and `Privacy` remain O(1) inline; `HeadlessRuntime` keeps deterministic inline sampling).
+  - **Non-blocking `AudioPlayer` & `AudioCaptureWorker` (`audio`)**: Dispatched SFX playback, lazy output driver initialization, and evicted-sound re-decode onto a single lazy background thread (`PlaybackDispatcher`) so `play*()` / `on_click_sound` / `on_hover_sound` return in O(1), and consolidated `Audio::capture` backend probing (`PipeWire -> PulseAudio -> ALSA`) onto one background thread with zero `init_rx.recv()` waits on the UI thread.
+  - **Off-thread screencopy decode (`wayland`, `app`)**: Detached `RawScreencopyBuffer` in `zwlr_screencopy` and `ext_image_copy_capture` `Ready` handlers and offloaded full-frame pixel/transform conversion onto the existing `AsyncTaskWorker`.
+  - **Non-blocking `ReclaimAfterPresent` re-decode (`asset`, `effect`, `reconcile`, `app`)**: Replaced synchronous UI-thread re-decode on live Wayland with deduplicated async re-decode on `AsyncAssetWorker`, deferring surface present while its evicted assets re-decode (preventing blank flicker without stalling other surfaces or input; `HeadlessRuntime` keeps deterministic inline re-decode).
+  - **Explicit `# Blocking` documentation on synchronous compositor IPC (`compositor`, `effect`)**: Added standardized `# Blocking` rustdoc notes and `client.clone()` + `ctx.spawn_blocking(...)` guidance across `HyprlandClient`, `SwayClient`, `CompositorClient`, and `EffectCtx::{hyprland, sway, compositor}` without breaking method names.
+
 ## [0.3.3] - 2026-12-03
 
 ### Breaking Changes

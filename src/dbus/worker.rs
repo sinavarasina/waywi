@@ -36,7 +36,7 @@ impl Drop for DbusWorkerHandle {
     fn drop(&mut self) {
         self.stop.trigger();
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            crate::sync::retire_thread(j);
         }
     }
 }

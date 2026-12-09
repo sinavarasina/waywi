@@ -564,6 +564,7 @@ impl PolyphonicMixer {
         });
     }
 
+    #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
     pub(crate) fn is_empty(&self) -> bool {
         self.voices.is_empty()
     }

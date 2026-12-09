@@ -603,6 +603,11 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Accesses the Hyprland IPC client when running under Hyprland.
+    ///
+    /// # Blocking
+    /// Query and command methods on [`HyprlandClient`](crate::compositor::hyprland::HyprlandClient)
+    /// perform synchronous Unix socket I/O; clone the handle and invoke them inside
+    /// [`Self::spawn_blocking`] from interactive UI callbacks so the UI thread never blocks.
     #[cfg(feature = "hyprland-ipc")]
     pub fn hyprland(&self) -> Result<&crate::compositor::hyprland::HyprlandClient> {
         self.capabilities.require(Capability::HyprlandIpc)?;
@@ -611,6 +616,11 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     }
 
     /// Accesses the Sway IPC client when running under Sway / i3-compatible socket.
+    ///
+    /// # Blocking
+    /// Query and command methods on [`SwayClient`](crate::compositor::sway::SwayClient) perform
+    /// synchronous Unix socket I/O; clone the handle and invoke them inside
+    /// [`Self::spawn_blocking`] from interactive UI callbacks so the UI thread never blocks.
     #[cfg(feature = "sway-ipc")]
     pub fn sway(&self) -> Result<&crate::compositor::sway::SwayClient> {
         self.capabilities.require(Capability::SwayIpc)?;
@@ -620,6 +630,11 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
 
     /// Accesses the optional neutral [`CompositorClient`](crate::compositor::CompositorClient)
     /// over whichever compositor IPC backend is active.
+    ///
+    /// # Blocking
+    /// Methods on [`CompositorClient`](crate::compositor::CompositorClient) perform synchronous
+    /// Unix socket I/O; for non-blocking UI updates, match the underlying backend client, clone
+    /// it, and run the call inside [`Self::spawn_blocking`].
     #[cfg(any(feature = "hyprland-ipc", feature = "sway-ipc"))]
     pub fn compositor(&self) -> Result<crate::compositor::CompositorClient<'_>> {
         #[cfg(feature = "hyprland-ipc")]

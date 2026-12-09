@@ -27,6 +27,23 @@ const MSG_GET_VERSION: u32 = 7;
 ///
 /// Reuses a persistent `UnixStream` connection across queries and automatically reconnects once if
 /// the peer closes or resets the socket.
+///
+/// # Blocking I/O
+/// Every query and command method on `SwayClient` performs synchronous Unix socket I/O (bounded by
+/// [`Self::with_timeout`], default 2s). In interactive UI callbacks (`init`/`update`), clone the
+/// client handle and offload calls to
+/// [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) so the UI thread never
+/// stalls waiting on the compositor:
+///
+/// ```no_run
+/// # use waywi::compositor::sway::SwayClient;
+/// # fn example(client: &SwayClient) -> waywi::Result<()> {
+/// let client = client.clone();
+/// // ctx.spawn_blocking(move || client.workspaces(), Msg::WorkspacesLoaded);
+/// let _ = client.workspaces()?;
+/// # Ok(())
+/// # }
+/// ```
 #[derive(Debug, Clone)]
 pub struct SwayClient {
     socket_path: PathBuf,
@@ -74,24 +91,40 @@ impl SwayClient {
         &self.socket_path
     }
 
+    /// Queries all Sway workspaces (`GET_WORKSPACES`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn workspaces(&self) -> Result<Vec<SwayWorkspace>> {
         let (_, json) = self.request(MSG_GET_WORKSPACES, b"")?;
         serde_json::from_slice(&json)
             .map_err(|e| WaywiError::IpcError(format!("failed to parse Sway workspaces: {e}")))
     }
 
+    /// Queries all Sway outputs (`GET_OUTPUTS`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn outputs(&self) -> Result<Vec<SwayOutput>> {
         let (_, json) = self.request(MSG_GET_OUTPUTS, b"")?;
         serde_json::from_slice(&json)
             .map_err(|e| WaywiError::IpcError(format!("failed to parse Sway outputs: {e}")))
     }
 
+    /// Queries the full Sway container tree JSON (`GET_TREE`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn tree(&self) -> Result<serde_json::Value> {
         let (_, json) = self.request(MSG_GET_TREE, b"")?;
         serde_json::from_slice(&json)
             .map_err(|e| WaywiError::IpcError(format!("failed to parse Sway tree: {e}")))
     }
 
+    /// Queries running Sway version metadata (`GET_VERSION`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn version(&self) -> Result<SwayVersion> {
         let (_, json) = self.request(MSG_GET_VERSION, b"")?;
         serde_json::from_slice(&json)
@@ -99,6 +132,9 @@ impl SwayClient {
     }
 
     /// Switches workspace safely using structured escaping (never `sh -c`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn switch_workspace<'a>(&self, target: impl Into<WorkspaceTarget<'a>>) -> Result<()> {
         let cmd = match target.into() {
             WorkspaceTarget::Id(n) => format!("workspace number {n}"),
@@ -149,12 +185,18 @@ impl SwayClient {
     }
 
     /// Switches all keyboards to the next XKB layout (`input type:keyboard xkb_switch_layout next`).
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn next_keyboard_layout(&self) -> Result<()> {
         self.raw_command("input type:keyboard xkb_switch_layout next")
             .map(|_| ())
     }
 
     /// Switches all keyboards to a specific zero-based XKB layout index.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn switch_keyboard_layout(&self, index: u32) -> Result<()> {
         self.raw_command(&format!("input type:keyboard xkb_switch_layout {index}"))
             .map(|_| ())
@@ -164,6 +206,9 @@ impl SwayClient {
     ///
     /// Returns the raw JSON reply string from Sway after validating that all command outcomes
     /// reported `success: true`.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) in UI handlers.
     pub fn raw_command(&self, command: &str) -> Result<String> {
         let (_, json) = self.request(MSG_RUN_COMMAND, command.as_bytes())?;
         let outcomes: Vec<CommandOutcome> = serde_json::from_slice(&json).map_err(|e| {

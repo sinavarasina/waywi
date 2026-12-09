@@ -59,7 +59,7 @@ pub enum ImageFormat {
 pub use crate::memory::AssetRetention;
 
 #[derive(Debug, Clone)]
-pub(super) enum AssetSource {
+pub(crate) enum AssetSource {
     Path {
         path: PathBuf,
         min_svg_px: u32,
@@ -79,7 +79,7 @@ pub(super) enum AssetSource {
 
 impl AssetSource {
     #[inline]
-    pub(super) const fn is_reclaimable(&self) -> bool {
+    pub(crate) const fn is_reclaimable(&self) -> bool {
         !matches!(self, Self::RawPixels)
     }
 }

@@ -93,6 +93,10 @@ impl<M: Clone + 'static> LoopRuntime<M> {
             let p = ping_tx.clone();
             core.task_worker.set_wakeup(move || p.ping());
         }
+        {
+            let p = ping_tx.clone();
+            core.system_samplers.set_wakeup(move || p.ping());
+        }
         #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
         {
             let p = ping_tx.clone();
@@ -287,7 +291,9 @@ pub(crate) fn run_event_loop<A: Application>(app_cfg: App, conn: Connection) -> 
         #[cfg(feature = "clipboard")]
         wl.clipboard.cleanup();
         rt.sub_mgr.cleanup(&rt.loop_handle);
+        rt.core.system_samplers.stop_worker();
         rt.core.system.stop_idle_workers();
+        crate::sync::drain_retired_threads();
         return Ok(());
     }
 

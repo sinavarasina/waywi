@@ -211,7 +211,7 @@ impl Drop for StreamWorkerHandle {
             let _ = rustix::io::write(&**fd, &1u64.to_ne_bytes());
         }
         if let Some(j) = self.join.take() {
-            let _ = j.join();
+            crate::sync::retire_thread(j);
         }
     }
 }

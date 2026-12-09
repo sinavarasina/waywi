@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -23,6 +23,8 @@ pub(crate) struct AssetCache {
     hash_index: HashMap<u64, AssetId>,
     evicted_count: usize,
     reclaimable_count: usize,
+    in_flight_redecodes: HashSet<AssetId>,
+    failed_redecodes: HashSet<AssetId>,
     default_retention: AssetRetention,
 }
 
@@ -47,6 +49,8 @@ impl AssetCache {
             hash_index: HashMap::new(),
             evicted_count: 0,
             reclaimable_count: 0,
+            in_flight_redecodes: HashSet::new(),
+            failed_redecodes: HashSet::new(),
             default_retention,
         }
     }
@@ -412,6 +416,8 @@ impl AssetCache {
                 AssetSource::RawPixels => 0,
             };
         }
+        self.in_flight_redecodes.remove(&asset.id);
+        self.failed_redecodes.remove(&asset.id);
         let decoded = decode_image_bytes_sized(&bytes, format, preserved_min_svg_px, revision)?;
         let updated = ImageAsset {
             id: asset.id,
@@ -466,6 +472,8 @@ impl AssetCache {
             self.hash_index.remove(&entry.content_hash);
             self.path_index.retain(|_, &mut cached| cached != id);
             self.sized_path_index.retain(|_, &mut cached| cached != id);
+            self.in_flight_redecodes.remove(&id);
+            self.failed_redecodes.remove(&id);
             true
         } else {
             false
@@ -637,6 +645,76 @@ impl AssetCache {
             }
         }
         evicted
+    }
+
+    /// Collects evicted reclaimable assets referenced by `commands` that need background
+    /// re-decoding on the live Wayland path, deduplicating already in-flight jobs.
+    ///
+    /// Returns `(jobs_to_submit, waiting_on_redecode)`. When `waiting_on_redecode` is `true`, the
+    /// caller can defer presenting the surface until the background decode completes (preventing
+    /// a 1-frame blank flicker without blocking the UI thread). Assets whose re-decode previously
+    /// failed are skipped so a missing/corrupt backing file never stalls presentation.
+    ///
+    /// Fast path: single branch (`O(1)`, zero allocations) when `evicted_count == 0`.
+    pub(crate) fn collect_evicted_for_commands(
+        &mut self,
+        commands: &[DrawCommand],
+    ) -> (Vec<(AssetId, AssetSource, u64)>, bool) {
+        if self.evicted_count == 0 {
+            return (Vec::new(), false);
+        }
+        let mut to_submit = Vec::new();
+        let mut waiting = false;
+        for cmd in commands {
+            let PaintPayload::Image { asset, .. } = &cmd.payload else {
+                continue;
+            };
+            let id = asset.id;
+            let Some(entry) = self.entries.get(&id) else {
+                continue;
+            };
+            if entry.image.is_some()
+                || !entry.source.is_reclaimable()
+                || self.failed_redecodes.contains(&id)
+            {
+                continue;
+            }
+            waiting = true;
+            if self.in_flight_redecodes.insert(id) {
+                to_submit.push((id, entry.source.clone(), entry.revision));
+            }
+        }
+        (to_submit, waiting)
+    }
+
+    /// Commits a background re-decode completion for an existing `AssetId`.
+    ///
+    /// Returns `Some(revision)` when surfaces referencing `id` should be marked dirty for
+    /// immediate presentation (either because pixels are now resident or because decoding failed
+    /// and deferred surfaces should proceed without waiting indefinitely).
+    pub(crate) fn commit_redecoded(
+        &mut self,
+        id: AssetId,
+        decoded: Result<DecodedImage>,
+    ) -> Option<u64> {
+        self.in_flight_redecodes.remove(&id);
+        let entry = self.entries.get_mut(&id)?;
+        match decoded {
+            Ok(img) => {
+                self.failed_redecodes.remove(&id);
+                if entry.image.is_none() {
+                    self.evicted_count = self.evicted_count.saturating_sub(1);
+                }
+                entry.width = img.width;
+                entry.height = img.height;
+                entry.image = Some(img);
+                Some(entry.revision)
+            }
+            Err(_) => {
+                self.failed_redecodes.insert(id);
+                Some(entry.revision)
+            }
+        }
     }
 
     /// Ensures every evicted `Image` asset referenced by `commands` has its decoded

@@ -205,6 +205,12 @@ impl Compositor {
 /// Backend-specific [`HyprlandClient`](crate::compositor::hyprland::HyprlandClient) and
 /// [`SwayClient`](crate::compositor::sway::SwayClient) handles remain directly accessible via
 /// matching on this enum or calling the backend-specific `EffectCtx` accessors.
+///
+/// # Blocking I/O
+/// Every method on `CompositorClient` performs synchronous Unix socket I/O against the active
+/// compositor. In interactive UI callbacks (`init`/`update`), clone the underlying backend client
+/// and invoke it inside [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) so
+/// the UI thread never blocks on IPC roundtrips.
 #[derive(Debug, Clone, Copy)]
 pub enum CompositorClient<'a> {
     #[cfg(feature = "hyprland-ipc")]
@@ -215,6 +221,10 @@ pub enum CompositorClient<'a> {
 
 impl<'a> CompositorClient<'a> {
     /// Lists all workspaces reported by the active compositor in neutral form.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; clone the backend client and run inside
+    /// [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) from UI handlers.
     pub fn workspaces(&self) -> Result<Vec<CompositorWorkspace>> {
         match *self {
             #[cfg(feature = "hyprland-ipc")]
@@ -251,6 +261,10 @@ impl<'a> CompositorClient<'a> {
     }
 
     /// Switches workspace on the active compositor using a unified [`WorkspaceTarget`].
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; clone the backend client and run inside
+    /// [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) from UI handlers.
     pub fn switch_workspace<'b>(&self, target: impl Into<WorkspaceTarget<'b>>) -> Result<()> {
         let target = target.into();
         match *self {
@@ -262,6 +276,10 @@ impl<'a> CompositorClient<'a> {
     }
 
     /// Advances all keyboards to the next XKB layout on the active compositor.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; clone the backend client and run inside
+    /// [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) from UI handlers.
     pub fn next_keyboard_layout(&self) -> Result<()> {
         match *self {
             #[cfg(feature = "hyprland-ipc")]
@@ -272,6 +290,10 @@ impl<'a> CompositorClient<'a> {
     }
 
     /// Switches all keyboards to a specific zero-based XKB layout index on the active compositor.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; clone the backend client and run inside
+    /// [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) from UI handlers.
     pub fn switch_keyboard_layout(&self, index: u32) -> Result<()> {
         match *self {
             #[cfg(feature = "hyprland-ipc")]

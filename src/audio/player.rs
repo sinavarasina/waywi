@@ -67,6 +67,83 @@ impl Drop for AliveGuard {
     }
 }
 
+enum DispatchCommand {
+    PlayStored {
+        id: super::sound::SoundId,
+        volume: f32,
+    },
+    PlayRaw {
+        stereo_48k: Arc<[f32]>,
+        volume: f32,
+    },
+    StopAll,
+    Shutdown,
+}
+
+struct PlaybackDispatcher {
+    tx: std::sync::mpsc::Sender<DispatchCommand>,
+    alive: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl PlaybackDispatcher {
+    fn spawn(
+        store: Arc<Mutex<SoundAssetStore>>,
+        driver: Arc<Mutex<Option<Box<dyn PlaybackDriver>>>>,
+    ) -> Option<Self> {
+        let (tx, rx) = std::sync::mpsc::channel::<DispatchCommand>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_worker = Arc::clone(&alive);
+        let join = thread::Builder::new()
+            .name("waywi-audio-play".to_owned())
+            .spawn(move || {
+                let _alive_guard = AliveGuard(alive_worker);
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        DispatchCommand::PlayStored { id, volume } => {
+                            if let Some(buf) = resolve_stereo_from_store(&store, id) {
+                                dispatch_to_driver(&driver, buf, volume);
+                            }
+                        }
+                        DispatchCommand::PlayRaw { stereo_48k, volume } => {
+                            dispatch_to_driver(&driver, stereo_48k, volume);
+                        }
+                        DispatchCommand::StopAll => {
+                            if let Ok(mut guard) = driver.lock()
+                                && let Some(ref mut drv) = *guard
+                            {
+                                drv.send_stop();
+                            }
+                        }
+                        DispatchCommand::Shutdown => break,
+                    }
+                }
+                if let Ok(mut guard) = driver.lock()
+                    && let Some(mut drv) = guard.take()
+                {
+                    drv.shutdown();
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx,
+            alive,
+            join: Some(join),
+        })
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn shutdown(&mut self) {
+        let _ = self.tx.send(DispatchCommand::Shutdown);
+        if let Some(handle) = self.join.take() {
+            crate::sync::retire_thread(handle);
+        }
+    }
+}
+
 /// Audio asset cache and low-latency polyphonic playback engine.
 #[derive(Clone)]
 pub struct AudioPlayer {
@@ -74,13 +151,22 @@ pub struct AudioPlayer {
 }
 
 struct AudioPlayerInner {
-    store: Mutex<SoundAssetStore>,
-    driver: Mutex<Option<Box<dyn PlaybackDriver>>>,
+    store: Arc<Mutex<SoundAssetStore>>,
+    driver: Arc<Mutex<Option<Box<dyn PlaybackDriver>>>>,
+    dispatcher: Mutex<Option<PlaybackDispatcher>>,
 }
 
 impl Drop for AudioPlayerInner {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.driver.lock()
+        let mut had_dispatcher = false;
+        if let Ok(mut guard) = self.dispatcher.lock()
+            && let Some(mut disp) = guard.take()
+        {
+            had_dispatcher = true;
+            disp.shutdown();
+        }
+        if !had_dispatcher
+            && let Ok(mut guard) = self.driver.lock()
             && let Some(mut drv) = guard.take()
         {
             drv.shutdown();
@@ -102,7 +188,7 @@ impl std::fmt::Debug for AudioPlayer {
 
 impl AudioPlayer {
     /// Creates an idle audio player with the default 8 MiB decoded PCM cache budget that opens a
-    /// playback stream lazily on first play.
+    /// playback stream lazily on first play without blocking the calling thread.
     #[must_use]
     pub fn new() -> Self {
         Self::with_cache_limit(DEFAULT_SOUND_CACHE_BYTES)
@@ -113,8 +199,9 @@ impl AudioPlayer {
     pub(crate) fn with_cache_limit(max_bytes: usize) -> Self {
         Self {
             inner: Arc::new(AudioPlayerInner {
-                store: Mutex::new(SoundAssetStore::with_cache_limit(max_bytes)),
-                driver: Mutex::new(None),
+                store: Arc::new(Mutex::new(SoundAssetStore::with_cache_limit(max_bytes))),
+                driver: Arc::new(Mutex::new(None)),
+                dispatcher: Mutex::new(None),
             }),
         }
     }
@@ -232,43 +319,29 @@ impl AudioPlayer {
         store.trim_reclaimable();
     }
 
-    /// Resolves a live [`SoundId`]'s decoded stereo PCM buffer, transparently re-decoding from
-    /// its [`SoundSource`] without holding the store mutex if it was trimmed or LRU-evicted.
+    /// Resolves a live [`SoundId`]'s decoded stereo PCM buffer (test helper exercising the same
+    /// cache/re-decode path used by the background playback dispatcher).
+    #[cfg(test)]
     fn resolve_stereo(&self, id: super::sound::SoundId) -> Option<Arc<[f32]>> {
-        let source = {
-            let mut store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(buf) = store.get_stereo(id) {
-                return Some(buf);
-            }
-            store.source_for(id)?
-        };
-        let decoded = match source {
-            SoundSource::File { path, ext_hint } => {
-                let meta = fs::metadata(&path).ok()?;
-                if meta.len() > MAX_SOUND_FILE_BYTES {
-                    return None;
-                }
-                let bytes = fs::read(&path).ok()?;
-                SoundData::from_vec_with_hint(bytes, ext_hint.as_deref()).ok()?
-            }
-            SoundSource::EncodedBytes(bytes) => SoundData::from_bytes(&bytes).ok()?,
-            SoundSource::Preset(preset) => SoundData::from_preset(preset),
-        };
-        let stereo_48k = decoded.to_stereo_48k_arc();
-        let mut store = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
-        store.restore_stereo(id, stereo_48k)
+        resolve_stereo_from_store(&self.inner.store, id)
     }
 
-    /// Plays a cached [`SoundAsset`] at full volume (`1.0`).
+    /// Plays a cached [`SoundAsset`] at full volume (`1.0`) without blocking the calling thread.
     pub fn play(&self, sound: SoundAsset) {
         self.play_at(sound, 1.0);
     }
 
-    /// Plays a cached [`SoundAsset`] scaled by `volume` (`0.0..=2.0`).
+    /// Plays a cached [`SoundAsset`] scaled by `volume` (`0.0..=2.0`) without blocking the calling
+    /// thread; backend probing and any evicted-asset re-decoding occur on the background playback
+    /// worker thread.
     pub fn play_at(&self, sound: SoundAsset, volume: f32) {
-        if let Some(buf) = self.resolve_stereo(sound.id) {
-            self.enqueue_play(buf, volume);
+        if !volume.is_finite() || volume <= 0.0 {
+            return;
         }
+        self.send_dispatch(DispatchCommand::PlayStored {
+            id: sound.id,
+            volume: volume.clamp(0.0, 2.0),
+        });
     }
 
     /// Plays a [`SoundPlay`] trigger (either a cached [`SoundAsset`] or a [`SoundPreset`]).
@@ -279,10 +352,17 @@ impl AudioPlayer {
         }
     }
 
-    /// Plays an ad-hoc decoded or synthesized [`SoundData`] buffer immediately.
+    /// Plays an ad-hoc decoded or synthesized [`SoundData`] buffer immediately without blocking
+    /// the calling thread on audio backend initialization.
     pub fn play_data(&self, data: &SoundData, volume: f32) {
         let buf = data.to_stereo_48k_arc();
-        self.enqueue_play(buf, volume);
+        if buf.is_empty() || !volume.is_finite() || volume <= 0.0 {
+            return;
+        }
+        self.send_dispatch(DispatchCommand::PlayRaw {
+            stereo_48k: buf,
+            volume: volume.clamp(0.0, 2.0),
+        });
     }
 
     /// Synthesizes (and caches) a [`SoundPreset`] and plays it immediately.
@@ -292,6 +372,11 @@ impl AudioPlayer {
     }
 
     /// Resolves and plays a freedesktop XDG Sound Theme sound if found on the system.
+    ///
+    /// Note: resolving and decoding the sound file from disk is synchronous (same as
+    /// [`Self::load_system_sound`]); prefer pre-loading in `init()` or via
+    /// [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) and calling
+    /// [`Self::play`] in hot interactive paths.
     pub fn play_system_sound(&self, name: &str, volume: f32) -> Result<()> {
         let asset = self.load_system_sound(name)?;
         self.play_at(asset, volume);
@@ -300,10 +385,10 @@ impl AudioPlayer {
 
     /// Stops all currently playing voices immediately.
     pub fn stop_all(&self) {
-        if let Ok(mut guard) = self.inner.driver.lock()
-            && let Some(ref mut drv) = *guard
+        if let Ok(guard) = self.inner.dispatcher.lock()
+            && let Some(ref disp) = *guard
         {
-            drv.send_stop();
+            let _ = disp.tx.send(DispatchCommand::StopAll);
         }
     }
 
@@ -314,22 +399,78 @@ impl AudioPlayer {
         store.get_stereo(id).map(|b| b.len())
     }
 
-    fn enqueue_play(&self, stereo_48k: Arc<[f32]>, volume: f32) {
-        if stereo_48k.is_empty() || !volume.is_finite() || volume <= 0.0 {
-            return;
-        }
-        let mut guard = self.inner.driver.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(|drv| !drv.is_alive())
+    fn send_dispatch(&self, cmd: DispatchCommand) {
+        let mut guard = self
+            .inner
+            .dispatcher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|d| !d.is_alive())
             && let Some(mut dead) = guard.take()
         {
             dead.shutdown();
         }
         if guard.is_none() {
-            *guard = start_playback_driver();
+            *guard = PlaybackDispatcher::spawn(
+                Arc::clone(&self.inner.store),
+                Arc::clone(&self.inner.driver),
+            );
         }
-        if let Some(ref mut drv) = *guard {
-            drv.send_play(stereo_48k, volume.clamp(0.0, 2.0));
+        if let Some(ref disp) = *guard {
+            let _ = disp.tx.send(cmd);
         }
+    }
+}
+
+/// Resolves a live [`SoundId`]'s decoded stereo PCM buffer, transparently re-decoding from its
+/// [`SoundSource`] without holding the store mutex if it was trimmed or LRU-evicted.
+fn resolve_stereo_from_store(
+    store_mutex: &Mutex<SoundAssetStore>,
+    id: super::sound::SoundId,
+) -> Option<Arc<[f32]>> {
+    let source = {
+        let mut store = store_mutex.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(buf) = store.get_stereo(id) {
+            return Some(buf);
+        }
+        store.source_for(id)?
+    };
+    let decoded = match source {
+        SoundSource::File { path, ext_hint } => {
+            let meta = fs::metadata(&path).ok()?;
+            if meta.len() > MAX_SOUND_FILE_BYTES {
+                return None;
+            }
+            let bytes = fs::read(&path).ok()?;
+            SoundData::from_vec_with_hint(bytes, ext_hint.as_deref()).ok()?
+        }
+        SoundSource::EncodedBytes(bytes) => SoundData::from_bytes(&bytes).ok()?,
+        SoundSource::Preset(preset) => SoundData::from_preset(preset),
+    };
+    let stereo_48k = decoded.to_stereo_48k_arc();
+    let mut store = store_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    store.restore_stereo(id, stereo_48k)
+}
+
+fn dispatch_to_driver(
+    driver_mutex: &Mutex<Option<Box<dyn PlaybackDriver>>>,
+    stereo_48k: Arc<[f32]>,
+    volume: f32,
+) {
+    if stereo_48k.is_empty() || !volume.is_finite() || volume <= 0.0 {
+        return;
+    }
+    let mut guard = driver_mutex.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|drv| !drv.is_alive())
+        && let Some(mut dead) = guard.take()
+    {
+        dead.shutdown();
+    }
+    if guard.is_none() {
+        *guard = start_playback_driver();
+    }
+    if let Some(ref mut drv) = *guard {
+        drv.send_play(stereo_48k, volume.clamp(0.0, 2.0));
     }
 }
 
@@ -1408,10 +1549,60 @@ mod tests {
         *engine.inner.driver.lock().unwrap() = Some(Box::new(DeadDriver {
             shutdown_called: Arc::clone(&shutdown_called),
         }));
-        engine.enqueue_play(Arc::from([0.1_f32, 0.1_f32]), 0.5);
+        dispatch_to_driver(&engine.inner.driver, Arc::from([0.1_f32, 0.1_f32]), 0.5);
         assert!(
             shutdown_called.load(Ordering::Acquire),
             "dead driver must be shut down and evicted on next play"
         );
+    }
+
+    #[test]
+    fn play_at_returns_nonblocking_and_redecodes_evicted_sound_on_worker() {
+        use std::sync::Condvar;
+        use std::time::Duration;
+
+        struct RecordingDriver {
+            played: Arc<(Mutex<usize>, Condvar)>,
+        }
+        impl PlaybackDriver for RecordingDriver {
+            fn is_alive(&self) -> bool {
+                true
+            }
+            fn send_play(&mut self, stereo_48k: Arc<[f32]>, _volume: f32) {
+                if !stereo_48k.is_empty() {
+                    let mut g = self.played.0.lock().unwrap();
+                    *g += 1;
+                    self.played.1.notify_all();
+                }
+            }
+            fn send_stop(&mut self) {}
+            fn shutdown(&mut self) {}
+        }
+
+        let played = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let engine = AudioPlayer::new();
+        *engine.inner.driver.lock().unwrap() = Some(Box::new(RecordingDriver {
+            played: Arc::clone(&played),
+        }));
+
+        let snd = engine.load_preset(SoundPreset::Click);
+        engine.trim_memory();
+        assert!(engine.cached_sample_count(snd.id).is_none());
+
+        let t0 = std::time::Instant::now();
+        engine.play_at(snd, 0.8);
+        assert!(
+            t0.elapsed() < Duration::from_millis(20),
+            "play_at must return without blocking UI thread: {:?}",
+            t0.elapsed()
+        );
+
+        let g = played.0.lock().unwrap();
+        let (count, _) = played
+            .1
+            .wait_timeout_while(g, Duration::from_secs(1), |c| *c == 0)
+            .unwrap();
+        assert_eq!(*count, 1);
+        assert!(engine.cached_sample_count(snd.id).is_some());
     }
 }

@@ -173,7 +173,11 @@ impl<M: Clone + 'static> CoreEngine<M> {
             pending_task_callbacks: HashMap::new(),
             run_blocking_inline: !probe_session_ipc,
             system: SystemProviders::new(),
-            system_samplers: SystemSamplers::new(),
+            system_samplers: if probe_session_ipc {
+                SystemSamplers::new_background()
+            } else {
+                SystemSamplers::new()
+            },
             renderer,
             arena: FrameArenaPool::with_limits(
                 memory.arena_initial_bytes,
@@ -464,17 +468,30 @@ impl<M: Clone + 'static> CoreEngine<M> {
         out_msgs.extend(self.timers.collect_due(now));
         out_msgs.extend(self.system_samplers.collect_due(now, &mut self.system));
 
+        let mut redecoded_dirty: Vec<RetainedSurfaceKey> = Vec::new();
         for done in self.asset_worker.drain_completed() {
-            let asset_res = done.decoded.map(|dec| {
-                self.assets.commit_worker_decoded(
-                    Some(done.path),
-                    done.format,
-                    done.content_hash,
-                    dec,
-                )
-            });
-            if let Some(cb) = self.pending_asset_callbacks.remove(&done.job_id) {
-                out_msgs.push_back(cb(asset_res));
+            match done {
+                crate::effect::worker::AsyncAssetCompletion::Loaded {
+                    job_id,
+                    path,
+                    format,
+                    content_hash,
+                    decoded,
+                } => {
+                    let asset_res = decoded.map(|dec| {
+                        self.assets
+                            .commit_worker_decoded(Some(path), format, content_hash, dec)
+                    });
+                    if let Some(cb) = self.pending_asset_callbacks.remove(&job_id) {
+                        out_msgs.push_back(cb(asset_res));
+                    }
+                }
+                crate::effect::worker::AsyncAssetCompletion::Redecoded { asset_id, decoded } => {
+                    if self.assets.commit_redecoded(asset_id, decoded).is_some() {
+                        self.reconciler
+                            .mark_surfaces_using_asset_dirty(asset_id, &mut redecoded_dirty);
+                    }
+                }
             }
         }
 
@@ -486,12 +503,17 @@ impl<M: Clone + 'static> CoreEngine<M> {
             }
         }
 
-        let (anim_dirty, _, anim_msgs) = self.reconciler.tick_animations_scoped(
+        let (mut anim_dirty, _, anim_msgs) = self.reconciler.tick_animations_scoped(
             anim_scope,
             now,
             &mut self.renderer,
             &self.assets,
         );
+        for rk in redecoded_dirty {
+            if !anim_dirty.contains(&rk) {
+                anim_dirty.push(rk);
+            }
+        }
         out_msgs.extend(anim_msgs);
         anim_dirty
     }

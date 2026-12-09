@@ -18,6 +18,9 @@ use super::memory::{self, MemorySnapshot};
 use super::network::{self, NetworkSnapshot};
 use super::os::{self, LoadAverage, OsInfo, UptimeSnapshot};
 use super::privacy::{self, PrivacyMonitor, PrivacySnapshot};
+#[cfg(test)]
+use super::sampler_worker::ReadySamples;
+use super::sampler_worker::{STREAM_COUNT, SamplerKind, SystemSamplerWorker};
 use super::time::{self, TimeSnapshot};
 
 struct SharedSubscriber<T, M> {
@@ -127,6 +130,51 @@ impl<T: Clone, M> PeriodicStream<T, M> {
                 (None, None) => now,
             };
             *earliest = Some(earliest.map_or(dl, |e| e.min(dl)));
+        }
+    }
+
+    fn min_interval(&self) -> Option<Duration> {
+        self.subs.iter().map(|s| s.interval).min()
+    }
+
+    fn deliver_sample(&mut self, now: Instant, snap: Option<T>, out: &mut Vec<M>) {
+        if self.subs.is_empty() {
+            return;
+        }
+        if let Some(fresh) = snap {
+            self.last_sample_at = Some(now);
+            self.cached = Some(fresh);
+        }
+        if let Some(ref cached) = self.cached {
+            for sub in &mut self.subs {
+                let due = sub
+                    .last_sent
+                    .is_none_or(|last| now.saturating_duration_since(last) >= sub.interval);
+                if due {
+                    sub.last_sent = Some(now);
+                    out.push(sub.map.call(cached.clone()));
+                }
+            }
+        }
+    }
+
+    /// Computes UI timer deadlines ONLY for slower secondary subscribers (`interval > min_iv`)
+    /// that can be serviced from the already-cached snapshot without waking the UI thread ahead
+    /// of the background sampler worker's own wakeup ping.
+    fn earliest_background_deadline(&self, earliest: &mut Option<Instant>) {
+        if self.subs.len() <= 1 || self.cached.is_none() {
+            return;
+        }
+        let Some(min_iv) = self.min_interval() else {
+            return;
+        };
+        for s in &self.subs {
+            if s.interval > min_iv
+                && let Some(last) = s.last_sent
+            {
+                let dl = last + s.interval;
+                *earliest = Some(earliest.map_or(dl, |e| e.min(dl)));
+            }
         }
     }
 
@@ -311,6 +359,10 @@ impl SystemProviders {
         self.ddc_subscribed = active;
     }
 
+    pub(crate) fn poll_ddc_external_monitors(&mut self) -> Vec<hardware::DdcMonitorInfo> {
+        self.ddc_worker.snapshot_and_request_refresh()
+    }
+
     pub(crate) fn poll_cpu_stream(&mut self) -> Option<CpuSnapshot> {
         self.cpu_sampler.sample_proc_stat().ok().flatten()
     }
@@ -330,6 +382,11 @@ impl SystemProviders {
 
 /// Typed periodic subscription streams coalescing multiple `System::*` subscriptions onto
 /// shared [`SystemProviders`] probes without type erasure (`Box<dyn Any>`).
+///
+/// On the live Wayland event loop ([`Self::new_background`]), all kernel/filesystem I/O streams
+/// execute on a lazy single background thread ([`SystemSamplerWorker`]) so slow `/sys` or
+/// `statvfs` probes never stall the UI/render thread. In [`HeadlessRuntime`](crate::app::HeadlessRuntime)
+/// ([`Self::new`]), probes execute inline for deterministic testing.
 pub(crate) struct SystemSamplers<M> {
     cpu: PeriodicStream<CpuSnapshot, M>,
     memory: PeriodicStream<MemorySnapshot, M>,
@@ -342,6 +399,7 @@ pub(crate) struct SystemSamplers<M> {
     uptime: PeriodicStream<UptimeSnapshot, M>,
     brightness: PeriodicStream<BrightnessSnapshot, M>,
     privacy: PeriodicStream<PrivacySnapshot, M>,
+    worker: Option<SystemSamplerWorker>,
 }
 
 impl<M> Default for SystemSamplers<M> {
@@ -351,6 +409,7 @@ impl<M> Default for SystemSamplers<M> {
 }
 
 impl<M> SystemSamplers<M> {
+    /// Creates an inline (synchronous, deterministic) sampler table for headless execution/tests.
     #[must_use]
     pub(crate) fn new() -> Self {
         Self {
@@ -365,6 +424,30 @@ impl<M> SystemSamplers<M> {
             uptime: PeriodicStream::default(),
             brightness: PeriodicStream::default(),
             privacy: PeriodicStream::default(),
+            worker: None,
+        }
+    }
+
+    /// Creates a non-blocking sampler table backed by a lazy [`SystemSamplerWorker`] thread.
+    #[must_use]
+    pub(crate) fn new_background() -> Self {
+        let mut this = Self::new();
+        this.worker = Some(SystemSamplerWorker::new());
+        this
+    }
+
+    pub(crate) fn set_wakeup<F>(&self, wake: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if let Some(ref worker) = self.worker {
+            worker.set_wakeup(wake);
+        }
+    }
+
+    pub(crate) fn stop_worker(&mut self) {
+        if let Some(ref mut worker) = self.worker {
+            worker.stop();
         }
     }
 
@@ -447,17 +530,57 @@ impl<M> SystemSamplers<M> {
 
         providers.set_ddc_subscribed(brightness_active);
         providers.set_privacy_subscribed(privacy_active);
+
+        if let Some(ref mut worker) = self.worker {
+            let mut desired = [None; STREAM_COUNT];
+            desired[SamplerKind::Cpu as usize] = self.cpu.min_interval();
+            desired[SamplerKind::Memory as usize] = self.memory.min_interval();
+            desired[SamplerKind::Gpu as usize] = self.gpu.min_interval();
+            desired[SamplerKind::Disk as usize] = self.disk.min_interval();
+            desired[SamplerKind::Network as usize] = self.network.min_interval();
+            desired[SamplerKind::Battery as usize] = self.battery.min_interval();
+            desired[SamplerKind::Sensors as usize] = self.sensors.min_interval();
+            desired[SamplerKind::Uptime as usize] = self.uptime.min_interval();
+            desired[SamplerKind::Brightness as usize] = self.brightness.min_interval();
+            worker.update_schedule(desired);
+        }
     }
 
     pub(crate) fn collect_due(&mut self, now: Instant, providers: &mut SystemProviders) -> Vec<M> {
         let mut out = Vec::new();
 
+        // Always-inline O(1) zero-I/O streams:
+        self.time
+            .collect_due(now, || Some(time::now_snapshot()), &mut out);
+        self.privacy.collect_due(
+            now,
+            || Some(providers.sample_privacy_subscribed()),
+            &mut out,
+        );
+
+        if let Some(ref worker) = self.worker {
+            let ready = worker.drain_ready().unwrap_or_default();
+            self.cpu.deliver_sample(now, ready.cpu, &mut out);
+            self.memory.deliver_sample(now, ready.memory, &mut out);
+            self.gpu.deliver_sample(now, ready.gpu, &mut out);
+            self.disk.deliver_sample(now, ready.disk, &mut out);
+            self.network.deliver_sample(now, ready.network, &mut out);
+            self.battery.deliver_sample(now, ready.battery, &mut out);
+            self.sensors.deliver_sample(now, ready.sensors, &mut out);
+            self.uptime.deliver_sample(now, ready.uptime, &mut out);
+            let brightness_snap = ready.backlights.map(|backlights| BrightnessSnapshot {
+                backlights,
+                external_monitors: providers.poll_ddc_external_monitors(),
+            });
+            self.brightness
+                .deliver_sample(now, brightness_snap, &mut out);
+            return out;
+        }
+
         self.cpu
             .collect_due(now, || providers.poll_cpu_stream(), &mut out);
         self.memory
             .collect_due(now, || memory::read_proc_meminfo().ok(), &mut out);
-        self.time
-            .collect_due(now, || Some(time::now_snapshot()), &mut out);
         self.gpu
             .collect_due(now, || providers.sample_gpu().ok(), &mut out);
         self.disk
@@ -472,11 +595,6 @@ impl<M> SystemSamplers<M> {
             .collect_due(now, || os::read_uptime().ok(), &mut out);
         self.brightness
             .collect_due(now, || providers.sample_brightness().ok(), &mut out);
-        self.privacy.collect_due(
-            now,
-            || Some(providers.sample_privacy_subscribed()),
-            &mut out,
-        );
 
         out
     }
@@ -484,9 +602,27 @@ impl<M> SystemSamplers<M> {
     #[must_use]
     pub(crate) fn next_deadline(&self, now: Instant) -> Option<Instant> {
         let mut earliest: Option<Instant> = None;
+        self.time.earliest_deadline(now, &mut earliest);
+        self.privacy.earliest_deadline(now, &mut earliest);
+
+        if let Some(ref worker) = self.worker {
+            if worker.has_ready() {
+                return Some(now);
+            }
+            self.cpu.earliest_background_deadline(&mut earliest);
+            self.memory.earliest_background_deadline(&mut earliest);
+            self.gpu.earliest_background_deadline(&mut earliest);
+            self.disk.earliest_background_deadline(&mut earliest);
+            self.network.earliest_background_deadline(&mut earliest);
+            self.battery.earliest_background_deadline(&mut earliest);
+            self.sensors.earliest_background_deadline(&mut earliest);
+            self.uptime.earliest_background_deadline(&mut earliest);
+            self.brightness.earliest_background_deadline(&mut earliest);
+            return earliest;
+        }
+
         self.cpu.earliest_deadline(now, &mut earliest);
         self.memory.earliest_deadline(now, &mut earliest);
-        self.time.earliest_deadline(now, &mut earliest);
         self.gpu.earliest_deadline(now, &mut earliest);
         self.disk.earliest_deadline(now, &mut earliest);
         self.network.earliest_deadline(now, &mut earliest);
@@ -494,7 +630,6 @@ impl<M> SystemSamplers<M> {
         self.sensors.earliest_deadline(now, &mut earliest);
         self.uptime.earliest_deadline(now, &mut earliest);
         self.brightness.earliest_deadline(now, &mut earliest);
-        self.privacy.earliest_deadline(now, &mut earliest);
         earliest
     }
 
@@ -596,5 +731,86 @@ mod tests {
         assert!(!providers.privacy_monitor.is_subscribed());
         providers.stop_idle_workers();
         providers.trim_memory();
+    }
+
+    #[test]
+    fn background_sampler_worker_does_not_block_ui_coalesces_and_stops_on_unsubscribe() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let mut providers = SystemProviders::new();
+        let mut samplers: SystemSamplers<(&'static str, f32)> = SystemSamplers::new_background();
+
+        let probe_calls = Arc::new(AtomicUsize::new(0));
+        let woke = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let woke_cb = Arc::clone(&woke);
+        samplers.set_wakeup(move || {
+            let mut g = woke_cb.0.lock().unwrap();
+            *g = true;
+            woke_cb.1.notify_all();
+        });
+
+        let calls_cl = Arc::clone(&probe_calls);
+        samplers
+            .worker
+            .as_ref()
+            .expect("background worker present")
+            .set_test_probe(move |kind| {
+                if kind == SamplerKind::Sensors {
+                    calls_cl.fetch_add(1, Ordering::AcqRel);
+                    std::thread::sleep(Duration::from_millis(80));
+                    return Some(ReadySamples {
+                        sensors: Some(vec![ThermalSensor {
+                            hwmon_name: "mock".into(),
+                            label: "edge".into(),
+                            celsius: 52.5,
+                            critical_celsius: None,
+                        }]),
+                        ..ReadySamples::default()
+                    });
+                }
+                None
+            });
+
+        // Two subscribers to sensors (1s and 2s) must coalesce onto 1 background probe.
+        let subs = [
+            System::sensors().every(Duration::from_secs(1), |s| ("a", s[0].celsius)),
+            System::sensors().every_keyed("s2", Duration::from_secs(2), |s| ("b", s[0].celsius)),
+        ];
+        let specs: Vec<_> = subs.iter().map(|s| &s.spec).collect();
+        samplers.reconcile(specs.into_iter(), &mut providers);
+
+        // UI thread collect_due must NOT wait for the 80 ms slow probe.
+        let t0 = Instant::now();
+        let immediate = samplers.collect_due(t0, &mut providers);
+        assert!(immediate.is_empty());
+        assert!(
+            t0.elapsed() < Duration::from_millis(20),
+            "UI collect_due blocked on background probe: {:?}",
+            t0.elapsed()
+        );
+
+        // Wait for worker wakeup signal (within 1s).
+        {
+            let guard = woke.0.lock().unwrap();
+            let (g, _) = woke
+                .1
+                .wait_timeout_while(guard, Duration::from_secs(1), |w| !*w)
+                .unwrap();
+            assert!(*g, "background sampler worker failed to fire wakeup");
+        }
+
+        // Now collect_due delivers the coalesced snapshot to BOTH subscribers with 1 probe call.
+        let delivered = samplers.collect_due(Instant::now(), &mut providers);
+        assert_eq!(delivered, vec![("a", 52.5), ("b", 52.5)]);
+        assert_eq!(probe_calls.load(Ordering::Acquire), 1);
+
+        // Unsubscribing stops the background worker cleanly with zero UI deadlines.
+        let empty: [SubscriptionSpec<(&'static str, f32)>; 0] = [];
+        samplers.reconcile(empty.iter(), &mut providers);
+        assert_eq!(samplers.next_deadline(Instant::now()), None);
+        crate::sync::drain_retired_threads();
+        assert!(!samplers.worker.as_ref().unwrap().is_running());
     }
 }

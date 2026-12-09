@@ -38,14 +38,66 @@ const MAX_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScreencopyBufferData;
 
-struct TempShmBuffer {
-    buffer: wl_buffer::WlBuffer,
-    pool: wl_shm_pool::WlShmPool,
+/// Detached read-only SHM mapping and metadata handed off to `AsyncTaskWorker` so 4K pixel
+/// swizzling, flipping, rotation, and cropping never stall the Wayland UI thread.
+#[derive(Debug)]
+pub(crate) struct RawScreencopyBuffer {
     mmap: Mmap,
     format: wl_shm::Format,
     width: u32,
     height: u32,
     stride: u32,
+    transform: wl_output::Transform,
+    crop: Option<(u32, u32, u32, u32)>,
+}
+
+impl RawScreencopyBuffer {
+    /// Decodes the captured SHM pixels into an upright RGBA8 [`ScreencopyFrame`].
+    #[must_use]
+    pub(crate) fn decode_to_rgba(self) -> ScreencopyFrame {
+        decode_raw_shm_to_rgba(
+            &self.mmap[..],
+            self.format,
+            self.width,
+            self.height,
+            self.stride,
+            self.transform,
+            self.crop,
+        )
+    }
+}
+
+struct TempShmBuffer {
+    buffer: wl_buffer::WlBuffer,
+    pool: wl_shm_pool::WlShmPool,
+    mmap: Option<Mmap>,
+    format: wl_shm::Format,
+    width: u32,
+    height: u32,
+    stride: u32,
+}
+
+impl TempShmBuffer {
+    /// Destroys the Wayland `wl_buffer` and `wl_shm_pool` proxies on the UI thread immediately
+    /// while detaching the read-only `Mmap` for off-thread pixel decoding.
+    fn into_raw(
+        mut self,
+        transform: wl_output::Transform,
+        crop: Option<(u32, u32, u32, u32)>,
+    ) -> Option<RawScreencopyBuffer> {
+        let mmap = self.mmap.take()?;
+        let raw = RawScreencopyBuffer {
+            mmap,
+            format: self.format,
+            width: self.width,
+            height: self.height,
+            stride: self.stride,
+            transform,
+            crop,
+        };
+        drop(self);
+        Some(raw)
+    }
 }
 
 impl Drop for TempShmBuffer {
@@ -263,7 +315,7 @@ fn allocate_capture_shm(
     Ok(TempShmBuffer {
         buffer,
         pool,
-        mmap,
+        mmap: Some(mmap),
         format,
         width,
         height,
@@ -367,22 +419,6 @@ fn decode_raw_shm_to_rgba(
         stride: dst_stride,
         rgba,
     }
-}
-
-fn decode_shm_to_rgba(
-    shm: &TempShmBuffer,
-    transform: wl_output::Transform,
-    crop: Option<(u32, u32, u32, u32)>,
-) -> ScreencopyFrame {
-    decode_raw_shm_to_rgba(
-        &shm.mmap[..],
-        shm.format,
-        shm.width,
-        shm.height,
-        shm.stride,
-        transform,
-        crop,
-    )
 }
 
 fn trigger_wlr_copy(state: &mut WaylandState, request_id: u64, qh: &QueueHandle<WaylandState>) {
@@ -497,21 +533,31 @@ impl Dispatch<ZwlrScreencopyFrameV1, u64> for WaylandState {
                 }
             }
             zwlr_screencopy_frame_v1::Event::Ready { .. } => {
-                if let Some(entry) = state.screencopy.wlr_pending.remove(&request_id) {
+                if let Some(mut entry) = state.screencopy.wlr_pending.remove(&request_id) {
                     let transform = if entry.y_invert {
                         wl_output::Transform::Flipped180
                     } else {
                         wl_output::Transform::Normal
                     };
-                    let result = match entry.shm.as_ref() {
-                        Some(shm) => Ok(decode_shm_to_rgba(shm, transform, None)),
-                        None => Err(WaywiError::SurfaceError(
-                            "screencopy ready without SHM buffer".into(),
-                        )),
-                    };
-                    state
-                        .events
-                        .push_back(WaylandEvent::ScreencopyDone { request_id, result });
+                    match entry
+                        .shm
+                        .take()
+                        .and_then(|shm| shm.into_raw(transform, None))
+                    {
+                        Some(raw) => {
+                            state
+                                .events
+                                .push_back(WaylandEvent::ScreencopyReady { request_id, raw });
+                        }
+                        None => {
+                            state.events.push_back(WaylandEvent::ScreencopyDone {
+                                request_id,
+                                result: Err(WaywiError::SurfaceError(
+                                    "screencopy ready without SHM buffer".into(),
+                                )),
+                            });
+                        }
+                    }
                 }
             }
             zwlr_screencopy_frame_v1::Event::Failed => {
@@ -673,7 +719,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for WaylandState {
                 }
             }
             ext_image_copy_capture_frame_v1::Event::Ready => {
-                if let Some(entry) = state.screencopy.ext_pending.remove(&request_id) {
+                if let Some(mut entry) = state.screencopy.ext_pending.remove(&request_id) {
                     let (up_w, up_h) =
                         upright_dimensions(entry.width, entry.height, entry.transform);
                     let sx = if entry.output_logical_size.width.0 > 0.0 {
@@ -694,15 +740,25 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for WaylandState {
                             (b.height.0 * sy).ceil().max(1.0) as u32,
                         )
                     });
-                    let result = match entry.shm.as_ref() {
-                        Some(shm) => Ok(decode_shm_to_rgba(shm, entry.transform, crop)),
-                        None => Err(WaywiError::SurfaceError(
-                            "ext_image_copy_capture_v1 ready without SHM buffer".into(),
-                        )),
-                    };
-                    state
-                        .events
-                        .push_back(WaylandEvent::ScreencopyDone { request_id, result });
+                    match entry
+                        .shm
+                        .take()
+                        .and_then(|shm| shm.into_raw(entry.transform, crop))
+                    {
+                        Some(raw) => {
+                            state
+                                .events
+                                .push_back(WaylandEvent::ScreencopyReady { request_id, raw });
+                        }
+                        None => {
+                            state.events.push_back(WaylandEvent::ScreencopyDone {
+                                request_id,
+                                result: Err(WaywiError::SurfaceError(
+                                    "ext_image_copy_capture_v1 ready without SHM buffer".into(),
+                                )),
+                            });
+                        }
+                    }
                 }
             }
             ext_image_copy_capture_frame_v1::Event::Failed { reason } => {

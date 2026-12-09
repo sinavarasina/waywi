@@ -708,6 +708,26 @@ impl<M: Clone + 'static> Reconciler<M> {
         (dirty_surfaces, next_deadline, emitted_messages)
     }
 
+    /// Marks surfaces whose current draw commands reference `asset_id` as needing redraw (used
+    /// when a `ReclaimAfterPresent` asset finishes asynchronous background re-decoding).
+    pub(crate) fn mark_surfaces_using_asset_dirty(
+        &mut self,
+        asset_id: crate::asset::AssetId,
+        out: &mut Vec<RetainedSurfaceKey>,
+    ) {
+        for (&rk, surface) in &mut self.surfaces {
+            let uses_asset = surface.commands.iter().any(|cmd| {
+                matches!(cmd.payload, PaintPayload::Image { asset, .. } if asset.id == asset_id)
+            });
+            if uses_asset {
+                surface.needs_redraw = true;
+                if !out.contains(&rk) {
+                    out.push(rk);
+                }
+            }
+        }
+    }
+
     /// Marks every surface referencing `asset_id` for a full redraw (used after `ctx.reload_asset`).
     pub(crate) fn invalidate_asset(&mut self, asset_id: crate::asset::AssetId, new_rev: u64) {
         for surface in self.surfaces.values_mut() {

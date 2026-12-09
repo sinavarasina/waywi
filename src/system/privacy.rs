@@ -956,7 +956,7 @@ impl PrivacyMonitor {
             sig.1.notify_all();
         }
         if let Some(j) = self.proc_join.take() {
-            let _ = j.join();
+            crate::sync::retire_thread(j);
         }
         if let Ok(mut g) = self.proc_entries.lock() {
             g.clear();
@@ -967,7 +967,7 @@ impl PrivacyMonitor {
                 let _ = tx.send(());
             }
             if let Some(j) = self.pw_join.take() {
-                let _ = j.join();
+                crate::sync::retire_thread(j);
             }
             if let Ok(mut g) = self.pw_entries.lock() {
                 g.clear();
@@ -979,7 +979,7 @@ impl PrivacyMonitor {
                 s.trigger();
             }
             if let Some(j) = self.geoclue_join.take() {
-                let _ = j.join();
+                crate::sync::retire_thread(j);
             }
             self.geoclue_in_use.store(false, Ordering::Release);
         }

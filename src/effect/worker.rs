@@ -5,7 +5,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-use crate::asset::types::ImageFormat;
+use crate::asset::decode::decode_image_bytes_sized;
+use crate::asset::types::{AssetId, AssetSource, ImageFormat};
 use crate::asset::{
     DecodedImage, decode_image_bytes, detect_format, hash_bytes, read_bounded_file,
 };
@@ -91,17 +92,30 @@ pub enum GammaAction {
     },
 }
 
-pub(crate) struct AsyncAssetCompletion {
-    pub(crate) job_id: u64,
-    pub(crate) path: PathBuf,
-    pub(crate) format: Option<ImageFormat>,
-    pub(crate) content_hash: u64,
-    pub(crate) decoded: Result<DecodedImage>,
+pub(crate) enum AsyncAssetCompletion {
+    Loaded {
+        job_id: u64,
+        path: PathBuf,
+        format: Option<ImageFormat>,
+        content_hash: u64,
+        decoded: Result<DecodedImage>,
+    },
+    Redecoded {
+        asset_id: AssetId,
+        decoded: Result<DecodedImage>,
+    },
 }
 
-struct AsyncAssetJob {
-    job_id: u64,
-    path: PathBuf,
+enum AsyncAssetJob {
+    Load {
+        job_id: u64,
+        path: PathBuf,
+    },
+    Redecode {
+        asset_id: AssetId,
+        source: AssetSource,
+        revision: u64,
+    },
 }
 
 struct WorkerShared {
@@ -213,23 +227,74 @@ impl AsyncAssetWorker {
                         continue;
                     };
 
-                    let canonical = std::fs::canonicalize(&job.path).unwrap_or(job.path);
-                    let mut hash = 0u64;
-                    let mut format = None;
-                    let decoded = read_bounded_file(&canonical).and_then(|bytes| {
-                        hash = hash_bytes(&bytes);
-                        let fmt = detect_format(&bytes, Some(&canonical))?;
-                        format = Some(fmt);
-                        decode_image_bytes(&bytes, fmt, 0)
-                    });
+                    let completion = match job {
+                        AsyncAssetJob::Load { job_id, path } => {
+                            let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+                            let mut hash = 0u64;
+                            let mut format = None;
+                            let decoded = read_bounded_file(&canonical).and_then(|bytes| {
+                                hash = hash_bytes(&bytes);
+                                let fmt = detect_format(&bytes, Some(&canonical))?;
+                                format = Some(fmt);
+                                decode_image_bytes(&bytes, fmt, 0)
+                            });
+                            AsyncAssetCompletion::Loaded {
+                                job_id,
+                                path: canonical,
+                                format,
+                                content_hash: hash,
+                                decoded,
+                            }
+                        }
+                        AsyncAssetJob::Redecode {
+                            asset_id,
+                            source,
+                            revision,
+                        } => {
+                            let decoded = match source {
+                                AssetSource::Path { path, min_svg_px } => read_bounded_file(&path)
+                                    .and_then(|bytes| {
+                                        let fmt = detect_format(&bytes, Some(&path))?;
+                                        let eff = if fmt == ImageFormat::Svg {
+                                            min_svg_px
+                                        } else {
+                                            0
+                                        };
+                                        decode_image_bytes_sized(&bytes, fmt, eff, revision)
+                                    }),
+                                AssetSource::EncodedBytes {
+                                    bytes,
+                                    format,
+                                    min_svg_px,
+                                } => {
+                                    let eff = if format == ImageFormat::Svg {
+                                        min_svg_px
+                                    } else {
+                                        0
+                                    };
+                                    decode_image_bytes_sized(&bytes, format, eff, revision)
+                                }
+                                AssetSource::StaticBytes {
+                                    bytes,
+                                    format,
+                                    min_svg_px,
+                                } => {
+                                    let eff = if format == ImageFormat::Svg {
+                                        min_svg_px
+                                    } else {
+                                        0
+                                    };
+                                    decode_image_bytes_sized(bytes, format, eff, revision)
+                                }
+                                AssetSource::RawPixels => Err(WaywiError::AssetDecode(format!(
+                                    "raw pixel asset {asset_id:?} cannot be re-decoded"
+                                ))),
+                            };
+                            AsyncAssetCompletion::Redecoded { asset_id, decoded }
+                        }
+                    };
 
-                    let _ = tx.send(AsyncAssetCompletion {
-                        job_id: job.job_id,
-                        path: canonical,
-                        format,
-                        content_hash: hash,
-                        decoded,
-                    });
+                    let _ = tx.send(completion);
                     notify_wakeup(&wakeup);
                 }
             });
@@ -242,17 +307,26 @@ impl AsyncAssetWorker {
         }
     }
 
-    pub(crate) fn submit(&self, job_id: u64, path: PathBuf) {
+    fn enqueue_job(&self, job: AsyncAssetJob) {
         if !self.ensure_started() {
-            let _ = self.tx_done.send(AsyncAssetCompletion {
-                job_id,
-                path,
-                format: None,
-                content_hash: 0,
-                decoded: Err(WaywiError::AssetDecode(
-                    "failed to spawn async asset loader thread".to_owned(),
-                )),
-            });
+            let err_completion = match job {
+                AsyncAssetJob::Load { job_id, path } => AsyncAssetCompletion::Loaded {
+                    job_id,
+                    path,
+                    format: None,
+                    content_hash: 0,
+                    decoded: Err(WaywiError::AssetDecode(
+                        "failed to spawn async asset loader thread".to_owned(),
+                    )),
+                },
+                AsyncAssetJob::Redecode { asset_id, .. } => AsyncAssetCompletion::Redecoded {
+                    asset_id,
+                    decoded: Err(WaywiError::AssetDecode(
+                        "failed to spawn async asset loader thread".to_owned(),
+                    )),
+                },
+            };
+            let _ = self.tx_done.send(err_completion);
             notify_wakeup(&self.wakeup);
             return;
         }
@@ -262,21 +336,42 @@ impl AsyncAssetWorker {
             if guard.queue.len() >= MAX_PENDING_ASYNC_JOBS {
                 dropped_job = guard.queue.pop_front();
             }
-            guard.queue.push_back(AsyncAssetJob { job_id, path });
+            guard.queue.push_back(job);
             cvar.notify_one();
         }
         if let Some(d) = dropped_job {
-            let _ = self.tx_done.send(AsyncAssetCompletion {
-                job_id: d.job_id,
-                path: d.path,
-                format: None,
-                content_hash: 0,
-                decoded: Err(WaywiError::AssetDecode(
-                    "async asset decode queue capacity reached".to_owned(),
-                )),
-            });
+            let err_completion = match d {
+                AsyncAssetJob::Load { job_id, path } => AsyncAssetCompletion::Loaded {
+                    job_id,
+                    path,
+                    format: None,
+                    content_hash: 0,
+                    decoded: Err(WaywiError::AssetDecode(
+                        "async asset decode queue capacity reached".to_owned(),
+                    )),
+                },
+                AsyncAssetJob::Redecode { asset_id, .. } => AsyncAssetCompletion::Redecoded {
+                    asset_id,
+                    decoded: Err(WaywiError::AssetDecode(
+                        "async asset decode queue capacity reached".to_owned(),
+                    )),
+                },
+            };
+            let _ = self.tx_done.send(err_completion);
             notify_wakeup(&self.wakeup);
         }
+    }
+
+    pub(crate) fn submit(&self, job_id: u64, path: PathBuf) {
+        self.enqueue_job(AsyncAssetJob::Load { job_id, path });
+    }
+
+    pub(crate) fn submit_redecode(&self, asset_id: AssetId, source: AssetSource, revision: u64) {
+        self.enqueue_job(AsyncAssetJob::Redecode {
+            asset_id,
+            source,
+            revision,
+        });
     }
 
     pub(crate) fn drain_completed(&self) -> Vec<AsyncAssetCompletion> {
@@ -484,5 +579,110 @@ mod tests {
         }
         assert!(got_panic_cleanup);
         assert_eq!(got_second, Some(99));
+    }
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn async_asset_worker_redecodes_evicted_assets_deduplicates_and_recovers_on_error() {
+        use crate::asset::AssetCache;
+        use crate::geometry::{Affine2D, Bounds, LogicalPx};
+        use crate::image::{ImageFilter, ImageFit};
+        use crate::input::NodeId;
+        use crate::memory::AssetRetention;
+        use crate::render::retained::{DrawCommand, PaintPayload};
+
+        // Valid 1x1 red RGBA PNG generated via the `png` crate.
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+        }
+
+        let mut cache = AssetCache::with_default_retention(AssetRetention::ReclaimAfterPresent);
+        let asset = cache.load_bytes(&png_bytes).unwrap();
+        assert!(cache.evict_decoded_pixels(asset.id));
+
+        let cmd = DrawCommand {
+            node_id: NodeId {
+                index: 1,
+                generation: 0,
+            },
+            local_rect: Bounds::new(
+                LogicalPx(0.0),
+                LogicalPx(0.0),
+                LogicalPx(1.0),
+                LogicalPx(1.0),
+            ),
+            affine: Affine2D::IDENTITY,
+            world_bounds: Bounds::new(
+                LogicalPx(0.0),
+                LogicalPx(0.0),
+                LogicalPx(1.0),
+                LogicalPx(1.0),
+            ),
+            clip_rect: None,
+            opacity: 1.0,
+            z_index: 0,
+            paint_order: 0,
+            payload: PaintPayload::Image {
+                asset,
+                fit: ImageFit::Fill,
+                filter: ImageFilter::default(),
+                source_rect: None,
+                asset_revision: 1,
+            },
+        };
+
+        // First request schedules 1 job and defers present (`waiting = true`).
+        let (jobs1, wait1) = cache.collect_evicted_for_commands(std::slice::from_ref(&cmd));
+        assert!(wait1);
+        assert_eq!(jobs1.len(), 1);
+
+        // Second request while in-flight deduplicates (`jobs = 0`, still `waiting = true`).
+        let (jobs2, wait2) = cache.collect_evicted_for_commands(std::slice::from_ref(&cmd));
+        assert!(wait2);
+        assert!(jobs2.is_empty());
+
+        let worker = AsyncAssetWorker::new();
+        let (id, source, rev) = jobs1.into_iter().next().unwrap();
+        worker.submit_redecode(id, source, rev);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut completed = false;
+        while std::time::Instant::now() < deadline && !completed {
+            for done in worker.drain_completed() {
+                if let AsyncAssetCompletion::Redecoded { asset_id, decoded } = done {
+                    assert_eq!(asset_id, asset.id);
+                    assert!(decoded.is_ok());
+                    assert!(cache.commit_redecoded(asset_id, decoded).is_some());
+                    completed = true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(completed);
+
+        // Now resident: no jobs, no waiting.
+        let (jobs3, wait3) = cache.collect_evicted_for_commands(std::slice::from_ref(&cmd));
+        assert!(!wait3);
+        assert!(jobs3.is_empty());
+        assert!(cache.get(asset.id).is_some());
+
+        // Error recovery: evict again, commit an Err, and ensure surface never gets stuck waiting.
+        assert!(cache.evict_decoded_pixels(asset.id));
+        let (jobs4, wait4) = cache.collect_evicted_for_commands(std::slice::from_ref(&cmd));
+        assert!(wait4);
+        assert_eq!(jobs4.len(), 1);
+        assert!(
+            cache
+                .commit_redecoded(asset.id, Err(WaywiError::AssetDecode("missing".into())))
+                .is_some()
+        );
+        let (jobs5, wait5) = cache.collect_evicted_for_commands(std::slice::from_ref(&cmd));
+        assert!(!wait5);
+        assert!(jobs5.is_empty());
     }
 }

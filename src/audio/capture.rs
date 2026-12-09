@@ -370,12 +370,14 @@ impl Drop for AudioCaptureWorker {
             wake.1.notify_all();
         }
         if let Some(handle) = self.join.take() {
-            let _ = handle.join();
+            crate::sync::retire_thread(handle);
         }
     }
 }
 
 impl AudioCaptureWorker {
+    /// Spawns a single non-blocking capture worker thread that probes and falls back across
+    /// available audio backends (`PipeWire -> PulseAudio -> ALSA`) entirely off the UI thread.
     pub(crate) fn spawn(
         target: AudioCaptureTarget,
         config: AudioCaptureConfig,
@@ -385,144 +387,80 @@ impl AudioCaptureWorker {
         let stop = Arc::new(AtomicBool::new(false));
 
         #[cfg(feature = "pipewire")]
-        if super::backend::pipewire_runtime_available()
-            && let Some(worker) = Self::try_spawn_pipewire(&target, cfg, &tx, &stop)
-        {
-            return worker;
-        }
-
+        let (pw_tx, pw_rx) = pipewire::channel::channel::<()>();
         #[cfg(feature = "pulseaudio")]
-        if super::backend::pulseaudio_runtime_available()
-            && let Some(worker) = Self::try_spawn_pulse(&target, cfg, &tx, &stop)
-        {
-            return worker;
-        }
+        let pa_wake = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
 
-        #[cfg(feature = "alsa")]
-        if super::backend::alsa_runtime_available()
-            && let Some(worker) = Self::try_spawn_alsa(&target, cfg, &tx, &stop)
-        {
-            return worker;
-        }
+        let stop_cl = Arc::clone(&stop);
+        #[cfg(feature = "pulseaudio")]
+        let wake_cl = Arc::clone(&pa_wake);
+
+        let join = thread::Builder::new()
+            .name("waywi-capture".to_owned())
+            .spawn(move || {
+                #[cfg(feature = "pipewire")]
+                if !stop_cl.load(Ordering::Acquire) && super::backend::pipewire_runtime_available()
+                {
+                    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                    run_pipewire_capture(
+                        target.clone(),
+                        cfg,
+                        tx.clone(),
+                        Arc::clone(&stop_cl),
+                        pw_rx,
+                        init_tx,
+                    );
+                    if init_rx.try_recv() == Ok(true) || stop_cl.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+
+                #[cfg(feature = "pulseaudio")]
+                if !stop_cl.load(Ordering::Acquire)
+                    && super::backend::pulseaudio_runtime_available()
+                {
+                    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                    run_pulse_capture(
+                        target.clone(),
+                        cfg,
+                        tx.clone(),
+                        Arc::clone(&stop_cl),
+                        wake_cl,
+                        init_tx,
+                    );
+                    if init_rx.try_recv() == Ok(true) || stop_cl.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+
+                #[cfg(feature = "alsa")]
+                if !stop_cl.load(Ordering::Acquire)
+                    && super::backend::alsa_runtime_available()
+                    && let Some(dev_name) = match &target {
+                        AudioCaptureTarget::DefaultInput => Some("default".to_owned()),
+                        AudioCaptureTarget::DeviceName(name) if !name.is_empty() => {
+                            Some(name.clone())
+                        }
+                        AudioCaptureTarget::DefaultOutputMonitor
+                        | AudioCaptureTarget::SinkMonitor(_)
+                        | AudioCaptureTarget::Source(_)
+                        | AudioCaptureTarget::DeviceName(_) => None,
+                    }
+                {
+                    let (init_tx, _init_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+                    run_alsa_capture(dev_name, cfg, tx, stop_cl, init_tx);
+                }
+            })
+            .ok();
 
         Self {
             stop,
             #[cfg(feature = "pipewire")]
-            pw_stop_tx: None,
-            #[cfg(feature = "pulseaudio")]
-            pa_wake: None,
-            join: None,
-        }
-    }
-
-    #[cfg(feature = "pipewire")]
-    fn try_spawn_pipewire(
-        target: &AudioCaptureTarget,
-        cfg: AudioCaptureConfig,
-        tx: &calloop_channel::Sender<AudioCaptureFrame>,
-        stop: &Arc<AtomicBool>,
-    ) -> Option<Self> {
-        let (pw_tx, pw_rx) = pipewire::channel::channel::<()>();
-        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<bool>(1);
-        let target_cl = target.clone();
-        let tx_cl = tx.clone();
-        let stop_cl = Arc::clone(stop);
-
-        let join = thread::Builder::new()
-            .name("waywi-capture-pw".to_owned())
-            .spawn(move || {
-                run_pipewire_capture(target_cl, cfg, tx_cl, stop_cl, pw_rx, init_tx);
-            })
-            .ok()?;
-
-        if !init_rx.recv().unwrap_or(false) {
-            let _ = join.join();
-            return None;
-        }
-
-        Some(Self {
-            stop: Arc::clone(stop),
             pw_stop_tx: Some(pw_tx),
             #[cfg(feature = "pulseaudio")]
-            pa_wake: None,
-            join: Some(join),
-        })
-    }
-
-    #[cfg(feature = "pulseaudio")]
-    fn try_spawn_pulse(
-        target: &AudioCaptureTarget,
-        cfg: AudioCaptureConfig,
-        tx: &calloop_channel::Sender<AudioCaptureFrame>,
-        stop: &Arc<AtomicBool>,
-    ) -> Option<Self> {
-        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<bool>(1);
-        let target_cl = target.clone();
-        let tx_cl = tx.clone();
-        let stop_cl = Arc::clone(stop);
-        let pa_wake = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
-        let wake_cl = Arc::clone(&pa_wake);
-
-        let join = thread::Builder::new()
-            .name("waywi-capture-pa".to_owned())
-            .spawn(move || {
-                run_pulse_capture(target_cl, cfg, tx_cl, stop_cl, wake_cl, init_tx);
-            })
-            .ok()?;
-
-        if !init_rx.recv().unwrap_or(false) {
-            let _ = join.join();
-            return None;
-        }
-
-        Some(Self {
-            stop: Arc::clone(stop),
-            #[cfg(feature = "pipewire")]
-            pw_stop_tx: None,
             pa_wake: Some(pa_wake),
-            join: Some(join),
-        })
-    }
-
-    #[cfg(feature = "alsa")]
-    fn try_spawn_alsa(
-        target: &AudioCaptureTarget,
-        cfg: AudioCaptureConfig,
-        tx: &calloop_channel::Sender<AudioCaptureFrame>,
-        stop: &Arc<AtomicBool>,
-    ) -> Option<Self> {
-        let dev_name = match target {
-            AudioCaptureTarget::DefaultInput => "default".to_owned(),
-            AudioCaptureTarget::DeviceName(name) if !name.is_empty() => name.clone(),
-            AudioCaptureTarget::DefaultOutputMonitor
-            | AudioCaptureTarget::SinkMonitor(_)
-            | AudioCaptureTarget::Source(_)
-            | AudioCaptureTarget::DeviceName(_) => return None,
-        };
-        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<bool>(1);
-        let tx_cl = tx.clone();
-        let stop_cl = Arc::clone(stop);
-
-        let join = thread::Builder::new()
-            .name("waywi-capture-alsa".to_owned())
-            .spawn(move || {
-                run_alsa_capture(dev_name, cfg, tx_cl, stop_cl, init_tx);
-            })
-            .ok()?;
-
-        if !init_rx.recv().unwrap_or(false) {
-            let _ = join.join();
-            return None;
+            join,
         }
-
-        Some(Self {
-            stop: Arc::clone(stop),
-            #[cfg(feature = "pipewire")]
-            pw_stop_tx: None,
-            #[cfg(feature = "pulseaudio")]
-            pa_wake: None,
-            join: Some(join),
-        })
     }
 }
 

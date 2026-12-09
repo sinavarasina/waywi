@@ -385,6 +385,25 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
                 );
             }
             #[cfg(feature = "screencopy")]
+            WaylandEvent::ScreencopyReady { request_id, raw } => {
+                if let Some(cb) = rt.pending_screencopy_callbacks.remove(&request_id) {
+                    let job_id = rt.core.next_task_job_id;
+                    rt.core.next_task_job_id = rt.core.next_task_job_id.wrapping_add(1);
+                    rt.core.pending_task_callbacks.insert(
+                        job_id,
+                        Box::new(move |payload| {
+                            let frame = *payload
+                                .downcast::<crate::wayland_ext::ScreencopyFrame>()
+                                .expect("screencopy decode payload type");
+                            cb(Ok(frame))
+                        }),
+                    );
+                    rt.core
+                        .task_worker
+                        .submit(job_id, Box::new(move || Box::new(raw.decode_to_rgba())));
+                }
+            }
+            #[cfg(feature = "screencopy")]
             WaylandEvent::ScreencopyDone { request_id, result } => {
                 if let Some(cb) = rt.pending_screencopy_callbacks.remove(&request_id) {
                     push_message(&rt.inbox, cb(result));
