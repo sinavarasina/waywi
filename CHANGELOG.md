@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.3.4] - 2026-12-10
 
 ### Changed
 - **End-to-end UI-thread non-blocking runtime hardening (`sync`, `system`, `audio`, `wayland`, `asset`, `effect`, `app`, `compositor`)**:
