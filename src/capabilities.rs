@@ -94,6 +94,8 @@ pub enum Capability {
     IdleInhibit,
     /// Wayland `zwp_virtual_keyboard_v1` virtual keyboard input injection (`virtual-keyboard` feature + compositor support).
     VirtualKeyboard,
+    /// Wayland `zwp_input_method_v2` on-screen keyboard / input method provider (`input-method` feature + compositor support).
+    InputMethod,
     /// Wayland `zwp_pointer_constraints_v1` pointer lock and confinement (`pointer-constraints` feature + compositor support).
     PointerConstraints,
     /// Wayland `zwp_relative_pointer_v1` unaccelerated relative pointer deltas (`pointer-constraints` feature + compositor support).
@@ -193,7 +195,7 @@ impl Capabilities {
     /// Updates Wayland protocol and seat capabilities from a live [`Capabilities`] snapshot
     /// without clobbering runtime-probed IPC, GPU, audio, or accessibility flags.
     pub(crate) fn refresh_wayland_from(&mut self, wl_caps: &Self) {
-        const WAYLAND_CAPS: [Capability; 31] = [
+        const WAYLAND_CAPS: [Capability; 32] = [
             Capability::Wayland,
             Capability::LayerShell,
             Capability::XdgShell,
@@ -219,6 +221,7 @@ impl Capabilities {
             Capability::XdgDecoration,
             Capability::IdleInhibit,
             Capability::VirtualKeyboard,
+            Capability::InputMethod,
             Capability::PointerConstraints,
             Capability::RelativePointer,
             Capability::BackgroundEffect,

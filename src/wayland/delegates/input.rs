@@ -156,6 +156,8 @@ impl SeatHandler for WaylandState {
         self.ime.add_seat(&seat, qh);
         #[cfg(feature = "tablet")]
         self.tablet.add_seat(&seat, qh);
+        #[cfg(feature = "input-method")]
+        self.input_method.on_seat_added(&seat, qh);
     }
 
     fn new_capability(
@@ -243,6 +245,8 @@ impl SeatHandler for WaylandState {
         self.tablet.remove_seat(&seat);
         #[cfg(feature = "virtual-keyboard")]
         self.virtual_keyboard.remove_seat(&seat);
+        #[cfg(feature = "input-method")]
+        self.input_method.remove_seat(&seat);
         if caps_changed {
             self.events.push_back(WaylandEvent::CapabilitiesChanged);
         }

@@ -58,12 +58,12 @@ pub use crate::surface::{
     PopupPositioner, Surface, SurfaceKey, SurfaceKind, Surfaces, WindowDecoration, WindowIcon,
 };
 pub use crate::system::{
-    BacklightDevice, BatteryInfo, BatterySnapshot, BootInfo, BrightnessSnapshot, ByteSize,
-    CalendarDayCell, CalendarMonth, CalendarRow, DataRate, DdcMonitorInfo, EfiBootEntry, FileWatch,
-    FileWatchEvent, FileWatchKind, FreqUnit, LocalDateTime, NetInterfaceKind, NetInterfaceSnapshot,
-    NetLinkState, NetworkSnapshot, PipeWireNodeProps, PrivacyAccessEntry, PrivacyAccessKind,
-    PrivacyAccessSource, PrivacySnapshot, RateUnit, SnapshotState, System, ThermalSnapshot,
-    TimeFormat, TimeSnapshot, UsbDevice,
+    BacklightDevice, BatteryInfo, BatterySnapshot, BatterySummary, BootInfo, BrightnessSnapshot,
+    ByteSize, CalendarDayCell, CalendarMonth, CalendarRow, DataRate, DdcMonitorInfo, EfiBootEntry,
+    FileWatch, FileWatchEvent, FileWatchKind, FreqUnit, LocalDateTime, NetInterfaceKind,
+    NetInterfaceSnapshot, NetLinkState, NetworkSnapshot, PipeWireNodeProps, PrivacyAccessEntry,
+    PrivacyAccessKind, PrivacyAccessSource, PrivacySnapshot, RateUnit, SnapshotState, System,
+    ThermalSnapshot, TimeFormat, TimeSnapshot, UsbDevice, summarize_batteries,
 };
 pub use crate::text::{
     Font, FontStyle, FontWeight, SharedStr, Text, TextAlign, TextBoundsMode, TextCursorMetrics,
@@ -81,6 +81,10 @@ pub use crate::wayland_ext::{
 pub use crate::wayland_ext::{
     ForeignToplevel, ForeignToplevelId, ForeignToplevelInfo, ForeignToplevelSnapshot,
     ForeignToplevelState,
+};
+#[cfg(feature = "input-method")]
+pub use crate::wayland_ext::{
+    InputMethod, InputMethodEvent, InputMethodState, InputMethodTextChangeCause, InputMethodUpdate,
 };
 #[cfg(feature = "screencopy")]
 pub use crate::wayland_ext::{ScreencopyFrame, ScreencopyTarget};
@@ -149,7 +153,8 @@ pub use crate::dbus::{
     SensorOrientation, SensorProxySnapshot, SensorsClient, SystemdClient, SystemdUnitsSnapshot,
     TimedateClient, TimedateSnapshot, TrayClient, TrayEvent, TrayItemSnapshot, TrayMenuItem,
     TrayMenuLayout, UDisksClient, UDisksFormatOptions, UDisksMountOptions, UDisksSmartHealth,
-    UDisksSnapshot, UPowerClient, UPowerSnapshot, UserAccount, WifiConnectOptions,
+    UDisksSnapshot, UPowerBatteryLevel, UPowerChargeThresholdSettings, UPowerClient,
+    UPowerKbdBacklight, UPowerSnapshot, UPowerWarningLevel, UserAccount, WifiConnectOptions,
     WifiEnterpriseOptions,
 };
 #[cfg(feature = "global-shortcuts")]

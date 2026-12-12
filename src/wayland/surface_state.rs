@@ -225,6 +225,8 @@ pub(crate) enum WaylandEvent {
     },
     #[cfg(feature = "session-lock")]
     SessionLock(crate::wayland_ext::SessionLockEvent),
+    #[cfg(feature = "input-method")]
+    InputMethod(crate::wayland_ext::InputMethodEvent),
     #[cfg(feature = "screencopy")]
     ScreencopyReady {
         request_id: u64,

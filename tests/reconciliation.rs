@@ -3239,3 +3239,148 @@ fn focus_driven_ime_sync_dedup_fallback_and_removal() {
     );
     assert_eq!(rt.surface_ime_sync_count("ime-win"), 8);
 }
+
+#[test]
+fn capabilities_subscribe_and_input_method_headless_flow() {
+    #[derive(Default)]
+    struct CapImState {
+        cap_updates: Vec<(bool, bool)>,
+        #[cfg(feature = "input-method")]
+        im_active: bool,
+        #[cfg(feature = "input-method")]
+        im_purpose: ImeContentPurpose,
+        #[cfg(feature = "input-method")]
+        im_unavailable: bool,
+    }
+
+    #[derive(Clone)]
+    enum CapImMsg {
+        Caps(Capabilities),
+        #[cfg(feature = "input-method")]
+        Im(InputMethodEvent),
+        #[cfg(feature = "input-method")]
+        CommitHello,
+    }
+
+    struct CapImApp;
+    impl Application for CapImApp {
+        type State = CapImState;
+        type Message = CapImMsg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(CapImState::default())
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            let _ = ctx;
+            match msg {
+                CapImMsg::Caps(caps) => {
+                    state.cap_updates.push((
+                        caps.has(Capability::KeyboardInput),
+                        caps.has(Capability::TouchInput),
+                    ));
+                }
+                #[cfg(feature = "input-method")]
+                CapImMsg::Im(ev) => match ev {
+                    InputMethodEvent::Activated(st) => {
+                        state.im_active = st.active;
+                        state.im_purpose = st.content_purpose;
+                    }
+                    InputMethodEvent::Deactivated => {
+                        state.im_active = false;
+                    }
+                    InputMethodEvent::Unavailable => {
+                        state.im_active = false;
+                        state.im_unavailable = true;
+                    }
+                    _ => {}
+                },
+                #[cfg(feature = "input-method")]
+                CapImMsg::CommitHello => {
+                    ctx.input_method_apply(
+                        InputMethodUpdate::new()
+                            .delete_surrounding(2, 0)
+                            .commit_string("hello")
+                            .preedit("w", 0, 1),
+                    )?;
+                    ctx.input_method_commit_text("!")?;
+                }
+            }
+            Ok(())
+        }
+
+        fn subscriptions(_state: &Self::State) -> Subscriptions<Self::Message> {
+            let mut subs = Subscriptions::new();
+            subs.push(Capabilities::subscribe(CapImMsg::Caps));
+            #[cfg(feature = "input-method")]
+            subs.push(InputMethod::subscribe(CapImMsg::Im));
+            subs
+        }
+
+        fn view(_state: &Self::State) -> Surfaces<Self::Message> {
+            Surfaces::new()
+        }
+    }
+
+    let mut caps = Capabilities::from_compile_features();
+    caps.set(Capability::KeyboardInput, true);
+    caps.set(Capability::TouchInput, true);
+    #[cfg(feature = "input-method")]
+    caps.set(Capability::InputMethod, true);
+
+    let mut rt =
+        HeadlessRuntime::<CapImApp>::new(caps.clone(), vec![OutputInfo::default()]).unwrap();
+    // Initial capabilities snapshot delivered on subscribe; step processes it.
+    rt.step().unwrap();
+    assert_eq!(rt.state().cap_updates, vec![(true, true)]);
+
+    // Setting identical capabilities is a no-op (no duplicate message).
+    rt.set_capabilities(caps.clone());
+    rt.step().unwrap();
+    assert_eq!(rt.state().cap_updates, vec![(true, true)]);
+
+    // Detaching keyboard emits an updated capability snapshot.
+    caps.set(Capability::KeyboardInput, false);
+    rt.set_capabilities(caps);
+    rt.step().unwrap();
+    assert_eq!(rt.state().cap_updates, vec![(true, true), (false, true)]);
+
+    #[cfg(feature = "input-method")]
+    {
+        let mut im_state = InputMethodState::default();
+        im_state.active = true;
+        im_state.content_purpose = ImeContentPurpose::Number;
+        im_state.serial = 1;
+        rt.push_input_method_event(InputMethodEvent::Activated(im_state));
+        rt.enqueue(CapImMsg::CommitHello);
+        rt.step().unwrap();
+        assert!(rt.state().im_active);
+        assert_eq!(rt.state().im_purpose, ImeContentPurpose::Number);
+        assert_eq!(rt.recorded_input_method_updates().len(), 2);
+        assert_eq!(
+            rt.recorded_input_method_updates()[0]
+                .commit_string
+                .as_deref(),
+            Some("hello")
+        );
+        assert_eq!(rt.recorded_input_method_updates()[0].delete_before_bytes, 2);
+        assert_eq!(
+            rt.recorded_input_method_updates()[1]
+                .commit_string
+                .as_deref(),
+            Some("!")
+        );
+
+        rt.push_input_method_event(InputMethodEvent::Deactivated);
+        rt.step().unwrap();
+        assert!(!rt.state().im_active);
+
+        rt.push_input_method_event(InputMethodEvent::Unavailable);
+        rt.step().unwrap();
+        assert!(rt.state().im_unavailable);
+    }
+}

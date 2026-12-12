@@ -64,7 +64,8 @@ pub mod timer;
     feature = "screencopy",
     feature = "foreign-toplevel",
     feature = "ext-workspace",
-    feature = "gamma-control"
+    feature = "gamma-control",
+    feature = "input-method"
 ))]
 pub mod wayland_ext;
 

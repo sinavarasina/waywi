@@ -26,9 +26,9 @@ pub use cpu::{CpuCounters, CpuSnapshot};
 pub use disk::{DiskDeviceIo, DiskMount, DiskSampler, DiskSnapshot};
 pub use gpu::{GpuDeviceSnapshot, GpuSnapshot, GpuVendor};
 pub use hardware::{
-    BacklightDevice, BatteryInfo, BatterySnapshot, BrightnessSnapshot, DdcMonitorInfo, PowerStatus,
-    ThermalSensor, ThermalSnapshot, UsbDevice, read_usb_devices, read_usb_devices_from,
-    set_backlight_percent, set_backlight_raw,
+    BacklightDevice, BatteryInfo, BatterySnapshot, BatterySummary, BrightnessSnapshot,
+    DdcMonitorInfo, PowerStatus, ThermalSensor, ThermalSnapshot, UsbDevice, read_usb_devices,
+    read_usb_devices_from, set_backlight_percent, set_backlight_raw, summarize_batteries,
 };
 pub use memory::{MemoryPsi, MemorySnapshot};
 pub use network::{

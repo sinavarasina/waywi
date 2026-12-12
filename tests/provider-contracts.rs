@@ -1165,4 +1165,79 @@ fn logind_boot_control_and_scheduled_shutdown_contracts() {
     );
     assert!(logind.reboot_to_boot_loader_menu(u64::MAX, false).is_err());
     assert!(logind.set_reboot_parameter(Some(""), false).is_err());
+    assert!(!snap.docked);
+    assert!(!snap.lid_closed);
+    assert!(!snap.on_external_power);
+}
+
+#[test]
+fn sysfs_battery_summary_and_fuel_gauge_contract() {
+    use waywi::system::{BatteryInfo, BatterySummary, PowerStatus, summarize_batteries};
+
+    let empty: BatterySummary = summarize_batteries(&[]);
+    assert_eq!(empty.battery_count, 0);
+    assert_eq!(empty.capacity_percent, None);
+
+    let mut b0 = BatteryInfo::default();
+    b0.name = "BAT0".into();
+    b0.status = PowerStatus::Charging;
+    b0.energy_now_uwh = Some(20_000_000);
+    b0.energy_full_uwh = Some(40_000_000);
+    b0.energy_full_design_uwh = Some(50_000_000);
+    b0.power_now_uw = Some(20_000_000);
+
+    let mut b1 = BatteryInfo::default();
+    b1.name = "BAT1".into();
+    b1.status = PowerStatus::Full;
+    b1.charge_now_uah = Some(2_000_000);
+    b1.charge_full_uah = Some(2_000_000);
+    b1.voltage_now_uv = Some(10_000_000);
+    b1.current_now_ua = Some(0);
+
+    assert!(b0.health_percent().is_some_and(|h| (h - 80.0).abs() < 0.1));
+    assert_eq!(b1.effective_energy_now_uwh(), Some(20_000_000));
+    let summary = summarize_batteries(&[b0, b1]);
+    assert_eq!(summary.battery_count, 2);
+    assert_eq!(summary.status, PowerStatus::Charging);
+    assert_eq!(summary.capacity_percent, Some(67));
+    assert_eq!(summary.estimated_time_to_full_secs, Some(3600));
+}
+
+#[cfg(feature = "dbus")]
+#[test]
+fn upower_thresholds_kbd_backlight_and_validation_contracts() {
+    use waywi::dbus::{
+        DbusClient, UPowerBatteryLevel, UPowerChargeThresholdSettings, UPowerDevice,
+        UPowerDeviceKind, UPowerKbdBacklight, UPowerSnapshot, UPowerWarningLevel,
+    };
+
+    assert_eq!(
+        UPowerWarningLevel::from_u32(4),
+        UPowerWarningLevel::Critical
+    );
+    assert_eq!(UPowerBatteryLevel::from_u32(8), UPowerBatteryLevel::Full);
+    assert!(
+        (UPowerChargeThresholdSettings::START | UPowerChargeThresholdSettings::END)
+            .contains(UPowerChargeThresholdSettings::END)
+    );
+    let mut kbd = UPowerKbdBacklight::default();
+    kbd.brightness = 1;
+    kbd.max_brightness = 2;
+    assert!((kbd.percent() - 50.0).abs() < 0.01);
+
+    let mut snap = UPowerSnapshot::default();
+    let mut dev = UPowerDevice::default();
+    dev.kind = UPowerDeviceKind::Battery;
+    dev.power_supply = true;
+    snap.devices.push(dev);
+    assert_eq!(snap.system_batteries().count(), 1);
+
+    let client = DbusClient::new();
+    let upower = client.upower();
+    assert!(
+        upower
+            .enable_charge_threshold("relative/path", true)
+            .is_err()
+    );
+    assert!(upower.set_kbd_backlight(-1).is_err());
 }

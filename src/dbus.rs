@@ -126,5 +126,8 @@ pub use updates::{
     PackageKitUpdate,
 };
 pub(crate) use upower::spawn_upower_worker;
-pub use upower::{UPowerClient, UPowerDevice, UPowerDeviceKind, UPowerDeviceState, UPowerSnapshot};
+pub use upower::{
+    UPowerBatteryLevel, UPowerChargeThresholdSettings, UPowerClient, UPowerDevice,
+    UPowerDeviceKind, UPowerDeviceState, UPowerKbdBacklight, UPowerSnapshot, UPowerWarningLevel,
+};
 pub(crate) use worker::{DbusSignalWorker, ServiceWatchWorker};

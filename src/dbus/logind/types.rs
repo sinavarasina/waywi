@@ -215,11 +215,11 @@ pub struct LogindPowerCapabilities {
 /// and scheduled shutdown state.
 ///
 /// Note on live updates via [`super::super::Dbus::logind`]: `systemd-logind` emits
-/// `PropertiesChanged` for `ScheduledShutdown`, `BlockInhibited`, and session hints, whereas
-/// `RebootToFirmwareSetup`, `RebootToBootLoaderEntry`, `RebootToBootLoaderMenu`, and
-/// `RebootParameter` are marked without `EmitsChangedSignal` in `org.freedesktop.login1(5)`.
-/// Call [`super::LogindClient::snapshot_blocking`] to re-read those properties on demand after
-/// external changes.
+/// `PropertiesChanged` for `ScheduledShutdown`, `LidClosed`, `BlockInhibited`, and session hints,
+/// whereas `Docked`, `OnExternalPower`, `RebootToFirmwareSetup`, `RebootToBootLoaderEntry`,
+/// `RebootToBootLoaderMenu`, and `RebootParameter` are marked without `EmitsChangedSignal` in
+/// `org.freedesktop.login1(5)`. Call [`super::LogindClient::snapshot_blocking`] to re-read those
+/// properties on demand after external changes.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LogindSnapshot {
@@ -231,6 +231,12 @@ pub struct LogindSnapshot {
     pub preparing_for_sleep: bool,
     pub preparing_for_shutdown: bool,
     pub block_inhibited: String,
+    /// Whether the machine is connected to a docking station (`org.freedesktop.login1.Manager.Docked`).
+    pub docked: bool,
+    /// Whether the laptop display lid is physically closed (`org.freedesktop.login1.Manager.LidClosed`).
+    pub lid_closed: bool,
+    /// Whether the machine is running on external AC power (`org.freedesktop.login1.Manager.OnExternalPower`).
+    pub on_external_power: bool,
     /// Availability of system power and boot-target transitions reported by `Can*`.
     pub power_capabilities: LogindPowerCapabilities,
     /// Boot loader entry IDs reported by `org.freedesktop.login1.Manager.BootLoaderEntries`
@@ -275,6 +281,9 @@ pub(crate) fn assemble_logind_snapshot(
         preparing_for_sleep: dict_bool(mgr, "PreparingForSleep").unwrap_or(false),
         preparing_for_shutdown: dict_bool(mgr, "PreparingForShutdown").unwrap_or(false),
         block_inhibited: dict_str(mgr, "BlockInhibited").unwrap_or_default(),
+        docked: dict_bool(mgr, "Docked").unwrap_or(false),
+        lid_closed: dict_bool(mgr, "LidClosed").unwrap_or(false),
+        on_external_power: dict_bool(mgr, "OnExternalPower").unwrap_or(false),
         power_capabilities,
         boot_loader_entries: dict_str_vec(mgr, "BootLoaderEntries"),
         reboot_to_boot_loader_entry: non_empty_str(mgr, "RebootToBootLoaderEntry"),
@@ -334,6 +343,18 @@ mod tests {
         mgr.insert(
             "BlockInhibited".into(),
             OwnedValue::try_from(Value::from("sleep:idle")).unwrap(),
+        );
+        mgr.insert(
+            "Docked".into(),
+            OwnedValue::try_from(Value::from(true)).unwrap(),
+        );
+        mgr.insert(
+            "LidClosed".into(),
+            OwnedValue::try_from(Value::from(true)).unwrap(),
+        );
+        mgr.insert(
+            "OnExternalPower".into(),
+            OwnedValue::try_from(Value::from(true)).unwrap(),
         );
         mgr.insert(
             "BootLoaderEntries".into(),
@@ -398,6 +419,9 @@ mod tests {
         assert!(snap.locked_hint);
         assert!(snap.preparing_for_sleep);
         assert_eq!(snap.block_inhibited, "sleep:idle");
+        assert!(snap.docked);
+        assert!(snap.lid_closed);
+        assert!(snap.on_external_power);
         assert_eq!(snap.power_capabilities.power_off, PowerActionSupport::Yes);
         assert_eq!(
             snap.power_capabilities.reboot,

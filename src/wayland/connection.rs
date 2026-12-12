@@ -77,6 +77,8 @@ pub(crate) struct WaylandState {
     pub(crate) idle_inhibit: crate::wayland::idle_inhibit::WaylandIdleInhibitState,
     #[cfg(feature = "virtual-keyboard")]
     pub(crate) virtual_keyboard: crate::wayland::virtual_keyboard::WaylandVirtualKeyboardState,
+    #[cfg(feature = "input-method")]
+    pub(crate) input_method: crate::wayland::input_method::WaylandInputMethodState,
     #[cfg(feature = "pointer-constraints")]
     pub(crate) pointer_constraints:
         crate::wayland::pointer_constraints::WaylandPointerConstraintsState,
@@ -226,6 +228,9 @@ impl WaylandState {
         #[cfg(feature = "virtual-keyboard")]
         let virtual_keyboard =
             crate::wayland::virtual_keyboard::WaylandVirtualKeyboardState::bind(&globals, &qh);
+        #[cfg(feature = "input-method")]
+        let input_method =
+            crate::wayland::input_method::WaylandInputMethodState::bind(&globals, &qh);
         #[cfg(feature = "pointer-constraints")]
         let pointer_constraints =
             crate::wayland::pointer_constraints::WaylandPointerConstraintsState::bind(
@@ -287,6 +292,8 @@ impl WaylandState {
             idle_inhibit,
             #[cfg(feature = "virtual-keyboard")]
             virtual_keyboard,
+            #[cfg(feature = "input-method")]
+            input_method,
             #[cfg(feature = "pointer-constraints")]
             pointer_constraints,
             #[cfg(feature = "background-effect")]
@@ -486,6 +493,10 @@ impl WaylandState {
         );
         #[cfg(not(feature = "virtual-keyboard"))]
         caps.set(Capability::VirtualKeyboard, false);
+        #[cfg(feature = "input-method")]
+        caps.set(Capability::InputMethod, self.input_method.is_supported());
+        #[cfg(not(feature = "input-method"))]
+        caps.set(Capability::InputMethod, false);
         #[cfg(feature = "pointer-constraints")]
         {
             caps.set(
@@ -1131,6 +1142,25 @@ impl WaylandState {
                 self.virtual_keyboard.upload_keymap(seat.as_ref(), qh, km)
             }
         }
+    }
+
+    #[cfg(feature = "input-method")]
+    pub(crate) fn sync_input_method_subscription(
+        &mut self,
+        subscribed: bool,
+        qh: &QueueHandle<Self>,
+    ) {
+        let seat = self.seat_state.seats().next();
+        self.input_method
+            .sync_subscription(subscribed, seat.as_ref(), qh);
+    }
+
+    #[cfg(feature = "input-method")]
+    pub(crate) fn apply_input_method_update(
+        &self,
+        update: &crate::wayland_ext::InputMethodUpdate,
+    ) -> Result<()> {
+        self.input_method.apply_update(update)
     }
 
     pub(crate) fn start_drag(

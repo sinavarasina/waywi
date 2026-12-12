@@ -4,6 +4,7 @@
 //! - `zwlr_foreign_toplevel_management_v1` / `ext_foreign_toplevel_list_v1` (`foreign-toplevel`)
 //! - `ext_workspace_v1` (`ext-workspace`)
 //! - `zwlr_gamma_control_manager_v1` (`gamma-control`)
+//! - `zwp_input_method_v2` (`input-method`)
 
 #[cfg(any(feature = "foreign-toplevel", feature = "ext-workspace"))]
 use bitflags::bitflags;
@@ -11,7 +12,8 @@ use bitflags::bitflags;
 #[cfg(any(
     feature = "session-lock",
     feature = "foreign-toplevel",
-    feature = "ext-workspace"
+    feature = "ext-workspace",
+    feature = "input-method"
 ))]
 use crate::arena::FrameSharedFn;
 #[cfg(feature = "screencopy")]
@@ -22,12 +24,15 @@ use crate::display::OutputId;
 use crate::error::{Result, WaywiError};
 #[cfg(feature = "screencopy")]
 use crate::geometry::Bounds;
+#[cfg(feature = "input-method")]
+use crate::input::{ImeContentHint, ImeContentPurpose};
 #[cfg(feature = "screencopy")]
 use crate::render::Color;
 #[cfg(any(
     feature = "session-lock",
     feature = "foreign-toplevel",
-    feature = "ext-workspace"
+    feature = "ext-workspace",
+    feature = "input-method"
 ))]
 use crate::subscription::{Subscription, SubscriptionSpec};
 
@@ -395,6 +400,143 @@ pub fn kelvin_to_rgb_multipliers(kelvin: u32) -> (f32, f32, f32) {
     };
     let max_c = r.max(g).max(b).max(1.0);
     ((r / max_c) as f32, (g / max_c) as f32, (b / max_c) as f32)
+}
+
+/// Cause of a surrounding-text change reported by `zwp_input_method_v2.text_change_cause`.
+#[cfg(feature = "input-method")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum InputMethodTextChangeCause {
+    /// Text changed due to the input method itself (`change_cause::input_method`).
+    InputMethod,
+    /// Text changed for an external reason (`change_cause::other`).
+    #[default]
+    Other,
+}
+
+/// Double-buffered text-field context delivered atomically by `zwp_input_method_v2.done` when a
+/// focused client requests an on-screen keyboard / input method.
+#[cfg(feature = "input-method")]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InputMethodState {
+    /// Whether the input method is currently active for a focused text field.
+    pub active: bool,
+    /// UTF-8 plain text surrounding the cursor (excluding active preedit text).
+    pub surrounding_text: String,
+    /// Byte offset of the cursor within `surrounding_text`.
+    pub cursor_byte: usize,
+    /// Byte offset of the selection anchor within `surrounding_text`.
+    pub anchor_byte: usize,
+    /// Reason `surrounding_text` changed.
+    pub text_change_cause: InputMethodTextChangeCause,
+    /// Content behavior hint bitflags reused from [`ImeContentHint`].
+    pub content_hint: ImeContentHint,
+    /// Semantic field purpose reused from [`ImeContentPurpose`] (e.g. `Password`, `Number`, `Email`).
+    pub content_purpose: ImeContentPurpose,
+    /// Number of `zwp_input_method_v2.done` events received on the current input-method object.
+    pub serial: u32,
+}
+
+/// Lifecycle and state events emitted by [`InputMethod::subscribe`] (`zwp_input_method_v2`).
+#[cfg(feature = "input-method")]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputMethodEvent {
+    /// A focused text field activated or updated the input method (`done` while active).
+    Activated(InputMethodState),
+    /// No focused text field currently requests an input method (`done` after `deactivate`).
+    Deactivated,
+    /// The seat's input-method slot is unavailable (for example another IME/OSK already claimed
+    /// `zwp_input_method_v2` on this seat).
+    Unavailable,
+}
+
+/// Atomic double-buffered commit payload sent via
+/// [`EffectCtx::input_method_apply`](crate::effect::EffectCtx::input_method_apply)
+/// (`zwp_input_method_v2`).
+///
+/// Requests are transmitted in protocol order (`delete_surrounding_text`, `commit_string`,
+/// `set_preedit_string`) followed immediately by `commit(serial)`.
+#[cfg(feature = "input-method")]
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InputMethodUpdate {
+    /// Bytes before the cursor to delete (`delete_surrounding_text.before_length`).
+    pub delete_before_bytes: u32,
+    /// Bytes after the cursor to delete (`delete_surrounding_text.after_length`).
+    pub delete_after_bytes: u32,
+    /// Final UTF-8 text to insert at the cursor (`commit_string`).
+    pub commit_string: Option<String>,
+    /// Composing preedit UTF-8 text (`set_preedit_string`).
+    pub preedit_text: Option<String>,
+    /// Start cursor byte offset inside `preedit_text` (`-1` hides cursor).
+    pub preedit_cursor_begin: i32,
+    /// End cursor byte offset inside `preedit_text` (`-1` hides cursor).
+    pub preedit_cursor_end: i32,
+}
+
+#[cfg(feature = "input-method")]
+impl InputMethodUpdate {
+    /// Creates an empty atomic input-method update.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests deleting `before_bytes` before and `after_bytes` after the cursor.
+    #[must_use]
+    pub fn delete_surrounding(mut self, before_bytes: u32, after_bytes: u32) -> Self {
+        self.delete_before_bytes = before_bytes;
+        self.delete_after_bytes = after_bytes;
+        self
+    }
+
+    /// Sets final UTF-8 text to commit (`zwp_input_method_v2.commit_string`).
+    #[must_use]
+    pub fn commit_string(mut self, text: impl Into<String>) -> Self {
+        self.commit_string = Some(text.into());
+        self
+    }
+
+    /// Sets composing preedit text and cursor span (`zwp_input_method_v2.set_preedit_string`).
+    #[must_use]
+    pub fn preedit(mut self, text: impl Into<String>, cursor_begin: i32, cursor_end: i32) -> Self {
+        self.preedit_text = Some(text.into());
+        self.preedit_cursor_begin = cursor_begin;
+        self.preedit_cursor_end = cursor_end;
+        self
+    }
+
+    /// Returns `true` when no delete, commit, or preedit operation is populated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.delete_before_bytes == 0
+            && self.delete_after_bytes == 0
+            && self.commit_string.is_none()
+            && self.preedit_text.is_none()
+    }
+}
+
+/// Subscription factory for Wayland `zwp_input_method_v2` on-screen keyboard / IME providers.
+///
+/// WayWi acquires `zwp_input_method_manager_v2.get_input_method(seat)` **lazily** only while
+/// [`InputMethod::subscribe`] is active and destroys it immediately when unsubscribed, so normal
+/// WayWi applications never hijack the seat's single IME slot from Fcitx5, IBus, or the desktop
+/// OSK.
+#[cfg(feature = "input-method")]
+pub struct InputMethod;
+
+#[cfg(feature = "input-method")]
+impl InputMethod {
+    /// Subscribes to `zwp_input_method_v2` activation, text-context, and availability events.
+    pub fn subscribe<M: 'static>(map: impl Fn(InputMethodEvent) -> M + 'static) -> Subscription<M> {
+        Subscription {
+            spec: SubscriptionSpec::InputMethod {
+                map: FrameSharedFn::new(map),
+            },
+        }
+    }
 }
 
 #[cfg(all(test, feature = "gamma-control"))]

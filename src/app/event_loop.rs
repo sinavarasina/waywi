@@ -237,6 +237,12 @@ impl<M: Clone + 'static> LoopRuntime<M> {
                 flush_wayland = true;
             }
         }
+        #[cfg(feature = "input-method")]
+        for update in post.input_method_updates {
+            if wl.apply_input_method_update(&update).is_ok() {
+                flush_wayland = true;
+            }
+        }
         for drag in post.drag_starts {
             if wl.start_drag(&self.qh, drag) {
                 flush_wayland = true;

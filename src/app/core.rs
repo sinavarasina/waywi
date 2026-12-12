@@ -58,6 +58,8 @@ pub(crate) struct EffectPostWork<M> {
     pub(crate) ext_workspace_actions: Vec<ExtWorkspaceAction>,
     #[cfg(feature = "virtual-keyboard")]
     pub(crate) virtual_keyboard_actions: Vec<VirtualKeyboardAction>,
+    #[cfg(feature = "input-method")]
+    pub(crate) input_method_updates: Vec<crate::wayland_ext::InputMethodUpdate>,
     pub(crate) drag_starts: Vec<DragStartRequest>,
     #[cfg(feature = "gamma-control")]
     pub(crate) gamma_actions: Vec<GammaAction>,
@@ -237,6 +239,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
         let mut ext_workspace_actions = Vec::new();
         #[cfg(feature = "virtual-keyboard")]
         let mut virtual_keyboard_actions = Vec::new();
+        #[cfg(feature = "input-method")]
+        let mut input_method_updates = Vec::new();
         let mut drag_starts = Vec::new();
         let mut focus_actions = Vec::new();
         #[cfg(feature = "gamma-control")]
@@ -281,6 +285,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 pending_ext_workspace_actions: &mut ext_workspace_actions,
                 #[cfg(feature = "virtual-keyboard")]
                 pending_virtual_keyboard_actions: &mut virtual_keyboard_actions,
+                #[cfg(feature = "input-method")]
+                pending_input_method_updates: &mut input_method_updates,
                 pending_drag_starts: &mut drag_starts,
                 pending_focus_actions: &mut focus_actions,
                 #[cfg(feature = "gamma-control")]
@@ -373,6 +379,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 ext_workspace_actions,
                 #[cfg(feature = "virtual-keyboard")]
                 virtual_keyboard_actions,
+                #[cfg(feature = "input-method")]
+                input_method_updates,
                 drag_starts,
                 #[cfg(feature = "gamma-control")]
                 gamma_actions,

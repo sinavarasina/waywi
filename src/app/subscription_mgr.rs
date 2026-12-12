@@ -284,6 +284,7 @@ impl<M> Default for LoopInbox<M> {
 
 pub(crate) struct SubscriptionManager<M> {
     pub(crate) animation_frame_subs: Vec<FrameSharedFn<std::time::Instant, M>>,
+    pub(crate) capabilities_subs: Vec<FrameSharedFn<crate::capabilities::Capabilities, M>>,
     pub(crate) keyboard_layout_subs: Vec<FrameSharedFn<crate::input::KeyboardLayoutInfo, M>>,
     pub(crate) file_watch_subs: Vec<(
         Vec<PathBuf>,
@@ -298,6 +299,8 @@ pub(crate) struct SubscriptionManager<M> {
         Vec<FrameSharedFn<crate::wayland_ext::ForeignToplevelSnapshot, M>>,
     #[cfg(feature = "ext-workspace")]
     pub(crate) ext_workspace_subs: Vec<FrameSharedFn<crate::wayland_ext::ExtWorkspaceSnapshot, M>>,
+    #[cfg(feature = "input-method")]
+    pub(crate) input_method_subs: Vec<FrameSharedFn<crate::wayland_ext::InputMethodEvent, M>>,
     #[cfg(feature = "idle-notify")]
     pub(crate) idle_subs: Vec<(
         std::time::Duration,
@@ -467,6 +470,7 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
     pub(crate) fn new() -> Self {
         Self {
             animation_frame_subs: Vec::new(),
+            capabilities_subs: Vec::new(),
             keyboard_layout_subs: Vec::new(),
             file_watch_subs: Vec::new(),
             file_watcher: None,
@@ -477,6 +481,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             foreign_toplevel_subs: Vec::new(),
             #[cfg(feature = "ext-workspace")]
             ext_workspace_subs: Vec::new(),
+            #[cfg(feature = "input-method")]
+            input_method_subs: Vec::new(),
             #[cfg(feature = "idle-notify")]
             idle_subs: Vec::new(),
             #[cfg(feature = "idle-notify")]
@@ -604,6 +610,7 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         let dbus_client = clients.dbus;
 
         self.animation_frame_subs.clear();
+        self.capabilities_subs.clear();
         self.keyboard_layout_subs.clear();
         self.file_watch_subs.clear();
         #[cfg(feature = "session-lock")]
@@ -612,6 +619,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         self.foreign_toplevel_subs.clear();
         #[cfg(feature = "ext-workspace")]
         self.ext_workspace_subs.clear();
+        #[cfg(feature = "input-method")]
+        self.input_method_subs.clear();
         #[cfg(feature = "idle-notify")]
         {
             self.idle_subs.clear();
@@ -679,6 +688,9 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 SubscriptionSpec::AnimationFrame { map, .. } => {
                     self.animation_frame_subs.push(map.clone());
                 }
+                SubscriptionSpec::Capabilities { map } => {
+                    self.capabilities_subs.push(map.clone());
+                }
                 SubscriptionSpec::KeyboardLayout { map } => {
                     self.keyboard_layout_subs.push(map.clone());
                 }
@@ -696,6 +708,10 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 #[cfg(feature = "ext-workspace")]
                 SubscriptionSpec::ExtWorkspace { map } => {
                     self.ext_workspace_subs.push(map.clone());
+                }
+                #[cfg(feature = "input-method")]
+                SubscriptionSpec::InputMethod { map } => {
+                    self.input_method_subs.push(map.clone());
                 }
                 #[cfg(feature = "idle-notify")]
                 SubscriptionSpec::IdleNotify {

@@ -127,12 +127,36 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
             WaylandEvent::OutputsChanged => {
                 wl.refresh_outputs();
                 wl.clear_frame_pending_all();
-                wl.refresh_wayland_capabilities(&mut rt.core.capabilities);
+                if rt.sub_mgr.capabilities_subs.is_empty() {
+                    wl.refresh_wayland_capabilities(&mut rt.core.capabilities);
+                } else {
+                    let prev_caps = rt.core.capabilities.clone();
+                    wl.refresh_wayland_capabilities(&mut rt.core.capabilities);
+                    if rt.core.capabilities != prev_caps {
+                        fanout_event(
+                            rt.core.capabilities.clone(),
+                            &rt.sub_mgr.capabilities_subs,
+                            &mut rt.inbox.borrow_mut().messages,
+                        );
+                    }
+                }
                 rt.core.memo_store.invalidate_all();
                 rt.needs_view_sync = true;
             }
             WaylandEvent::CapabilitiesChanged => {
-                wl.refresh_wayland_capabilities(&mut rt.core.capabilities);
+                if rt.sub_mgr.capabilities_subs.is_empty() {
+                    wl.refresh_wayland_capabilities(&mut rt.core.capabilities);
+                } else {
+                    let prev_caps = rt.core.capabilities.clone();
+                    wl.refresh_wayland_capabilities(&mut rt.core.capabilities);
+                    if rt.core.capabilities != prev_caps {
+                        fanout_event(
+                            rt.core.capabilities.clone(),
+                            &rt.sub_mgr.capabilities_subs,
+                            &mut rt.inbox.borrow_mut().messages,
+                        );
+                    }
+                }
                 rt.needs_view_sync = true;
             }
             WaylandEvent::SurfaceConfigured { key, size } => {
@@ -381,6 +405,14 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
                 fanout_event(
                     sl_ev,
                     &rt.sub_mgr.session_lock_subs,
+                    &mut rt.inbox.borrow_mut().messages,
+                );
+            }
+            #[cfg(feature = "input-method")]
+            WaylandEvent::InputMethod(im_ev) => {
+                fanout_event(
+                    im_ev,
+                    &rt.sub_mgr.input_method_subs,
                     &mut rt.inbox.borrow_mut().messages,
                 );
             }

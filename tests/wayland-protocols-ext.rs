@@ -73,6 +73,11 @@ use wayland_protocols::wp::pointer_constraints::zv1::server::{
 use wayland_protocols::wp::relative_pointer::zv1::server::{
     zwp_relative_pointer_manager_v1, zwp_relative_pointer_v1,
 };
+#[cfg(feature = "input-method")]
+use wayland_protocols::wp::text_input::zv3::server::zwp_text_input_v3::{
+    ChangeCause as ServerChangeCause, ContentHint as ServerContentHint,
+    ContentPurpose as ServerContentPurpose,
+};
 use wayland_protocols::xdg::decoration::zv1::server::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
@@ -80,6 +85,10 @@ use wayland_protocols::xdg::shell::server::{xdg_surface, xdg_toplevel, xdg_wm_ba
 #[cfg(feature = "toplevel-icon")]
 use wayland_protocols::xdg::toplevel_icon::v1::server::{
     xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_v1,
+};
+#[cfg(feature = "input-method")]
+use wayland_protocols_misc::zwp_input_method_v2::server::{
+    zwp_input_method_manager_v2, zwp_input_method_v2,
 };
 #[cfg(feature = "virtual-keyboard")]
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::server::{
@@ -135,6 +144,10 @@ struct ExtServerCfg {
     enable_idle_inhibit: bool,
     #[cfg(feature = "virtual-keyboard")]
     enable_virtual_keyboard: bool,
+    #[cfg(feature = "input-method")]
+    enable_input_method: bool,
+    #[cfg(feature = "input-method")]
+    im_send_unavailable: bool,
     #[cfg(feature = "pointer-constraints")]
     enable_pointer_constraints: bool,
     #[cfg(feature = "pointer-constraints")]
@@ -168,6 +181,12 @@ struct ExtTrace {
     vk_keymap_starts_with_xkb: bool,
     vk_keys_received: Vec<(u32, u32)>,
     vk_modifiers_received: Vec<(u32, u32, u32, u32)>,
+    im_created: usize,
+    im_destroyed: usize,
+    im_committed_strings: Vec<String>,
+    im_preedits: Vec<(String, i32, i32)>,
+    im_deletes: Vec<(u32, u32)>,
+    im_commit_serials: Vec<u32>,
     dnd_accepted_mimes: Vec<Option<String>>,
     dnd_receives: usize,
     dnd_finished: usize,
@@ -1177,6 +1196,91 @@ impl Dispatch<zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1, ()> for ExtMockComp
     }
 }
 
+// --- zwp_input_method_v2 ---
+
+#[cfg(feature = "input-method")]
+impl_simple_global!(
+    ExtMockCompositor,
+    zwp_input_method_manager_v2::ZwpInputMethodManagerV2
+);
+#[cfg(feature = "input-method")]
+impl Dispatch<zwp_input_method_manager_v2::ZwpInputMethodManagerV2, ()> for ExtMockCompositor {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &zwp_input_method_manager_v2::ZwpInputMethodManagerV2,
+        req: zwp_input_method_manager_v2::Request,
+        _: &(),
+        _: &DisplayHandle,
+        di: &mut DataInit<'_, Self>,
+    ) {
+        if let zwp_input_method_manager_v2::Request::GetInputMethod { input_method, .. } = req {
+            let im = di.init(input_method, ());
+            state.trace.lock().unwrap().im_created += 1;
+            if state.cfg.im_send_unavailable {
+                im.unavailable();
+            } else {
+                im.activate();
+                im.surrounding_text("hello ".to_owned(), 6, 6);
+                im.text_change_cause(ServerChangeCause::Other);
+                im.content_type(
+                    ServerContentHint::SensitiveData,
+                    ServerContentPurpose::Email,
+                );
+                im.done();
+            }
+        }
+    }
+}
+#[cfg(feature = "input-method")]
+impl Dispatch<zwp_input_method_v2::ZwpInputMethodV2, ()> for ExtMockCompositor {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &zwp_input_method_v2::ZwpInputMethodV2,
+        req: zwp_input_method_v2::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        match req {
+            zwp_input_method_v2::Request::CommitString { text } => {
+                state.trace.lock().unwrap().im_committed_strings.push(text);
+            }
+            zwp_input_method_v2::Request::SetPreeditString {
+                text,
+                cursor_begin,
+                cursor_end,
+            } => {
+                state
+                    .trace
+                    .lock()
+                    .unwrap()
+                    .im_preedits
+                    .push((text, cursor_begin, cursor_end));
+            }
+            zwp_input_method_v2::Request::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state
+                    .trace
+                    .lock()
+                    .unwrap()
+                    .im_deletes
+                    .push((before_length, after_length));
+            }
+            zwp_input_method_v2::Request::Commit { serial } => {
+                state.trace.lock().unwrap().im_commit_serials.push(serial);
+            }
+            zwp_input_method_v2::Request::Destroy => {
+                state.trace.lock().unwrap().im_destroyed += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
 // --- zwp_pointer_constraints_v1 & zwp_relative_pointer_v1 ---
 
 #[cfg(feature = "pointer-constraints")]
@@ -1600,6 +1704,10 @@ fn spawn_ext_mock(
         #[cfg(feature = "virtual-keyboard")]
         if cfg.enable_virtual_keyboard {
             dh.create_global::<ExtMockCompositor, zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1, _>(1, ());
+        }
+        #[cfg(feature = "input-method")]
+        if cfg.enable_input_method {
+            dh.create_global::<ExtMockCompositor, zwp_input_method_manager_v2::ZwpInputMethodManagerV2, _>(1, ());
         }
         #[cfg(feature = "pointer-constraints")]
         if cfg.enable_pointer_constraints {
@@ -2427,4 +2535,141 @@ fn background_effect_toplevel_icon_gamma_and_color_management_wire_protocols() {
     assert_eq!(tr.color_surfaces_created, 1);
     assert_eq!(tr.color_descs_applied, 1);
     assert_eq!(tr.color_surfaces_destroyed, 1);
+}
+
+#[cfg(feature = "input-method")]
+#[test]
+fn input_method_v2_is_lazy_and_commits_with_exact_done_serial() {
+    struct State {
+        subscribed: bool,
+        activated: bool,
+    }
+    #[derive(Clone)]
+    enum Msg {
+        Im(InputMethodEvent),
+        Unsubscribe,
+        Quit,
+    }
+    struct OskApp;
+    impl Application for OskApp {
+        type State = State;
+        type Message = Msg;
+
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            assert!(ctx.capabilities().has(Capability::InputMethod));
+            ctx.after(Duration::from_millis(200), Msg::Quit);
+            Ok(State {
+                subscribed: true,
+                activated: false,
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::Im(InputMethodEvent::Activated(im_state)) => {
+                    assert!(im_state.active);
+                    assert_eq!(im_state.surrounding_text, "hello ");
+                    assert_eq!(im_state.cursor_byte, 6);
+                    assert_eq!(im_state.content_purpose, ImeContentPurpose::Email);
+                    assert!(
+                        im_state
+                            .content_hint
+                            .contains(ImeContentHint::SENSITIVE_DATA)
+                    );
+                    assert_eq!(im_state.serial, 1);
+                    state.activated = true;
+                    ctx.input_method_apply(
+                        InputMethodUpdate::new()
+                            .delete_surrounding(1, 0)
+                            .commit_string("world")
+                            .preedit("!", 0, 1),
+                    )?;
+                    ctx.after(Duration::from_millis(40), Msg::Unsubscribe);
+                }
+                Msg::Im(_) => {}
+                Msg::Unsubscribe => {
+                    assert!(state.activated);
+                    state.subscribed = false;
+                    ctx.after(Duration::from_millis(40), Msg::Quit);
+                }
+                Msg::Quit => ctx.quit(),
+            }
+            Ok(())
+        }
+
+        fn subscriptions(state: &Self::State) -> Subscriptions<Self::Message> {
+            let mut subs = Subscriptions::new();
+            if state.subscribed {
+                subs.push(InputMethod::subscribe(Msg::Im));
+            }
+            subs
+        }
+
+        fn view(_state: &Self::State) -> Surfaces<Self::Message> {
+            let mut s = Surfaces::new();
+            s.push(Surface::window("osk").size((320.logical_px(), 120.logical_px())));
+            s
+        }
+    }
+
+    // 1. Subscribed OSK acquires zwp_input_method_v2, receives done serial=1, commits, and
+    //    destroys it immediately when unsubscribed.
+    let (conn, trace, stop, srv) = spawn_ext_mock(ExtServerCfg {
+        enable_input_method: true,
+        ..Default::default()
+    });
+    App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<OskApp>(conn)
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+
+    let tr = trace.lock().unwrap();
+    assert_eq!(tr.im_created, 1);
+    assert_eq!(tr.im_destroyed, 1);
+    assert_eq!(tr.im_deletes, vec![(1, 0)]);
+    assert_eq!(tr.im_committed_strings, vec!["world".to_owned()]);
+    assert_eq!(tr.im_preedits, vec![("!".to_owned(), 0, 1)]);
+    assert_eq!(tr.im_commit_serials, vec![1]);
+
+    // 2. Non-OSK app never calls get_input_method even when compositor advertises the global.
+    struct PlainApp;
+    impl Application for PlainApp {
+        type State = ();
+        type Message = ();
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            assert!(ctx.capabilities().has(Capability::InputMethod));
+            ctx.after(Duration::from_millis(40), ());
+            Ok(())
+        }
+        fn update(
+            _state: &mut Self::State,
+            _msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            ctx.quit();
+            Ok(())
+        }
+        fn view(_state: &Self::State) -> Surfaces<Self::Message> {
+            let mut s = Surfaces::new();
+            s.push(Surface::window("plain").size((100.logical_px(), 60.logical_px())));
+            s
+        }
+    }
+    let (conn2, trace2, stop2, srv2) = spawn_ext_mock(ExtServerCfg {
+        enable_input_method: true,
+        ..Default::default()
+    });
+    App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<PlainApp>(conn2)
+        .unwrap();
+    stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv2.join();
+    assert_eq!(trace2.lock().unwrap().im_created, 0);
 }

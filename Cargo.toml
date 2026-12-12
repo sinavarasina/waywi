@@ -37,6 +37,7 @@ features = [
     "ext-workspace",
     "idle-inhibit",
     "virtual-keyboard",
+    "input-method",
     "pointer-constraints",
     "background-effect",
     "toplevel-icon",
@@ -81,6 +82,7 @@ foreign-toplevel = ["dep:wayland-protocols", "dep:wayland-protocols-wlr"]
 ext-workspace = ["dep:wayland-protocols"]
 idle-inhibit = ["dep:wayland-protocols"]
 virtual-keyboard = ["dep:wayland-protocols-misc"]
+input-method = ["dep:wayland-protocols", "dep:wayland-protocols-misc"]
 pointer-constraints = ["dep:wayland-protocols"]
 background-effect = ["dep:wayland-protocols"]
 toplevel-icon = ["dep:wayland-protocols"]

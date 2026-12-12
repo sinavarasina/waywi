@@ -127,6 +127,9 @@ pub(crate) enum SubscriptionSpec<M> {
         paths: Vec<PathBuf>,
         map: FrameSharedFn<crate::system::FileWatchEvent, M>,
     },
+    Capabilities {
+        map: FrameSharedFn<crate::capabilities::Capabilities, M>,
+    },
     KeyboardLayout {
         map: FrameSharedFn<crate::input::KeyboardLayoutInfo, M>,
     },
@@ -141,6 +144,10 @@ pub(crate) enum SubscriptionSpec<M> {
     #[cfg(feature = "ext-workspace")]
     ExtWorkspace {
         map: FrameSharedFn<crate::wayland_ext::ExtWorkspaceSnapshot, M>,
+    },
+    #[cfg(feature = "input-method")]
+    InputMethod {
+        map: FrameSharedFn<crate::wayland_ext::InputMethodEvent, M>,
     },
     #[cfg(feature = "idle-notify")]
     IdleNotify {
@@ -467,6 +474,7 @@ impl<M: 'static> Subscription<M> {
             SystemBrightness { key, interval },
             SystemPrivacy { key, interval },
             FileWatch { key, paths },
+            Capabilities {},
             KeyboardLayout {},
             #[cfg(feature = "session-lock")]
             SessionLock {},
@@ -474,6 +482,8 @@ impl<M: 'static> Subscription<M> {
             ForeignToplevel {},
             #[cfg(feature = "ext-workspace")]
             ExtWorkspace {},
+            #[cfg(feature = "input-method")]
+            InputMethod {},
             #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
             AudioSnapshot {},
             #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
@@ -633,5 +643,24 @@ impl<M: 'static> IntoIterator for Subscriptions<M> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.items.into_iter()
+    }
+}
+
+impl crate::capabilities::Capabilities {
+    /// Subscribes to live runtime [`Capabilities`](crate::capabilities::Capabilities) changes
+    /// (such as Wayland `wl_seat` keyboard/pointer/touch hotplug or protocol availability
+    /// updates).
+    ///
+    /// Emits the initial [`Capabilities`](crate::capabilities::Capabilities) snapshot once when
+    /// subscribed and emits a new snapshot whenever the active capability set changes.
+    /// Zero background threads and zero polling.
+    pub fn subscribe<M: 'static>(
+        map: impl Fn(crate::capabilities::Capabilities) -> M + 'static,
+    ) -> Subscription<M> {
+        Subscription {
+            spec: SubscriptionSpec::Capabilities {
+                map: FrameSharedFn::new(map),
+            },
+        }
     }
 }

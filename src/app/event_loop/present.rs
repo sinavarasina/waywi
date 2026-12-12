@@ -138,6 +138,7 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
             rt.core
                 .system_samplers
                 .reconcile(flat.iter().copied(), &mut rt.core.system);
+            let had_caps_subs = !rt.sub_mgr.capabilities_subs.is_empty();
             let had_kb_subs = !rt.sub_mgr.keyboard_layout_subs.is_empty();
             #[cfg(feature = "foreign-toplevel")]
             let had_ft_subs = !rt.sub_mgr.foreign_toplevel_subs.is_empty();
@@ -163,6 +164,13 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
                     _marker: std::marker::PhantomData,
                 },
             );
+            if !had_caps_subs && !rt.sub_mgr.capabilities_subs.is_empty() {
+                fanout_event(
+                    rt.core.capabilities.clone(),
+                    &rt.sub_mgr.capabilities_subs,
+                    &mut rt.inbox.borrow_mut().messages,
+                );
+            }
             if !had_kb_subs
                 && !rt.sub_mgr.keyboard_layout_subs.is_empty()
                 && !wl.keyboard_layouts.is_empty()
@@ -200,6 +208,8 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
             }
             #[cfg(feature = "idle-notify")]
             wl.sync_idle_watches(&rt.sub_mgr.idle_watches, &rt.qh);
+            #[cfg(feature = "input-method")]
+            wl.sync_input_method_subscription(!rt.sub_mgr.input_method_subs.is_empty(), &rt.qh);
             #[cfg(feature = "clipboard")]
             {
                 let watching = !rt.sub_mgr.clipboard_subs.is_empty();

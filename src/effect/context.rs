@@ -79,6 +79,8 @@ pub struct EffectCtx<'a, M> {
     pub(crate) pending_ext_workspace_actions: &'a mut Vec<ExtWorkspaceAction>,
     #[cfg(feature = "virtual-keyboard")]
     pub(crate) pending_virtual_keyboard_actions: &'a mut Vec<VirtualKeyboardAction>,
+    #[cfg(feature = "input-method")]
+    pub(crate) pending_input_method_updates: &'a mut Vec<crate::wayland_ext::InputMethodUpdate>,
     pub(crate) pending_drag_starts: &'a mut Vec<DragStartRequest>,
     pub(crate) pending_focus_actions: &'a mut Vec<FocusAction>,
     #[cfg(feature = "gamma-control")]
@@ -572,6 +574,29 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
         }
         self.pending_virtual_keyboard_actions
             .push(VirtualKeyboardAction::Keymap(km));
+        Ok(())
+    }
+
+    /// Commits a final UTF-8 string to the focused text field via `zwp_input_method_v2`.
+    ///
+    /// Requires the `input-method` feature, compositor support (`Capability::InputMethod`), and
+    /// an active [`InputMethod::subscribe`](crate::wayland_ext::InputMethod::subscribe)
+    /// subscription.
+    #[cfg(feature = "input-method")]
+    pub fn input_method_commit_text(&mut self, text: impl Into<String>) -> Result<()> {
+        self.input_method_apply(crate::wayland_ext::InputMethodUpdate::new().commit_string(text))
+    }
+
+    /// Applies an atomic double-buffered [`InputMethodUpdate`](crate::wayland_ext::InputMethodUpdate)
+    /// (`delete_surrounding_text`, `commit_string`, `set_preedit_string`, followed by `commit`)
+    /// via `zwp_input_method_v2`.
+    #[cfg(feature = "input-method")]
+    pub fn input_method_apply(
+        &mut self,
+        update: crate::wayland_ext::InputMethodUpdate,
+    ) -> Result<()> {
+        self.capabilities.require(Capability::InputMethod)?;
+        self.pending_input_method_updates.push(update);
         Ok(())
     }
 

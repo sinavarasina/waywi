@@ -21,6 +21,8 @@ pub(crate) mod idle;
 pub(crate) mod idle_inhibit;
 #[cfg(feature = "ime")]
 pub(crate) mod ime;
+#[cfg(feature = "input-method")]
+pub(crate) mod input_method;
 pub(crate) mod layer_shell;
 pub(crate) mod output;
 pub(crate) mod pipe_io;

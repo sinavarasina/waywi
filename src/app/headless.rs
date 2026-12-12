@@ -89,9 +89,15 @@ pub struct HeadlessRuntime<A: Application> {
     recorded_ext_workspace_actions: Vec<HeadlessExtWorkspaceAction>,
     #[cfg(feature = "virtual-keyboard")]
     recorded_virtual_keyboard_actions: Vec<HeadlessVirtualKeyboardAction>,
+    #[cfg(feature = "input-method")]
+    recorded_input_method_updates: Vec<crate::wayland_ext::InputMethodUpdate>,
+    #[cfg(feature = "input-method")]
+    input_method_subs:
+        Vec<crate::arena::FrameSharedFn<crate::wayland_ext::InputMethodEvent, A::Message>>,
     recorded_drag_starts: Vec<HeadlessDragStart>,
     #[cfg(feature = "gamma-control")]
     recorded_gamma_actions: Vec<HeadlessGammaAction>,
+    capabilities_subs: Vec<crate::arena::FrameSharedFn<Capabilities, A::Message>>,
     #[cfg(feature = "accessibility")]
     a11y_tree_state: crate::accessibility::AccessibilityTreeState,
 }
@@ -165,9 +171,14 @@ impl<A: Application> HeadlessRuntime<A> {
             recorded_ext_workspace_actions: Vec::new(),
             #[cfg(feature = "virtual-keyboard")]
             recorded_virtual_keyboard_actions: Vec::new(),
+            #[cfg(feature = "input-method")]
+            recorded_input_method_updates: Vec::new(),
+            #[cfg(feature = "input-method")]
+            input_method_subs: Vec::new(),
             recorded_drag_starts: Vec::new(),
             #[cfg(feature = "gamma-control")]
             recorded_gamma_actions: Vec::new(),
+            capabilities_subs: Vec::new(),
             #[cfg(feature = "accessibility")]
             a11y_tree_state: crate::accessibility::AccessibilityTreeState::default(),
         };
@@ -229,6 +240,12 @@ impl<A: Application> HeadlessRuntime<A> {
         if self.core.capabilities.has(Capability::VirtualKeyboard) {
             self.recorded_virtual_keyboard_actions
                 .extend(post.virtual_keyboard_actions);
+        }
+
+        #[cfg(feature = "input-method")]
+        if self.core.capabilities.has(Capability::InputMethod) {
+            self.recorded_input_method_updates
+                .extend(post.input_method_updates);
         }
 
         if self.core.capabilities.has(Capability::DragAndDrop) {
@@ -319,12 +336,31 @@ impl<A: Application> HeadlessRuntime<A> {
                     self.core
                         .system_samplers
                         .reconcile(flat.iter().copied(), &mut self.core.system);
+                    let had_caps_subs = !self.capabilities_subs.is_empty();
+                    self.capabilities_subs.clear();
+                    #[cfg(feature = "input-method")]
+                    self.input_method_subs.clear();
                     for spec in &flat {
-                        if let crate::subscription::SubscriptionSpec::AnimationFrame {
-                            map, ..
-                        } = spec
-                        {
-                            self.inbox.push_back(map.call(now));
+                        match spec {
+                            crate::subscription::SubscriptionSpec::AnimationFrame {
+                                map, ..
+                            } => {
+                                self.inbox.push_back(map.call(now));
+                            }
+                            crate::subscription::SubscriptionSpec::Capabilities { map } => {
+                                self.capabilities_subs.push(map.clone());
+                            }
+                            #[cfg(feature = "input-method")]
+                            crate::subscription::SubscriptionSpec::InputMethod { map } => {
+                                self.input_method_subs.push(map.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !had_caps_subs && !self.capabilities_subs.is_empty() {
+                        let caps = self.core.capabilities.clone();
+                        for sub in &self.capabilities_subs {
+                            self.inbox.push_back(sub.call(caps.clone()));
                         }
                     }
                 }
@@ -827,6 +863,18 @@ impl<A: Application> HeadlessRuntime<A> {
         &self.core.capabilities
     }
 
+    /// Replaces the synthetic runtime [`Capabilities`] and notifies active
+    /// [`Capabilities::subscribe`] subscribers when the capability set changes.
+    pub fn set_capabilities(&mut self, capabilities: Capabilities) {
+        if self.core.capabilities != capabilities {
+            self.core.capabilities = capabilities.clone();
+            self.core.memo_store.invalidate_all();
+            for sub in &self.capabilities_subs {
+                self.inbox.push_back(sub.call(capabilities.clone()));
+            }
+        }
+    }
+
     #[must_use]
     pub fn memory_config(&self) -> &MemoryConfig {
         &self.core.memory
@@ -941,6 +989,26 @@ impl<A: Application> HeadlessRuntime<A> {
     #[must_use]
     pub fn recorded_virtual_keyboard_actions(&self) -> &[HeadlessVirtualKeyboardAction] {
         &self.recorded_virtual_keyboard_actions
+    }
+
+    /// Injects a synthetic `zwp_input_method_v2` [`InputMethodEvent`](crate::wayland_ext::InputMethodEvent)
+    /// to active [`InputMethod::subscribe`](crate::wayland_ext::InputMethod::subscribe)
+    /// subscribers.
+    #[cfg(feature = "input-method")]
+    pub fn push_input_method_event(&mut self, event: crate::wayland_ext::InputMethodEvent) {
+        for sub in &self.input_method_subs {
+            self.inbox.push_back(sub.call(event.clone()));
+        }
+    }
+
+    /// Returns all `zwp_input_method_v2` updates recorded via
+    /// [`EffectCtx::input_method_commit_text`](crate::effect::EffectCtx::input_method_commit_text)
+    /// / [`EffectCtx::input_method_apply`](crate::effect::EffectCtx::input_method_apply) when
+    /// [`Capability::InputMethod`] is enabled.
+    #[cfg(feature = "input-method")]
+    #[must_use]
+    pub fn recorded_input_method_updates(&self) -> &[crate::wayland_ext::InputMethodUpdate] {
+        &self.recorded_input_method_updates
     }
 
     /// Returns all outgoing Drag & Drop requests recorded via
