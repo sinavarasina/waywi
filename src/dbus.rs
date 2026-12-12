@@ -56,7 +56,7 @@ pub(crate) use idle_privacy::{spawn_geoclue_worker, spawn_screensaver_worker};
 pub(crate) use logind::LogindWorker;
 pub use logind::{
     LogindClient, LogindEvent, LogindInhibitor, LogindPowerCapabilities, LogindSnapshot,
-    PowerAction, PowerActionSupport,
+    PowerAction, PowerActionSupport, ScheduledShutdownAction, ScheduledShutdownInfo,
 };
 pub(crate) use modem::spawn_modem_worker;
 pub use modem::{

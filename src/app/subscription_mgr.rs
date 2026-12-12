@@ -1297,7 +1297,7 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                         && let crate::dbus::LogindEvent::Snapshot(ref snap) = *ev
                         && let Ok(mut g) = cache.logind.write()
                     {
-                        *g = Some(snap.clone());
+                        *g = Some((**snap).clone());
                     }
                 }
             },

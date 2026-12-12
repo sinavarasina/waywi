@@ -1059,3 +1059,110 @@ fn polkit1_types_subscriptions_and_validation_contracts() {
     assert!(polkit.cancel_check_authorization("").is_err());
     assert!(polkit.revoke_temporary_authorization_by_id("").is_err());
 }
+
+#[test]
+fn system_boot_info_and_efi_parsers_contract() {
+    use waywi::system::{
+        BootInfo, EfiBootEntry, SystemProviders, parse_efi_load_option, parse_efi_u16_list_var,
+        parse_efi_u16_var, parse_efi_utf16_var, read_boot_info_from,
+    };
+
+    let missing: BootInfo = read_boot_info_from(std::path::Path::new("/nonexistent/waywi-efi"));
+    assert!(!missing.is_efi);
+    assert!(missing.current_efi_entry().is_none());
+    assert!(missing.next_efi_entry().is_none());
+
+    // 4-byte efivarfs header + UTF-16LE "OK\0"
+    assert_eq!(
+        parse_efi_utf16_var(&[0x07, 0x00, 0x00, 0x00, b'O', 0, b'K', 0, 0, 0]).as_deref(),
+        Some("OK")
+    );
+    assert_eq!(
+        parse_efi_u16_var(&[0x06, 0x00, 0x00, 0x00, 0x05, 0x00]),
+        Some(5)
+    );
+    assert_eq!(
+        parse_efi_u16_list_var(&[0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00]),
+        vec![1, 2]
+    );
+
+    let mut raw_opt = vec![0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
+    for unit in "Arch".encode_utf16() {
+        raw_opt.extend_from_slice(&unit.to_le_bytes());
+    }
+    raw_opt.extend_from_slice(&0u16.to_le_bytes());
+    let entry: EfiBootEntry = parse_efi_load_option(0x0001, &raw_opt).unwrap();
+    assert_eq!(entry.id, 1);
+    assert!(entry.active);
+    assert_eq!(entry.description, "Arch");
+
+    let providers = SystemProviders::new();
+    let _ = providers.boot_info();
+}
+
+#[cfg(feature = "dbus")]
+#[test]
+fn logind_boot_control_and_scheduled_shutdown_contracts() {
+    use waywi::dbus::{
+        DbusClient, LogindPowerCapabilities, LogindSnapshot, PowerActionSupport,
+        ScheduledShutdownAction,
+    };
+
+    assert!(PowerActionSupport::from_logind_str("inhibited").is_inhibited());
+    assert!(PowerActionSupport::from_logind_str("inhibited").is_supported());
+    assert!(PowerActionSupport::from_logind_str("inhibited").needs_auth());
+    assert!(!PowerActionSupport::from_logind_str("inhibitor-blocked").is_supported());
+    assert!(PowerActionSupport::from_logind_str("inhibitor-blocked").is_inhibited());
+    assert!(PowerActionSupport::from_logind_str("challenge-inhibitor-blocked").needs_auth());
+    assert!(!PowerActionSupport::from_logind_str("challenge-inhibitor-blocked").is_supported());
+
+    assert_eq!(
+        ScheduledShutdownAction::PowerOff.as_logind_str(),
+        "poweroff"
+    );
+    assert!(ScheduledShutdownAction::DryReboot.is_dry_run());
+    assert_eq!(
+        ScheduledShutdownAction::from_logind_str("dry-halt"),
+        Some(ScheduledShutdownAction::DryHalt)
+    );
+
+    let caps = LogindPowerCapabilities::default();
+    assert_eq!(
+        caps.reboot_to_boot_loader_entry,
+        PowerActionSupport::NotAvailable
+    );
+    assert_eq!(
+        caps.reboot_to_boot_loader_menu,
+        PowerActionSupport::NotAvailable
+    );
+    assert_eq!(caps.reboot_parameter, PowerActionSupport::NotAvailable);
+
+    let snap = LogindSnapshot::default();
+    assert!(snap.boot_loader_entries.is_empty());
+    assert_eq!(snap.reboot_to_boot_loader_entry, None);
+    assert_eq!(snap.reboot_to_boot_loader_menu_timeout_us, None);
+    assert!(!snap.reboot_to_firmware_setup);
+    assert_eq!(snap.reboot_parameter, None);
+    assert_eq!(snap.scheduled_shutdown, None);
+
+    let client = DbusClient::new();
+    let logind = client.logind();
+    assert!(
+        logind
+            .set_reboot_to_boot_loader_entry(Some(""), false)
+            .is_err()
+    );
+    assert!(
+        logind
+            .set_reboot_to_boot_loader_entry(Some("   "), true)
+            .is_err()
+    );
+    assert!(logind.reboot_to_boot_loader_entry("", false).is_err());
+    assert!(
+        logind
+            .set_reboot_to_boot_loader_menu(Some(u64::MAX), false)
+            .is_err()
+    );
+    assert!(logind.reboot_to_boot_loader_menu(u64::MAX, false).is_err());
+    assert!(logind.set_reboot_parameter(Some(""), false).is_err());
+}

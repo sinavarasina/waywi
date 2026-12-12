@@ -1,152 +1,36 @@
-//! systemd-logind session lock/idle state, backlight brightness, inhibitors, and power actions
-//! (`org.freedesktop.login1`).
+//! systemd-logind session lock/idle state, backlight brightness, inhibitors, power transitions,
+//! boot-loader target selection, and scheduled shutdowns (`org.freedesktop.login1`).
 
-use std::collections::HashMap;
+pub mod types;
+
 use std::env;
+use std::time::Duration;
 
-use zbus::zvariant::{OwnedFd, OwnedObjectPath, OwnedValue};
+use zbus::zvariant::{OwnedFd, OwnedObjectPath};
 
 use crate::arena::FrameSharedFn;
 use crate::error::{Result, WaywiError};
 use crate::subscription::{Subscription, SubscriptionSpec};
 
 use super::client::{
-    DBUS_FAST_TIMEOUT, DBUS_SLOW_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus,
+    DBUS_FAST_TIMEOUT, DBUS_PORTAL_INTERACTIVE_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus,
     LaneActionSpec, connect_shared_bus, validate_object_path,
 };
 use super::types::{Dbus, DbusBus};
 use super::worker::DbusWorkerHandle;
-use super::zvariant_helpers::{dict_bool, dict_str, dict_u64, get_all};
+use super::zvariant_helpers::get_all;
+
+pub(crate) use types::assemble_logind_snapshot;
+pub use types::{
+    LogindEvent, LogindInhibitor, LogindPowerCapabilities, LogindSnapshot, PowerAction,
+    PowerActionSupport, ScheduledShutdownAction, ScheduledShutdownInfo,
+};
 
 const LOGIN1_DEST: &str = "org.freedesktop.login1";
 const LOGIN1_MANAGER_PATH: &str = "/org/freedesktop/login1";
 const LOGIN1_MANAGER_IFACE: &str = "org.freedesktop.login1.Manager";
 const LOGIN1_SESSION_IFACE: &str = "org.freedesktop.login1.Session";
 const LOGIN1_SESSION_AUTO: &str = "/org/freedesktop/login1/session/auto";
-
-/// System power transition action executed via [`LogindClient::power`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum PowerAction {
-    Suspend,
-    Hibernate,
-    HybridSleep,
-    SuspendThenHibernate,
-    Reboot,
-    RebootToFirmwareSetup,
-    SoftReboot,
-    PowerOff,
-    Halt,
-}
-
-impl PowerAction {
-    const fn method_name(self) -> &'static str {
-        match self {
-            Self::Suspend => "Suspend",
-            Self::Hibernate => "Hibernate",
-            Self::HybridSleep => "HybridSleep",
-            Self::SuspendThenHibernate => "SuspendThenHibernate",
-            Self::Reboot => "Reboot",
-            Self::RebootToFirmwareSetup => "RebootToFirmwareSetup",
-            Self::SoftReboot => "SoftReboot",
-            Self::PowerOff => "PowerOff",
-            Self::Halt => "Halt",
-        }
-    }
-}
-
-/// RAII sleep/idle/shutdown inhibitor guard returned by [`LogindClient::inhibit_blocking`].
-///
-/// Releasing or dropping this value closes the logind file descriptor lock automatically.
-#[derive(Debug)]
-pub struct LogindInhibitor {
-    _fd: OwnedFd,
-}
-
-/// Availability and authorization status returned by `org.freedesktop.login1.Manager.Can*`
-/// queries (`"yes"`, `"challenge"`, `"no"`, `"na"`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum PowerActionSupport {
-    /// Supported and authorized without interactive authentication (`"yes"`).
-    Yes,
-    /// Supported, but requires interactive Polkit authentication (`"challenge"`).
-    Challenge,
-    /// Disallowed by Polkit policy or active inhibitor (`"no"`).
-    No,
-    /// Not supported by the hardware, kernel, swap configuration, or login1 daemon (`"na"`).
-    #[default]
-    NotAvailable,
-}
-
-impl PowerActionSupport {
-    /// Parses a `systemd-logind` / `elogind` `Can*` reply string (`"yes"`, `"challenge"`,
-    /// `"no"`, `"na"`).
-    #[must_use]
-    pub fn from_logind_str(raw: &str) -> Self {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("yes") {
-            Self::Yes
-        } else if trimmed.eq_ignore_ascii_case("challenge") {
-            Self::Challenge
-        } else if trimmed.eq_ignore_ascii_case("no") {
-            Self::No
-        } else {
-            Self::NotAvailable
-        }
-    }
-
-    /// Returns `true` when the system supports the action (`Yes` or `Challenge`).
-    #[must_use]
-    pub const fn is_supported(self) -> bool {
-        matches!(self, Self::Yes | Self::Challenge)
-    }
-
-    /// Returns `true` when invoking the action requires interactive Polkit authorization.
-    #[must_use]
-    pub const fn needs_auth(self) -> bool {
-        matches!(self, Self::Challenge)
-    }
-}
-
-/// Real-time hardware, kernel, and Polkit capability summary queried from
-/// `org.freedesktop.login1.Manager.Can*`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct LogindPowerCapabilities {
-    pub power_off: PowerActionSupport,
-    pub reboot: PowerActionSupport,
-    pub reboot_to_firmware_setup: PowerActionSupport,
-    pub suspend: PowerActionSupport,
-    pub hibernate: PowerActionSupport,
-    pub hybrid_sleep: PowerActionSupport,
-    pub suspend_then_hibernate: PowerActionSupport,
-    pub soft_reboot: PowerActionSupport,
-    pub halt: PowerActionSupport,
-}
-
-/// Snapshot of the active `systemd-logind` session and power transition state.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct LogindSnapshot {
-    pub session_id: String,
-    pub session_path: String,
-    pub locked_hint: bool,
-    pub idle_hint: bool,
-    pub idle_since_monotonic_us: u64,
-    pub preparing_for_sleep: bool,
-    pub preparing_for_shutdown: bool,
-    pub block_inhibited: String,
-    /// Availability of system power transitions reported by `org.freedesktop.login1.Manager.Can*`.
-    pub power_capabilities: LogindPowerCapabilities,
-}
-
-/// Discrete event emitted by [`Dbus::logind`].
-#[non_exhaustive]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LogindEvent {
-    Snapshot(LogindSnapshot),
-    PreparingForSleep(bool),
-    PreparingForShutdown(bool),
-    LockRequested,
-    UnlockRequested,
-}
 
 impl Dbus {
     /// Subscribes to `systemd-logind` session lock/idle and sleep/shutdown events.
@@ -159,7 +43,8 @@ impl Dbus {
     }
 }
 
-/// Zero-cost domain handle for `systemd-logind` session, brightness, inhibitor, and power actions.
+/// Zero-cost domain handle for `systemd-logind` session, brightness, inhibitor, power,
+/// boot-loader target, and scheduled-shutdown actions.
 #[derive(Clone, Copy)]
 pub struct LogindClient<'a>(pub(super) &'a DbusClient);
 
@@ -192,15 +77,12 @@ impl LogindClient<'_> {
     /// Executes a system power transition (`Suspend`, `Hibernate`, `Reboot`, `PowerOff`,
     /// `RebootToFirmwareSetup`, etc.) via `org.freedesktop.login1.Manager`.
     ///
-    /// For [`PowerAction::RebootToFirmwareSetup`], calls `SetRebootToFirmwareSetup(true)` before
-    /// `Reboot(interactive)` and aborts cleanly if firmware setup is unsupported or denied.
+    /// For [`PowerAction::RebootToFirmwareSetup`], calls `SetRebootToFirmwareSetup(true)` (with
+    /// `ALLOW_INTERACTIVE_AUTHORIZATION` when `interactive` is `true`) before `Reboot(interactive)`
+    /// and aborts cleanly if firmware setup is unsupported or denied.
     pub fn power(&self, action: PowerAction, interactive: bool) -> Result<()> {
         let method = action.method_name();
-        let timeout = if interactive {
-            DBUS_SLOW_TIMEOUT
-        } else {
-            DBUS_FAST_TIMEOUT
-        };
+        let timeout = interactive_timeout(interactive);
         self.0.submit_lane_action(
             LaneActionSpec::fast(
                 DbusActionLane::System,
@@ -212,28 +94,9 @@ impl LogindClient<'_> {
             .with_timeout(timeout),
             move |conn| async move {
                 if matches!(action, PowerAction::RebootToFirmwareSetup) {
-                    conn.call_method(
-                        Some(LOGIN1_DEST),
-                        LOGIN1_MANAGER_PATH,
-                        Some(LOGIN1_MANAGER_IFACE),
-                        "SetRebootToFirmwareSetup",
-                        &(true,),
-                    )
-                    .await
-                    .map_err(|e| {
-                        WaywiError::DbusError(format!(
-                            "Manager.SetRebootToFirmwareSetup failed: {e}"
-                        ))
-                    })?;
-                    conn.call_method(
-                        Some(LOGIN1_DEST),
-                        LOGIN1_MANAGER_PATH,
-                        Some(LOGIN1_MANAGER_IFACE),
-                        "Reboot",
-                        &(interactive,),
-                    )
-                    .await
-                    .map_err(|e| WaywiError::DbusError(format!("Manager.Reboot failed: {e}")))?;
+                    call_manager_unit(&conn, "SetRebootToFirmwareSetup", &(true,), interactive)
+                        .await?;
+                    call_manager_reboot(&conn, interactive).await?;
                 } else {
                     conn.call_method(
                         Some(LOGIN1_DEST),
@@ -246,6 +109,278 @@ impl LogindClient<'_> {
                     .map_err(|e| WaywiError::DbusError(format!("Manager.{method} failed: {e}")))?;
                 }
                 Ok(())
+            },
+        )
+    }
+
+    /// Arms or clears the one-shot boot loader entry for the next reboot via
+    /// `org.freedesktop.login1.Manager.SetRebootToBootLoaderEntry`.
+    ///
+    /// Pass `Some(entry_id)` (an entry from [`LogindSnapshot::boot_loader_entries`]) to arm it,
+    /// or `None` to clear any previously armed one-shot entry.
+    ///
+    /// Note: `systemd-logind` does not emit `PropertiesChanged` for `RebootToBootLoaderEntry`;
+    /// observe completion via [`Dbus::action_results`] or call [`Self::snapshot_blocking`] to
+    /// re-read.
+    pub fn set_reboot_to_boot_loader_entry(
+        &self,
+        entry: Option<&str>,
+        interactive: bool,
+    ) -> Result<()> {
+        let wire_entry = match entry {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(WaywiError::DbusError(
+                        "empty boot loader entry (pass None to clear)".into(),
+                    ));
+                }
+                trimmed.to_owned()
+            }
+            None => String::new(),
+        };
+        let timeout = interactive_timeout(interactive);
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::System,
+                DbusBus::System,
+                "Manager.SetRebootToBootLoaderEntry",
+                LOGIN1_MANAGER_PATH,
+            )
+            .with_dedup("logind:SetRebootToBootLoaderEntry")
+            .with_timeout(timeout),
+            move |conn| async move {
+                call_manager_unit(
+                    &conn,
+                    "SetRebootToBootLoaderEntry",
+                    &(wire_entry.as_str(),),
+                    interactive,
+                )
+                .await
+            },
+        )
+    }
+
+    /// Arms a one-shot boot loader entry and immediately reboots via
+    /// `SetRebootToBootLoaderEntry(entry)` followed by `Reboot(interactive)`.
+    ///
+    /// Aborts cleanly before rebooting if setting the entry is unsupported, invalid, or denied by
+    /// Polkit.
+    pub fn reboot_to_boot_loader_entry(&self, entry: &str, interactive: bool) -> Result<()> {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err(WaywiError::DbusError("empty boot loader entry".into()));
+        }
+        let owned = trimmed.to_owned();
+        let timeout = interactive_timeout(interactive);
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::System,
+                DbusBus::System,
+                "Manager.RebootToBootLoaderEntry",
+                LOGIN1_MANAGER_PATH,
+            )
+            .with_dedup("logind:RebootToBootLoaderEntry")
+            .with_timeout(timeout),
+            move |conn| async move {
+                call_manager_unit(
+                    &conn,
+                    "SetRebootToBootLoaderEntry",
+                    &(owned.as_str(),),
+                    interactive,
+                )
+                .await?;
+                call_manager_reboot(&conn, interactive).await
+            },
+        )
+    }
+
+    /// Arms or clears forcing the boot loader menu on the next reboot via
+    /// `org.freedesktop.login1.Manager.SetRebootToBootLoaderMenu`.
+    ///
+    /// Pass `Some(0)` to show the boot loader menu without an automatic timeout, `Some(timeout_us)`
+    /// for a menu timeout in microseconds, or `None` (wire `u64::MAX`) to clear the setting.
+    pub fn set_reboot_to_boot_loader_menu(
+        &self,
+        timeout_us: Option<u64>,
+        interactive: bool,
+    ) -> Result<()> {
+        let wire_timeout = match timeout_us {
+            Some(u64::MAX) => {
+                return Err(WaywiError::DbusError(
+                    "timeout_us cannot be u64::MAX (pass None to clear)".into(),
+                ));
+            }
+            Some(us) => us,
+            None => u64::MAX,
+        };
+        let timeout = interactive_timeout(interactive);
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::System,
+                DbusBus::System,
+                "Manager.SetRebootToBootLoaderMenu",
+                LOGIN1_MANAGER_PATH,
+            )
+            .with_dedup("logind:SetRebootToBootLoaderMenu")
+            .with_timeout(timeout),
+            move |conn| async move {
+                call_manager_unit(
+                    &conn,
+                    "SetRebootToBootLoaderMenu",
+                    &(wire_timeout,),
+                    interactive,
+                )
+                .await
+            },
+        )
+    }
+
+    /// Arms the boot loader menu (`timeout_us`, where `0` disables the automatic menu timeout)
+    /// and immediately reboots via `SetRebootToBootLoaderMenu` followed by `Reboot(interactive)`.
+    ///
+    /// Aborts cleanly before rebooting if setting the menu flag is unsupported or denied.
+    pub fn reboot_to_boot_loader_menu(&self, timeout_us: u64, interactive: bool) -> Result<()> {
+        if timeout_us == u64::MAX {
+            return Err(WaywiError::DbusError(
+                "timeout_us cannot be u64::MAX when rebooting to boot loader menu".into(),
+            ));
+        }
+        let timeout = interactive_timeout(interactive);
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::System,
+                DbusBus::System,
+                "Manager.RebootToBootLoaderMenu",
+                LOGIN1_MANAGER_PATH,
+            )
+            .with_dedup("logind:RebootToBootLoaderMenu")
+            .with_timeout(timeout),
+            move |conn| async move {
+                call_manager_unit(
+                    &conn,
+                    "SetRebootToBootLoaderMenu",
+                    &(timeout_us,),
+                    interactive,
+                )
+                .await?;
+                call_manager_reboot(&conn, interactive).await
+            },
+        )
+    }
+
+    /// Arms or clears entering UEFI/BIOS firmware setup on the next reboot via
+    /// `org.freedesktop.login1.Manager.SetRebootToFirmwareSetup` without rebooting immediately.
+    pub fn set_reboot_to_firmware_setup(&self, enabled: bool, interactive: bool) -> Result<()> {
+        let timeout = interactive_timeout(interactive);
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::System,
+                DbusBus::System,
+                "Manager.SetRebootToFirmwareSetup",
+                LOGIN1_MANAGER_PATH,
+            )
+            .with_dedup("logind:SetRebootToFirmwareSetup")
+            .with_timeout(timeout),
+            move |conn| async move {
+                call_manager_unit(&conn, "SetRebootToFirmwareSetup", &(enabled,), interactive).await
+            },
+        )
+    }
+
+    /// Sets or clears the optional kernel/firmware reboot parameter passed to `reboot(2)` via
+    /// `org.freedesktop.login1.Manager.SetRebootParameter`.
+    ///
+    /// Pass `Some(param)` (for example `"recovery"` or `"bootloader"`) or `None` to clear.
+    pub fn set_reboot_parameter(&self, parameter: Option<&str>, interactive: bool) -> Result<()> {
+        let wire_param = match parameter {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    return Err(WaywiError::DbusError(
+                        "empty reboot parameter (pass None to clear)".into(),
+                    ));
+                }
+                trimmed.to_owned()
+            }
+            None => String::new(),
+        };
+        let timeout = interactive_timeout(interactive);
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::System,
+                DbusBus::System,
+                "Manager.SetRebootParameter",
+                LOGIN1_MANAGER_PATH,
+            )
+            .with_dedup("logind:SetRebootParameter")
+            .with_timeout(timeout),
+            move |conn| async move {
+                call_manager_unit(
+                    &conn,
+                    "SetRebootParameter",
+                    &(wire_param.as_str(),),
+                    interactive,
+                )
+                .await
+            },
+        )
+    }
+
+    /// Schedules a delayed power transition via `org.freedesktop.login1.Manager.ScheduleShutdown`.
+    ///
+    /// `at_unix_us` is a `CLOCK_REALTIME` timestamp in microseconds since the UNIX epoch. Passing
+    /// `None` sends `u64::MAX`, instructing `systemd-logind` to use the next configured
+    /// maintenance window.
+    pub fn schedule_shutdown(
+        &self,
+        action: ScheduledShutdownAction,
+        at_unix_us: Option<u64>,
+        interactive: bool,
+    ) -> Result<()> {
+        let wire_action = action.as_logind_str();
+        let wire_usec = at_unix_us.unwrap_or(u64::MAX);
+        let timeout = interactive_timeout(interactive);
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::System,
+                DbusBus::System,
+                "Manager.ScheduleShutdown",
+                LOGIN1_MANAGER_PATH,
+            )
+            .with_dedup("logind:ScheduleShutdown")
+            .with_timeout(timeout),
+            move |conn| async move {
+                call_manager_unit(
+                    &conn,
+                    "ScheduleShutdown",
+                    &(wire_action, wire_usec),
+                    interactive,
+                )
+                .await
+            },
+        )
+    }
+
+    /// Cancels a pending scheduled shutdown via
+    /// `org.freedesktop.login1.Manager.CancelScheduledShutdown`.
+    ///
+    /// Delivers [`super::DbusActionReply::Bool`] (`true` when a scheduled shutdown was active and
+    /// cancelled, `false` when none was scheduled) through [`Dbus::action_results`].
+    pub fn cancel_scheduled_shutdown(&self, interactive: bool) -> Result<()> {
+        let timeout = interactive_timeout(interactive);
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::System,
+                DbusBus::System,
+                "Manager.CancelScheduledShutdown",
+                LOGIN1_MANAGER_PATH,
+            )
+            .with_dedup("logind:CancelScheduledShutdown")
+            .with_timeout(timeout),
+            move |conn| async move {
+                call_manager_reply::<_, bool>(&conn, "CancelScheduledShutdown", &(), interactive)
+                    .await
             },
         )
     }
@@ -383,6 +518,113 @@ impl LogindClient<'_> {
     }
 }
 
+const fn interactive_timeout(interactive: bool) -> Duration {
+    if interactive {
+        DBUS_PORTAL_INTERACTIVE_TIMEOUT
+    } else {
+        DBUS_FAST_TIMEOUT
+    }
+}
+
+async fn call_manager_reboot(conn: &zbus::Connection, interactive: bool) -> Result<()> {
+    conn.call_method(
+        Some(LOGIN1_DEST),
+        LOGIN1_MANAGER_PATH,
+        Some(LOGIN1_MANAGER_IFACE),
+        "Reboot",
+        &(interactive,),
+    )
+    .await
+    .map_err(|e| WaywiError::DbusError(format!("Manager.Reboot failed: {e}")))?;
+    Ok(())
+}
+
+async fn call_manager_unit<B>(
+    conn: &zbus::Connection,
+    method: &'static str,
+    body: &B,
+    interactive: bool,
+) -> Result<()>
+where
+    B: serde::ser::Serialize + zbus::zvariant::DynamicType,
+{
+    if interactive {
+        let proxy = build_manager_proxy(conn).await?;
+        let _: Option<()> = proxy
+            .call_with_flags(
+                method,
+                zbus::proxy::MethodFlags::AllowInteractiveAuth.into(),
+                body,
+            )
+            .await
+            .map_err(|e| WaywiError::DbusError(format!("Manager.{method} failed: {e}")))?;
+    } else {
+        conn.call_method(
+            Some(LOGIN1_DEST),
+            LOGIN1_MANAGER_PATH,
+            Some(LOGIN1_MANAGER_IFACE),
+            method,
+            body,
+        )
+        .await
+        .map_err(|e| WaywiError::DbusError(format!("Manager.{method} failed: {e}")))?;
+    }
+    Ok(())
+}
+
+async fn call_manager_reply<B, R>(
+    conn: &zbus::Connection,
+    method: &'static str,
+    body: &B,
+    interactive: bool,
+) -> Result<R>
+where
+    B: serde::ser::Serialize + zbus::zvariant::DynamicType,
+    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>
+        + serde::de::DeserializeOwned
+        + zbus::zvariant::Type,
+{
+    if interactive {
+        let proxy = build_manager_proxy(conn).await?;
+        let reply: Option<R> = proxy
+            .call_with_flags(
+                method,
+                zbus::proxy::MethodFlags::AllowInteractiveAuth.into(),
+                body,
+            )
+            .await
+            .map_err(|e| WaywiError::DbusError(format!("Manager.{method} failed: {e}")))?;
+        reply.ok_or_else(|| WaywiError::DbusError(format!("Manager.{method} returned empty reply")))
+    } else {
+        let reply = conn
+            .call_method(
+                Some(LOGIN1_DEST),
+                LOGIN1_MANAGER_PATH,
+                Some(LOGIN1_MANAGER_IFACE),
+                method,
+                body,
+            )
+            .await
+            .map_err(|e| WaywiError::DbusError(format!("Manager.{method} failed: {e}")))?;
+        reply
+            .body()
+            .deserialize()
+            .map_err(|e| WaywiError::DbusError(e.to_string()))
+    }
+}
+
+async fn build_manager_proxy(conn: &zbus::Connection) -> Result<zbus::Proxy<'static>> {
+    zbus::proxy::Builder::<zbus::Proxy<'static>>::new(conn)
+        .cache_properties(zbus::proxy::CacheProperties::No)
+        .destination(LOGIN1_DEST)
+        .and_then(|b| b.path(LOGIN1_MANAGER_PATH))
+        .and_then(|b| b.interface(LOGIN1_MANAGER_IFACE))
+        .map_err(|e| WaywiError::DbusError(format!("logind manager proxy config failed: {e}")))?
+        .build()
+        .await
+        .map_err(|e| WaywiError::DbusError(format!("logind manager proxy build failed: {e}")))
+}
+
 pub(crate) struct LogindWorker(#[allow(dead_code)] DbusWorkerHandle);
 
 impl LogindWorker {
@@ -400,7 +642,7 @@ impl LogindWorker {
                     let mut cached_caps = read_power_capabilities(&conn).await;
                     let mut last_snap = read_logind_snapshot(&conn, cached_caps).await.ok();
                     if let Some(ref s) = last_snap {
-                        let _ = sender.send(LogindEvent::Snapshot(s.clone()));
+                        let _ = sender.send(LogindEvent::Snapshot(Box::new(s.clone())));
                     }
 
                     let Ok(rule) = zbus::MatchRule::builder()
@@ -452,7 +694,7 @@ impl LogindWorker {
                             }
                             if last_snap.as_ref() != Some(&snap) {
                                 last_snap = Some(snap.clone());
-                                let _ = sender.send(LogindEvent::Snapshot(snap));
+                                let _ = sender.send(LogindEvent::Snapshot(Box::new(snap)));
                             }
                         }
                         if stream_closed {
@@ -567,28 +809,37 @@ async fn query_can(conn: &zbus::Connection, method: &'static str) -> PowerAction
 async fn read_power_capabilities(conn: &zbus::Connection) -> LogindPowerCapabilities {
     use futures_lite::future::zip;
     let (
-        ((power_off, reboot), (reboot_to_firmware_setup, suspend)),
-        ((hibernate, hybrid_sleep), ((suspend_then_hibernate, soft_reboot), halt)),
+        (
+            ((power_off, reboot), (reboot_to_firmware_setup, reboot_to_boot_loader_entry)),
+            ((reboot_to_boot_loader_menu, reboot_parameter), (suspend, hibernate)),
+        ),
+        ((hybrid_sleep, suspend_then_hibernate), (soft_reboot, halt)),
     ) = zip(
         zip(
-            zip(query_can(conn, "CanPowerOff"), query_can(conn, "CanReboot")),
             zip(
-                query_can(conn, "CanRebootToFirmwareSetup"),
-                query_can(conn, "CanSuspend"),
+                zip(query_can(conn, "CanPowerOff"), query_can(conn, "CanReboot")),
+                zip(
+                    query_can(conn, "CanRebootToFirmwareSetup"),
+                    query_can(conn, "CanRebootToBootLoaderEntry"),
+                ),
+            ),
+            zip(
+                zip(
+                    query_can(conn, "CanRebootToBootLoaderMenu"),
+                    query_can(conn, "CanRebootParameter"),
+                ),
+                zip(
+                    query_can(conn, "CanSuspend"),
+                    query_can(conn, "CanHibernate"),
+                ),
             ),
         ),
         zip(
             zip(
-                query_can(conn, "CanHibernate"),
                 query_can(conn, "CanHybridSleep"),
+                query_can(conn, "CanSuspendThenHibernate"),
             ),
-            zip(
-                zip(
-                    query_can(conn, "CanSuspendThenHibernate"),
-                    query_can(conn, "CanSoftReboot"),
-                ),
-                query_can(conn, "CanHalt"),
-            ),
+            zip(query_can(conn, "CanSoftReboot"), query_can(conn, "CanHalt")),
         ),
     )
     .await;
@@ -596,6 +847,9 @@ async fn read_power_capabilities(conn: &zbus::Connection) -> LogindPowerCapabili
         power_off,
         reboot,
         reboot_to_firmware_setup,
+        reboot_to_boot_loader_entry,
+        reboot_to_boot_loader_menu,
+        reboot_parameter,
         suspend,
         hibernate,
         hybrid_sleep,
@@ -622,118 +876,4 @@ async fn read_logind_snapshot(
         &sess,
         power_capabilities,
     ))
-}
-
-pub(crate) fn assemble_logind_snapshot(
-    session_path: String,
-    mgr: &HashMap<String, OwnedValue>,
-    sess: &HashMap<String, OwnedValue>,
-    power_capabilities: LogindPowerCapabilities,
-) -> LogindSnapshot {
-    LogindSnapshot {
-        session_id: dict_str(sess, "Id").unwrap_or_default(),
-        session_path,
-        locked_hint: dict_bool(sess, "LockedHint").unwrap_or(false),
-        idle_hint: dict_bool(sess, "IdleHint").unwrap_or(false),
-        idle_since_monotonic_us: dict_u64(sess, "IdleSinceHintMonotonic").unwrap_or(0),
-        preparing_for_sleep: dict_bool(mgr, "PreparingForSleep").unwrap_or(false),
-        preparing_for_shutdown: dict_bool(mgr, "PreparingForShutdown").unwrap_or(false),
-        block_inhibited: dict_str(mgr, "BlockInhibited").unwrap_or_default(),
-        power_capabilities,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use zbus::zvariant::Value;
-
-    #[test]
-    fn assembles_logind_snapshot_from_manager_and_session_dicts() {
-        let mut mgr = HashMap::new();
-        mgr.insert(
-            "PreparingForSleep".into(),
-            OwnedValue::try_from(Value::from(true)).unwrap(),
-        );
-        mgr.insert(
-            "BlockInhibited".into(),
-            OwnedValue::try_from(Value::from("sleep:idle")).unwrap(),
-        );
-        let mut sess = HashMap::new();
-        sess.insert(
-            "Id".into(),
-            OwnedValue::try_from(Value::from("42")).unwrap(),
-        );
-        sess.insert(
-            "LockedHint".into(),
-            OwnedValue::try_from(Value::from(true)).unwrap(),
-        );
-        sess.insert(
-            "IdleHint".into(),
-            OwnedValue::try_from(Value::from(false)).unwrap(),
-        );
-
-        let caps = LogindPowerCapabilities {
-            power_off: PowerActionSupport::Yes,
-            reboot: PowerActionSupport::Challenge,
-            hibernate: PowerActionSupport::NotAvailable,
-            ..LogindPowerCapabilities::default()
-        };
-        let snap = assemble_logind_snapshot(
-            "/org/freedesktop/login1/session/_342".into(),
-            &mgr,
-            &sess,
-            caps,
-        );
-        assert_eq!(snap.session_id, "42");
-        assert!(snap.locked_hint);
-        assert!(snap.preparing_for_sleep);
-        assert_eq!(snap.block_inhibited, "sleep:idle");
-        assert_eq!(snap.power_capabilities.power_off, PowerActionSupport::Yes);
-        assert_eq!(
-            snap.power_capabilities.reboot,
-            PowerActionSupport::Challenge
-        );
-        assert_eq!(
-            snap.power_capabilities.hibernate,
-            PowerActionSupport::NotAvailable
-        );
-    }
-
-    #[test]
-    fn parses_logind_power_action_support_strings_and_helpers() {
-        assert_eq!(
-            PowerActionSupport::from_logind_str("yes"),
-            PowerActionSupport::Yes
-        );
-        assert!(PowerActionSupport::Yes.is_supported());
-        assert!(!PowerActionSupport::Yes.needs_auth());
-
-        assert_eq!(
-            PowerActionSupport::from_logind_str("challenge"),
-            PowerActionSupport::Challenge
-        );
-        assert!(PowerActionSupport::Challenge.is_supported());
-        assert!(PowerActionSupport::Challenge.needs_auth());
-
-        assert_eq!(
-            PowerActionSupport::from_logind_str("no"),
-            PowerActionSupport::No
-        );
-        assert!(!PowerActionSupport::No.is_supported());
-
-        assert_eq!(
-            PowerActionSupport::from_logind_str("na"),
-            PowerActionSupport::NotAvailable
-        );
-        assert_eq!(
-            PowerActionSupport::from_logind_str(""),
-            PowerActionSupport::NotAvailable
-        );
-        assert!(!PowerActionSupport::NotAvailable.is_supported());
-        assert_eq!(
-            PowerAction::RebootToFirmwareSetup.method_name(),
-            "RebootToFirmwareSetup"
-        );
-    }
 }

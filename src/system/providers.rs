@@ -16,7 +16,7 @@ use super::hardware::{
 };
 use super::memory::{self, MemorySnapshot};
 use super::network::{self, NetworkSnapshot};
-use super::os::{self, LoadAverage, OsInfo, UptimeSnapshot};
+use super::os::{self, BootInfo, LoadAverage, OsInfo, UptimeSnapshot};
 use super::privacy::{self, PrivacyMonitor, PrivacySnapshot};
 #[cfg(test)]
 use super::sampler_worker::ReadySamples;
@@ -302,6 +302,13 @@ impl SystemProviders {
     /// Reads OS release metadata from `/etc/os-release` and `uname`.
     pub fn os_info(&self) -> Result<OsInfo> {
         os::read_os_info()
+    }
+
+    /// Reads read-only UEFI firmware and UAPI Boot Loader Interface metadata from
+    /// `/sys/firmware/efi/efivars` on demand.
+    #[must_use]
+    pub fn boot_info(&self) -> BootInfo {
+        os::read_boot_info()
     }
 
     /// Reads current hostname when explicitly requested.
