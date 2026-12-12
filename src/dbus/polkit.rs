@@ -160,6 +160,12 @@ impl PolkitClient<'_> {
 
     /// Checks whether the current process is authorized for `action_id` via
     /// `org.freedesktop.PolicyKit1.Authority.CheckAuthorization`.
+    ///
+    /// # Blocking
+    /// When `allow_user_interaction` is `true`, this call may wait up to 120s for a Polkit
+    /// authentication dialog. Do not call it on the UI thread or inside the shared single-threaded
+    /// [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) worker (which would
+    /// stall unrelated background tasks); spawn a dedicated thread for interactive checks.
     pub fn check_authorization_blocking(
         &self,
         action_id: &str,
@@ -176,6 +182,12 @@ impl PolkitClient<'_> {
 
     /// Full `org.freedesktop.PolicyKit1.Authority.CheckAuthorization` call accepting an explicit
     /// [`PolkitSubject`], policy `details`, [`PolkitCheckFlags`], and optional `cancellation_id`.
+    ///
+    /// # Blocking
+    /// When `flags` includes [`PolkitCheckFlags::ALLOW_USER_INTERACTION`], this call may wait up
+    /// to 120s for a user authentication dialog. Avoid calling it on the UI thread or inside the
+    /// shared single-threaded [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking)
+    /// worker; use a dedicated thread for interactive authorization checks.
     pub fn check_authorization_with_blocking(
         &self,
         subject: &PolkitSubject,

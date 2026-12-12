@@ -2,7 +2,7 @@
 //!
 //! Service-specific helpers live in dedicated submodules including [`accounts`], [`bluetooth`],
 //! [`fprint`], [`gamemode`], [`global_shortcuts`], [`idle_privacy`], [`logind`], [`modem`],
-//! [`mpris`], [`network_manager`], [`notifications`], [`polkit`], [`portal_settings`],
+//! [`mpris`], [`network_manager`], [`notifications`], [`polkit`], [`portal`],
 //! [`power_profiles`], [`secrets`], [`sensors`], [`services`], [`systemd`], [`tray`],
 //! [`udisks`], [`updates`], and [`upower`].
 
@@ -20,7 +20,7 @@ pub mod mpris;
 pub mod network_manager;
 pub mod notifications;
 pub mod polkit;
-pub mod portal_settings;
+pub mod portal;
 pub mod power_profiles;
 pub mod secrets;
 pub mod sensors;
@@ -83,11 +83,12 @@ pub use polkit::{
     PolkitImplicitAuthorization, PolkitSubject, PolkitTemporaryAuthorization,
 };
 pub(crate) use polkit::{PolkitAgentWorker, spawn_polkit_authority_worker};
-pub(crate) use portal_settings::spawn_portal_settings_worker;
-pub use portal_settings::{
+pub(crate) use portal::spawn_portal_settings_worker;
+pub use portal::{
     PortalAccentColor, PortalBackgroundOptions, PortalBackgroundResult, PortalClient,
     PortalColorScheme, PortalContrast, PortalFileChooserOptions, PortalFileFilter,
-    PortalInhibitFlags, PortalOpenUriOptions, PortalScreenCastCursorMode, PortalScreenCastOptions,
+    PortalInhibitFlags, PortalOpenUriOptions, PortalPersistMode, PortalReply, PortalRestoreToken,
+    PortalScreenCastCapabilities, PortalScreenCastCursorMode, PortalScreenCastOptions,
     PortalScreenCastResult, PortalScreenCastSourceType, PortalScreenCastStream,
     PortalScreenshotOptions, PortalSettingsSnapshot,
 };

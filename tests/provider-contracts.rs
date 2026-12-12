@@ -682,11 +682,12 @@ fn audio_volume_and_orthogonal_target_contracts() {
 #[test]
 fn dbus_client_subhandles_and_options_contracts() {
     use waywi::dbus::{
-        BluetoothAgentReply, DbusActionReply, DbusBus, DbusClient, HotspotOptions,
+        BluetoothAgentReply, DbusActionLane, DbusActionReply, DbusBus, DbusClient, HotspotOptions,
         NmSecretAgentReply, OutgoingNotification, PolkitAgentReply, PortalBackgroundOptions,
-        PortalFileChooserOptions, PortalInhibitFlags, PortalOpenUriOptions,
-        PortalScreenCastOptions, PortalScreenshotOptions, PowerAction, UDisksFormatOptions,
-        UDisksMountOptions, WifiConnectOptions, WifiEnterpriseOptions,
+        PortalFileChooserOptions, PortalInhibitFlags, PortalOpenUriOptions, PortalPersistMode,
+        PortalReply, PortalRestoreToken, PortalScreenCastCapabilities, PortalScreenCastCursorMode,
+        PortalScreenCastOptions, PortalScreenCastSourceType, PortalScreenshotOptions, PowerAction,
+        UDisksFormatOptions, UDisksMountOptions, WifiConnectOptions, WifiEnterpriseOptions,
     };
 
     let client = DbusClient::new();
@@ -770,6 +771,12 @@ fn dbus_client_subhandles_and_options_contracts() {
             .open_uri("", &PortalOpenUriOptions::new())
             .is_err()
     );
+    assert!(
+        client
+            .portal()
+            .screencast_open_pipewire_remote_blocking("not-a-valid-path")
+            .is_err()
+    );
     assert!(client.fwupd().verify_device("").is_err());
     assert!(client.kdeconnect().ping("", "hi").is_err());
 
@@ -788,7 +795,23 @@ fn dbus_client_subhandles_and_options_contracts() {
     let _ = PortalScreenshotOptions::new().interactive(true);
     let _ = PortalFileChooserOptions::new("Open");
     let _ = PortalBackgroundOptions::new().autostart(true);
-    let _ = PortalScreenCastOptions::default();
+    let sc_opts = PortalScreenCastOptions::new()
+        .types(PortalScreenCastSourceType::MONITOR | PortalScreenCastSourceType::WINDOW)
+        .multiple(true)
+        .cursor_mode(PortalScreenCastCursorMode::Embedded)
+        .persist_mode(PortalPersistMode::UntilRevoked)
+        .restore_token("opaque-token");
+    assert!(sc_opts.multiple);
+    assert_eq!(sc_opts.persist_mode, PortalPersistMode::UntilRevoked);
+    let tok_dbg = format!("{:?}", PortalRestoreToken::new("opaque-token"));
+    assert!(!tok_dbg.contains("opaque-token"));
+    let caps = PortalScreenCastCapabilities::default();
+    assert!(!caps.supports_persistence());
+    let _ = DbusActionLane::Portal;
+    assert_eq!(
+        DbusActionReply::from(PortalReply::Screenshot(None)),
+        DbusActionReply::Portal(Box::new(PortalReply::Screenshot(None)))
+    );
     assert!(PortalInhibitFlags::IDLE.contains(PortalInhibitFlags::IDLE));
 
     assert_eq!(DbusActionReply::default(), DbusActionReply::Unit);

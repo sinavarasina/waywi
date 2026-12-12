@@ -11,7 +11,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use crate::arena::FrameSharedFn;
 use crate::subscription::{Subscription, SubscriptionKey, SubscriptionSpec};
 
-use super::portal_settings::PortalClient;
+use super::portal::PortalClient;
 use super::types::{Dbus, DbusBus};
 use super::worker::{AsyncStopSignal, DbusWorkerHandle};
 

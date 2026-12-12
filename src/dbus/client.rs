@@ -24,7 +24,7 @@ use super::mpris::{MprisClient, MprisSnapshot};
 use super::network_manager::{NetworkManagerClient, NetworkManagerSnapshot};
 use super::notifications::NotificationsClient;
 use super::polkit::{PolkitAuthoritySnapshot, PolkitClient};
-use super::portal_settings::{PortalClient, PortalSettingsSnapshot};
+use super::portal::{PortalClient, PortalReply, PortalSettingsSnapshot};
 use super::power_profiles::{PowerProfileSnapshot, PowerProfilesClient};
 use super::secrets::SecretsClient;
 use super::sensors::{SensorProxySnapshot, SensorsClient};
@@ -90,8 +90,10 @@ pub(crate) const DBUS_FAST_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const DBUS_SLOW_TIMEOUT: Duration = Duration::from_secs(25);
 pub(crate) const DBUS_PORTAL_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Isolated execution lanes preventing slow radio paging or a hung service from blocking
-/// unrelated desktop subsystems while preserving strict FIFO ordering within each subsystem.
+/// Isolated execution lanes preventing slow radio paging, interactive portal dialogs, or a hung
+/// service from blocking unrelated desktop subsystems while preserving strict FIFO ordering within
+/// each subsystem.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DbusActionLane {
     BluetoothAdapter,
@@ -99,6 +101,9 @@ pub enum DbusActionLane {
     NetworkManager,
     Mpris,
     Desktop,
+    /// Dedicated lane for XDG Desktop Portal `Request` flows (up to 120s interactive timeout) so
+    /// open system dialogs never stall unrelated `Desktop` lane actions or `spawn_blocking`.
+    Portal,
 }
 
 impl DbusActionLane {
@@ -109,6 +114,7 @@ impl DbusActionLane {
             Self::NetworkManager => 2,
             Self::Mpris => 3,
             Self::Desktop => 4,
+            Self::Portal => 5,
         }
     }
 
@@ -119,11 +125,13 @@ impl DbusActionLane {
             Self::NetworkManager => "waywi-dbus-nm-act",
             Self::Mpris => "waywi-dbus-mpris-act",
             Self::Desktop => "waywi-dbus-desktop-act",
+            Self::Portal => "waywi-dbus-portal-act",
         }
     }
 }
 
 /// Typed reply payload returned by a completed asynchronous [`DbusClient`] action.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub enum DbusActionReply {
     #[default]
@@ -132,6 +140,9 @@ pub enum DbusActionReply {
     MountPath(PathBuf),
     Count(usize),
     Values(Vec<DbusValue>),
+    /// Typed reply from an asynchronous XDG Desktop Portal `Request` action on
+    /// [`DbusActionLane::Portal`].
+    Portal(Box<PortalReply>),
 }
 
 impl From<()> for DbusActionReply {
@@ -660,9 +671,9 @@ fn run_with_timeout_or_stop(
     outcome
 }
 
-/// Pool of 5 bounded, per-domain D-Bus action lanes sharing a single timeout coordinator.
+/// Pool of 6 bounded, per-domain D-Bus action lanes sharing a single timeout coordinator.
 pub(crate) struct DbusActionPool {
-    lanes: [LaneWorker; 5],
+    lanes: [LaneWorker; 6],
     timer: Arc<SharedDbusTimer>,
     outbox: Arc<DbusActionOutbox>,
     shared_session: DbusSharedBus,
@@ -697,6 +708,11 @@ impl DbusActionPool {
                 ),
                 LaneWorker::new(
                     DbusActionLane::Desktop,
+                    Arc::clone(&timer),
+                    Arc::clone(&outbox),
+                ),
+                LaneWorker::new(
+                    DbusActionLane::Portal,
                     Arc::clone(&timer),
                     Arc::clone(&outbox),
                 ),
@@ -1400,6 +1416,12 @@ fn classify_target_lane(destination: &str, interface: &str) -> DbusActionLane {
         || interface.starts_with("org.mpris.MediaPlayer2")
     {
         DbusActionLane::Mpris
+    } else if (destination == "org.freedesktop.portal.Desktop"
+        || interface.starts_with("org.freedesktop.portal."))
+        && interface != "org.freedesktop.portal.Request"
+        && interface != "org.freedesktop.portal.Session"
+    {
+        DbusActionLane::Portal
     } else {
         DbusActionLane::Desktop
     }
@@ -1582,6 +1604,42 @@ mod tests {
             ),
             DbusActionLane::Mpris
         );
+        assert_eq!(
+            classify_target_lane(
+                "org.freedesktop.portal.Desktop",
+                "org.freedesktop.portal.ScreenCast"
+            ),
+            DbusActionLane::Portal
+        );
+        assert_eq!(
+            classify_target_lane(
+                "org.freedesktop.portal.Desktop",
+                "org.freedesktop.portal.Request"
+            ),
+            DbusActionLane::Desktop
+        );
+        assert_eq!(
+            classify_target_lane(
+                "org.freedesktop.portal.Desktop",
+                "org.freedesktop.portal.Session"
+            ),
+            DbusActionLane::Desktop
+        );
+        assert_eq!(DbusActionLane::Portal.index(), 5);
+        assert_eq!(
+            DbusActionLane::Portal.thread_name(),
+            "waywi-dbus-portal-act"
+        );
+        assert_eq!(
+            std::mem::size_of::<DbusActionReply>(),
+            32,
+            "DbusActionReply must stay compact (32B) with boxed PortalReply"
+        );
+        let pool = DbusActionPool::new(Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
+        for lane in &pool.lanes {
+            let st = lane.state.0.lock().unwrap();
+            assert!(!st.started, "lane threads must be lazy until first submit");
+        }
     }
 
     #[test]

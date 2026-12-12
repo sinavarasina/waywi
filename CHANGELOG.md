@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Breaking Changes
+- **Dedicated `DbusActionLane::Portal` & asynchronous XDG Portal `Request` API (`dbus`)**:
+  - Replaced blocking interactive XDG Portal `Request` methods (`screenshot_blocking`, `pick_color_blocking`, `open_file_blocking`, `save_file_blocking`, `request_background_blocking`, `screencast_start_blocking`) with non-blocking lane-dispatched methods (`screenshot`, `pick_color`, `open_file`, `save_file`, `request_background`, `screencast_start`) that deliver typed outcomes (`PortalReply`) through `Dbus::action_results` (`DbusActionReply::Portal(Box<PortalReply>)`).
+  - Added `DbusActionLane::Portal` and `DbusActionReply::Portal(Box<PortalReply>)`, marked both `DbusActionLane` and `DbusActionReply` `#[non_exhaustive]`, and routed `open_uri`, `open_file_uri`, and `open_directory` to `DbusActionLane::Portal` (while keeping `close_request` and `close_session` on `DbusActionLane::Desktop`).
+  - Marked `PortalScreenCastOptions`, `PortalScreenCastStream`, `PortalScreenCastResult`, and `PortalScreenCastCapabilities` `#[non_exhaustive]` (use `PortalScreenCastOptions::new()` builders).
+  - Renamed module `waywi::dbus::portal_settings` to `waywi::dbus::portal` (split into `portal/{types,request,settings,dialogs,screencast}.rs`; top-level `waywi::dbus::*` and `waywi::prelude::*` re-exports are unchanged).
+
+### Added
+- **Complete neutral client-side XDG Portal `ScreenCast` support (`dbus::portal`)**:
+  - Added `PortalClient::screencast_capabilities_blocking()` (`version`, `AvailableSourceTypes`, `AvailableCursorModes`) with automatic capability negotiation inside `screencast_start()` so unsupported flags or v4+ persistence options never fail on older portals.
+  - Added `PortalPersistMode` (`DoNot`, `WhileRunning`, `UntilRevoked`) and redacted single-use `PortalRestoreToken` (`Debug` prints `<redacted>`, no `Display`; applications own token storage).
+  - Added `PortalScreenCastStream::{id, mapping_id}` (portal v3/v5 stream metadata) and `PortalClient::screencast_open_pipewire_remote_blocking(session_handle) -> Result<std::os::fd::OwnedFd>` (zero `zbus` types leaked).
+  - Added `PortalReply` (`Screenshot`, `Color`, `Files`, `Background`, `ScreenCast`) and RAII best-effort off-thread `Request.Close` / `Session.Close` cleanup guards on lane timeout or cancellation via `zbus`'s internal executor (0 extra threads).
+
+### Changed
+- **Documentation (`dbus::polkit`, `docs/`)**:
+  - Clarified that long interactive blocking calls (such as `PolkitClient::check_authorization*_blocking` with `ALLOW_USER_INTERACTION`) should not run on the shared single-threaded `EffectCtx::spawn_blocking` worker.
+
 ## [0.3.4] - 2026-12-10
 
 ### Changed

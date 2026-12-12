@@ -1,0 +1,591 @@
+use std::fmt;
+
+use crate::render::Color;
+
+/// Desktop color-scheme preference reported by `org.freedesktop.portal.Settings`
+/// (`org.freedesktop.appearance` / `color-scheme`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PortalColorScheme {
+    /// No explicit preference (or unrecognized portal value per specification).
+    #[default]
+    NoPreference,
+    /// User prefers a dark appearance (`1`).
+    PreferDark,
+    /// User prefers a light appearance (`2`).
+    PreferLight,
+}
+
+impl PortalColorScheme {
+    /// Decodes the XDG Portal `color-scheme` integer (`0` = no preference, `1` = dark, `2` = light).
+    #[inline]
+    #[must_use]
+    pub const fn from_portal_u32(raw: u32) -> Self {
+        match raw {
+            1 => Self::PreferDark,
+            2 => Self::PreferLight,
+            _ => Self::NoPreference,
+        }
+    }
+}
+
+/// Desktop contrast preference reported by `org.freedesktop.portal.Settings`
+/// (`org.freedesktop.appearance` / `contrast`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PortalContrast {
+    /// Standard contrast (`0`).
+    #[default]
+    Normal,
+    /// Higher contrast requested (`1`).
+    High,
+}
+
+impl PortalContrast {
+    /// Decodes the XDG Portal `contrast` integer (`0` = normal, `1` = high).
+    #[inline]
+    #[must_use]
+    pub const fn from_portal_u32(raw: u32) -> Self {
+        match raw {
+            1 => Self::High,
+            _ => Self::Normal,
+        }
+    }
+}
+
+/// Normalized sRGB accent color (`0.0..=1.0` per channel) reported by
+/// `org.freedesktop.portal.Settings` v2 (`org.freedesktop.appearance` / `accent-color`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PortalAccentColor {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+}
+
+impl PortalAccentColor {
+    /// Constructs a validated accent color, returning `None` if any channel is outside `0.0..=1.0`
+    /// or non-finite (which indicates an unset accent color per the XDG Portal specification).
+    #[must_use]
+    pub fn from_rgb_f64(r: f64, g: f64, b: f64) -> Option<Self> {
+        let valid = |v: f64| v.is_finite() && (0.0..=1.0).contains(&v);
+        if valid(r) && valid(g) && valid(b) {
+            Some(Self { r, g, b })
+        } else {
+            None
+        }
+    }
+
+    /// Converts this normalized sRGB accent color to an opaque WayWi [`Color`].
+    #[must_use]
+    pub fn to_color(self) -> Color {
+        let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Color::rgb(to_u8(self.r), to_u8(self.g), to_u8(self.b))
+    }
+}
+
+/// Snapshot of desktop appearance preferences from `org.freedesktop.portal.Settings`
+/// (`org.freedesktop.appearance`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PortalSettingsSnapshot {
+    pub color_scheme: PortalColorScheme,
+    pub contrast: PortalContrast,
+    pub accent_color: Option<PortalAccentColor>,
+}
+
+/// Options for [`PortalClient::open_uri`](super::PortalClient::open_uri) /
+/// [`PortalClient::open_file_uri`](super::PortalClient::open_file_uri).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalOpenUriOptions {
+    pub parent_window: String,
+    pub writable: bool,
+    pub ask: bool,
+    pub activation_token: Option<String>,
+}
+
+impl PortalOpenUriOptions {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn parent_window(mut self, window: impl Into<String>) -> Self {
+        self.parent_window = window.into();
+        self
+    }
+
+    #[must_use]
+    pub fn writable(mut self, writable: bool) -> Self {
+        self.writable = writable;
+        self
+    }
+
+    #[must_use]
+    pub fn ask(mut self, ask: bool) -> Self {
+        self.ask = ask;
+        self
+    }
+
+    #[must_use]
+    pub fn activation_token(mut self, token: impl Into<String>) -> Self {
+        self.activation_token = Some(token.into());
+        self
+    }
+}
+
+/// Options for [`PortalClient::screenshot`](super::PortalClient::screenshot).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalScreenshotOptions {
+    pub parent_window: String,
+    pub modal: bool,
+    pub interactive: bool,
+}
+
+impl Default for PortalScreenshotOptions {
+    fn default() -> Self {
+        Self {
+            parent_window: String::new(),
+            modal: true,
+            interactive: true,
+        }
+    }
+}
+
+impl PortalScreenshotOptions {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
+    }
+
+    #[must_use]
+    pub fn modal(mut self, modal: bool) -> Self {
+        self.modal = modal;
+        self
+    }
+
+    #[must_use]
+    pub fn parent_window(mut self, window: impl Into<String>) -> Self {
+        self.parent_window = window.into();
+        self
+    }
+}
+
+/// File filter entry for [`PortalFileChooserOptions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalFileFilter {
+    pub label: String,
+    /// `(kind, pattern)` where `kind == 0` is glob (`"*.png"`) and `kind == 1` is MIME (`"image/png"`).
+    pub patterns: Vec<(u32, String)>,
+}
+
+impl PortalFileFilter {
+    #[must_use]
+    pub fn new(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            patterns: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn glob(mut self, pattern: impl Into<String>) -> Self {
+        self.patterns.push((0, pattern.into()));
+        self
+    }
+
+    #[must_use]
+    pub fn mime(mut self, mime: impl Into<String>) -> Self {
+        self.patterns.push((1, mime.into()));
+        self
+    }
+}
+
+/// Options for [`PortalClient::open_file`](super::PortalClient::open_file) and
+/// [`PortalClient::save_file`](super::PortalClient::save_file).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalFileChooserOptions {
+    pub parent_window: String,
+    pub title: String,
+    pub accept_label: Option<String>,
+    pub modal: bool,
+    pub multiple: bool,
+    pub directory: bool,
+    pub current_name: Option<String>,
+    pub current_folder: Option<String>,
+    pub filters: Vec<PortalFileFilter>,
+}
+
+impl PortalFileChooserOptions {
+    #[must_use]
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            modal: true,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn parent_window(mut self, window: impl Into<String>) -> Self {
+        self.parent_window = window.into();
+        self
+    }
+
+    #[must_use]
+    pub fn accept_label(mut self, label: impl Into<String>) -> Self {
+        self.accept_label = Some(label.into());
+        self
+    }
+
+    #[must_use]
+    pub fn multiple(mut self, multiple: bool) -> Self {
+        self.multiple = multiple;
+        self
+    }
+
+    #[must_use]
+    pub fn directory(mut self, directory: bool) -> Self {
+        self.directory = directory;
+        self
+    }
+
+    #[must_use]
+    pub fn current_name(mut self, name: impl Into<String>) -> Self {
+        self.current_name = Some(name.into());
+        self
+    }
+
+    #[must_use]
+    pub fn current_folder(mut self, folder: impl Into<String>) -> Self {
+        self.current_folder = Some(folder.into());
+        self
+    }
+
+    #[must_use]
+    pub fn filter(mut self, filter: PortalFileFilter) -> Self {
+        self.filters.push(filter);
+        self
+    }
+}
+
+bitflags::bitflags! {
+    /// Bitmask for `org.freedesktop.portal.Inhibit.Inhibit`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct PortalInhibitFlags: u32 {
+        const LOGOUT = 1;
+        const USER_SWITCH = 2;
+        const SUSPEND = 4;
+        const IDLE = 8;
+    }
+}
+
+/// Options for [`PortalClient::request_background`](super::PortalClient::request_background).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalBackgroundOptions {
+    pub parent_window: String,
+    pub reason: Option<String>,
+    pub autostart: bool,
+    pub commandline: Vec<String>,
+    pub dbus_activatable: bool,
+}
+
+impl PortalBackgroundOptions {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    #[must_use]
+    pub fn autostart(mut self, autostart: bool) -> Self {
+        self.autostart = autostart;
+        self
+    }
+
+    #[must_use]
+    pub fn commandline(mut self, argv: Vec<String>) -> Self {
+        self.commandline = argv;
+        self
+    }
+
+    #[must_use]
+    pub fn dbus_activatable(mut self, activatable: bool) -> Self {
+        self.dbus_activatable = activatable;
+        self
+    }
+}
+
+/// Result returned inside [`PortalReply::Background`] for
+/// [`PortalClient::request_background`](super::PortalClient::request_background).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PortalBackgroundResult {
+    pub background: bool,
+    pub autostart: bool,
+}
+
+bitflags::bitflags! {
+    /// Source types for `org.freedesktop.portal.ScreenCast.SelectSources`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct PortalScreenCastSourceType: u32 {
+        const MONITOR = 1;
+        const WINDOW = 2;
+        const VIRTUAL = 4;
+    }
+}
+
+/// Cursor embedding mode for `org.freedesktop.portal.ScreenCast`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PortalScreenCastCursorMode {
+    Hidden = 1,
+    #[default]
+    Embedded = 2,
+    Metadata = 4,
+}
+
+impl PortalScreenCastCursorMode {
+    #[inline]
+    #[must_use]
+    pub const fn bit(self) -> u32 {
+        self as u32
+    }
+}
+
+/// Persistence mode for `org.freedesktop.portal.ScreenCast.SelectSources` (portal v4+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PortalPersistMode {
+    /// Do not persist selection (`0`, default).
+    #[default]
+    DoNot = 0,
+    /// Permissions persist while the application is running (`1`).
+    WhileRunning = 1,
+    /// Permissions persist until explicitly revoked (`2`).
+    UntilRevoked = 2,
+}
+
+/// Opaque single-use restore token returned by `org.freedesktop.portal.ScreenCast.Start`
+/// (portal v4+) when persistence is granted.
+///
+/// WayWi never stores or persists restore tokens on disk; applications are responsible for
+/// storing the token securely and replacing it with the newly issued token returned on each
+/// subsequent `Start`.
+///
+/// Redacted in [`fmt::Debug`] output and intentionally does not implement [`fmt::Display`] to
+/// prevent accidental credential leakage into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PortalRestoreToken(String);
+
+impl PortalRestoreToken {
+    /// Wraps a restore token string previously issued by the portal.
+    #[must_use]
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+
+    /// Returns the raw token string for secure application-side storage.
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns `true` if the token string is empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Consumes this wrapper and returns the inner token string.
+    #[inline]
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl From<String> for PortalRestoreToken {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for PortalRestoreToken {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl fmt::Debug for PortalRestoreToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PortalRestoreToken(<redacted>)")
+    }
+}
+
+/// Capabilities advertised by `org.freedesktop.portal.ScreenCast` properties.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PortalScreenCastCapabilities {
+    /// Portal interface version (`1..=5`; `0` if unreported).
+    pub version: u32,
+    /// Supported capture source types (`AvailableSourceTypes`).
+    pub source_types: PortalScreenCastSourceType,
+    /// Supported cursor modes bitmask (`AvailableCursorModes`: `1=Hidden`, `2=Embedded`, `4=Metadata`).
+    pub cursor_modes: u32,
+}
+
+impl PortalScreenCastCapabilities {
+    /// Returns `true` when `mode` is advertised in `AvailableCursorModes`.
+    #[inline]
+    #[must_use]
+    pub const fn supports_cursor_mode(&self, mode: PortalScreenCastCursorMode) -> bool {
+        (self.cursor_modes & mode.bit()) != 0
+    }
+
+    /// Returns `true` when `persist_mode` and `restore_token` are supported (`version >= 4`).
+    #[inline]
+    #[must_use]
+    pub const fn supports_persistence(&self) -> bool {
+        self.version >= 4
+    }
+}
+
+/// Options for [`PortalClient::screencast_start`](super::PortalClient::screencast_start).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalScreenCastOptions {
+    pub parent_window: String,
+    pub types: PortalScreenCastSourceType,
+    pub multiple: bool,
+    pub cursor_mode: PortalScreenCastCursorMode,
+    /// Persistence mode requested on portal v4+ (ignored automatically on older portals).
+    pub persist_mode: PortalPersistMode,
+    /// Optional single-use restore token from a previous session (portal v4+).
+    pub restore_token: Option<PortalRestoreToken>,
+}
+
+impl Default for PortalScreenCastOptions {
+    fn default() -> Self {
+        Self {
+            parent_window: String::new(),
+            types: PortalScreenCastSourceType::MONITOR | PortalScreenCastSourceType::WINDOW,
+            multiple: false,
+            cursor_mode: PortalScreenCastCursorMode::Embedded,
+            persist_mode: PortalPersistMode::DoNot,
+            restore_token: None,
+        }
+    }
+}
+
+impl PortalScreenCastOptions {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn parent_window(mut self, window: impl Into<String>) -> Self {
+        self.parent_window = window.into();
+        self
+    }
+
+    #[must_use]
+    pub fn types(mut self, types: PortalScreenCastSourceType) -> Self {
+        self.types = types;
+        self
+    }
+
+    #[must_use]
+    pub fn multiple(mut self, multiple: bool) -> Self {
+        self.multiple = multiple;
+        self
+    }
+
+    #[must_use]
+    pub fn cursor_mode(mut self, cursor_mode: PortalScreenCastCursorMode) -> Self {
+        self.cursor_mode = cursor_mode;
+        self
+    }
+
+    #[must_use]
+    pub fn persist_mode(mut self, persist_mode: PortalPersistMode) -> Self {
+        self.persist_mode = persist_mode;
+        self
+    }
+
+    #[must_use]
+    pub fn restore_token(mut self, token: impl Into<PortalRestoreToken>) -> Self {
+        self.restore_token = Some(token.into());
+        self
+    }
+}
+
+/// A single PipeWire video stream granted by `org.freedesktop.portal.ScreenCast`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalScreenCastStream {
+    /// PipeWire node ID for the stream.
+    pub node_id: u32,
+    /// Opaque session-local stream identifier (portal v3+, stable across restored sessions).
+    pub id: Option<String>,
+    /// Bit value indicating stream source type (`1=MONITOR`, `2=WINDOW`, `4=VIRTUAL`).
+    pub source_type: Option<u32>,
+    /// Logical stream size `(width, height)` in pixels, if provided by the portal.
+    pub size: Option<(i32, i32)>,
+    /// Logical stream origin `(x, y)` in compositor coordinates, if provided by the portal.
+    pub position: Option<(i32, i32)>,
+    /// Optional libei region mapping identifier for RemoteDesktop correlation (portal v5+).
+    pub mapping_id: Option<String>,
+}
+
+/// Active ScreenCast session descriptor returned inside [`PortalReply::ScreenCast`].
+///
+/// Applications must call [`PortalClient::close_session`](super::PortalClient::close_session)
+/// with [`Self::session_handle`] once screen sharing finishes. When [`Self::restore_token`] is
+/// `Some`, replace any previously stored token because portal restore tokens are single-use.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalScreenCastResult {
+    /// Portal session object path (pass to [`PortalClient::close_session`](super::PortalClient::close_session) when done).
+    pub session_handle: String,
+    pub streams: Vec<PortalScreenCastStream>,
+    /// Single-use restore token issued by portal v4+ when persistence is granted.
+    pub restore_token: Option<PortalRestoreToken>,
+}
+
+/// Typed asynchronous reply returned inside
+/// [`DbusActionReply::Portal`](super::super::DbusActionReply::Portal) on
+/// [`Dbus::action_results`](super::super::Dbus::action_results) when a portal `Request` action
+/// completes.
+///
+/// User cancellation is represented as `None` (or an empty `Vec` for file pickers) rather than an
+/// error; portal failures and timeouts are reported via
+/// [`DbusActionResult::error`](super::super::DbusActionResult::error).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum PortalReply {
+    /// Outcome of a `Screenshot.Screenshot` request (`None` if cancelled).
+    Screenshot(Option<String>),
+    /// Outcome of a `Screenshot.PickColor` request (`None` if cancelled).
+    Color(Option<PortalAccentColor>),
+    /// Outcome of a `FileChooser.OpenFile` or `FileChooser.SaveFile` request (empty if cancelled).
+    Files(Vec<String>),
+    /// Outcome of a `Background.RequestBackground` request (`None` if cancelled).
+    Background(Option<PortalBackgroundResult>),
+    /// Outcome of a `ScreenCast` handshake (`None` if cancelled).
+    ScreenCast(Option<PortalScreenCastResult>),
+}
+
+impl From<PortalReply> for super::super::client::DbusActionReply {
+    fn from(reply: PortalReply) -> Self {
+        Self::Portal(Box::new(reply))
+    }
+}
