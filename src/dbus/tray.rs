@@ -146,6 +146,19 @@ pub struct TrayMenuItem {
     pub children: Vec<TrayMenuItem>,
 }
 
+/// Asynchronous menu layout reply returned inside
+/// [`DbusActionReply::TrayMenu`](super::client::DbusActionReply::TrayMenu) via
+/// [`Dbus::action_results`](super::Dbus::action_results) for [`TrayClient::menu_layout`] and
+/// [`TrayClient::submenu_layout`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TrayMenuLayout {
+    pub service: String,
+    pub menu_path: String,
+    pub parent_id: i32,
+    pub items: Vec<TrayMenuItem>,
+}
+
 /// Full typed snapshot of a registered system tray item.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrayItemSnapshot {
@@ -211,7 +224,7 @@ impl TrayClient<'_> {
     /// introspects all registered tray items.
     pub fn items_blocking(&self) -> Result<Vec<TrayItemSnapshot>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("Tray.Items", async move {
             let reply = conn
                 .call_method(
                     Some(SNW_BUS),
@@ -293,84 +306,131 @@ impl TrayClient<'_> {
         self.call_sni_action(service, path, "Scroll", (delta, orientation.to_owned()))
     }
 
-    /// Notifies a `com.canonical.dbusmenu` provider that a menu (`item_id = 0` for root) is about
-    /// to be displayed, returning `true` when the provider reports that layout updates are needed.
-    pub fn about_to_show_blocking(
-        &self,
-        service: &str,
-        menu_path: &str,
-        item_id: i32,
-    ) -> Result<bool> {
+    /// Notifies a `com.canonical.dbusmenu` provider asynchronously on [`DbusActionLane::Desktop`]
+    /// that a menu (`item_id = 0` for root) is about to be displayed.
+    ///
+    /// Subscribe to [`Dbus::action_results`] to receive
+    /// [`DbusActionReply::Bool`](super::DbusActionReply::Bool) (`true` when layout updates are
+    /// needed). Concurrent duplicate requests for the same `(service, menu_path, item_id)` are
+    /// deduplicated silently.
+    pub fn about_to_show(&self, service: &str, menu_path: &str, item_id: i32) -> Result<()> {
         let bus = validate_bus_name(service, "dbusmenu service")?;
         let path = validate_object_path(menu_path, "dbusmenu menu_path")?;
-        let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(async move {
-            let reply = conn
-                .call_method(
-                    Some(bus.as_str()),
-                    path.as_str(),
-                    Some(DBUSMENU_IFACE),
-                    "AboutToShow",
-                    &(item_id,),
-                )
-                .await
-                .map_err(|e| WaywiError::DbusError(format!("dbusmenu AboutToShow failed: {e}")))?;
-            reply
-                .body()
-                .deserialize()
-                .map_err(|e| WaywiError::DbusError(e.to_string()))
-        })
+        let target = canonical_sni_id(&bus, &path);
+        let dedup = format!("dbusmenu:about_to_show:{target}:{item_id}");
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::Desktop,
+                DbusBus::Session,
+                "dbusmenu.AboutToShow",
+                target,
+            )
+            .with_dedup(dedup),
+            move |conn| async move {
+                let reply = conn
+                    .call_method(
+                        Some(bus.as_str()),
+                        path.as_str(),
+                        Some(DBUSMENU_IFACE),
+                        "AboutToShow",
+                        &(item_id,),
+                    )
+                    .await
+                    .map_err(|e| {
+                        WaywiError::DbusError(format!("dbusmenu AboutToShow failed: {e}"))
+                    })?;
+                let needs_update: bool = reply
+                    .body()
+                    .deserialize()
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+                Ok(needs_update)
+            },
+        )
     }
 
-    /// Reads top-level `com.canonical.dbusmenu` entries synchronously from a tray item's
-    /// `menu_path` (invoking `AboutToShow(0)` first per spec so dynamic menus refresh).
-    pub fn menu_layout_blocking(
-        &self,
-        service: &str,
-        menu_path: &str,
-    ) -> Result<Vec<TrayMenuItem>> {
-        self.submenu_layout_blocking(service, menu_path, 0)
+    /// Reads top-level `com.canonical.dbusmenu` entries asynchronously on
+    /// [`DbusActionLane::Desktop`] (invoking `AboutToShow(0)` best-effort with a 1s sub-timeout
+    /// before `GetLayout`).
+    ///
+    /// Subscribe to [`Dbus::action_results`] to receive
+    /// [`DbusActionReply::TrayMenu`](super::DbusActionReply::TrayMenu) containing
+    /// [`TrayMenuLayout`].
+    pub fn menu_layout(&self, service: &str, menu_path: &str) -> Result<()> {
+        self.submenu_layout(service, menu_path, 0)
     }
 
-    /// Reads `com.canonical.dbusmenu` child entries under `parent_id` synchronously (invoking
-    /// `AboutToShow(parent_id)` best-effort before `GetLayout`).
-    pub fn submenu_layout_blocking(
-        &self,
-        service: &str,
-        menu_path: &str,
-        parent_id: i32,
-    ) -> Result<Vec<TrayMenuItem>> {
+    /// Reads `com.canonical.dbusmenu` child entries under `parent_id` asynchronously on
+    /// [`DbusActionLane::Desktop`] (invoking `AboutToShow(parent_id)` best-effort with a 1s
+    /// sub-timeout before `GetLayout`, bounded overall by `DBUS_FAST_TIMEOUT`).
+    ///
+    /// Subscribe to [`Dbus::action_results`] to receive
+    /// [`DbusActionReply::TrayMenu`](super::DbusActionReply::TrayMenu) containing
+    /// [`TrayMenuLayout`]. Concurrent duplicate requests for the same
+    /// `(service, menu_path, parent_id)` are deduplicated silently.
+    pub fn submenu_layout(&self, service: &str, menu_path: &str, parent_id: i32) -> Result<()> {
         let bus = validate_bus_name(service, "dbusmenu service")?;
         let path = validate_object_path(menu_path, "dbusmenu menu_path")?;
-        let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(async move {
-            let _ = conn
-                .call_method(
-                    Some(bus.as_str()),
-                    path.as_str(),
-                    Some(DBUSMENU_IFACE),
-                    "AboutToShow",
-                    &(parent_id,),
+        let target = canonical_sni_id(&bus, &path);
+        let dedup = format!("dbusmenu:layout:{target}:{parent_id}");
+        let timer = self.0.timer_handle();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::Desktop,
+                DbusBus::Session,
+                "dbusmenu.GetLayout",
+                target,
+            )
+            .with_dedup(dedup),
+            move |conn| async move {
+                // Best-effort 1s cap on AboutToShow so unresponsive apps cannot consume the
+                // entire fast lane budget before GetLayout runs.
+                let (ats_timer_id, ats_timeout) = timer.register(std::time::Duration::from_secs(1));
+                let _ = futures_lite::future::or(
+                    async {
+                        let _ = conn
+                            .call_method(
+                                Some(bus.as_str()),
+                                path.as_str(),
+                                Some(DBUSMENU_IFACE),
+                                "AboutToShow",
+                                &(parent_id,),
+                            )
+                            .await;
+                    },
+                    async {
+                        ats_timeout.wait_stopped().await;
+                    },
                 )
                 .await;
-            let empty_props: Vec<&str> = Vec::new();
-            let reply = conn
-                .call_method(
-                    Some(bus.as_str()),
-                    path.as_str(),
-                    Some(DBUSMENU_IFACE),
-                    "GetLayout",
-                    &(parent_id, -1i32, empty_props),
-                )
-                .await
-                .map_err(|e| WaywiError::DbusError(format!("dbusmenu GetLayout failed: {e}")))?;
-            type DbusMenuLayoutNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
-            let (_rev, root): (u32, DbusMenuLayoutNode) = reply
-                .body()
-                .deserialize()
-                .map_err(|e| WaywiError::DbusError(e.to_string()))?;
-            Ok(root.2.iter().filter_map(parse_dbusmenu_node).collect())
-        })
+                timer.cancel(ats_timer_id);
+
+                let empty_props: Vec<&str> = Vec::new();
+                let reply = conn
+                    .call_method(
+                        Some(bus.as_str()),
+                        path.as_str(),
+                        Some(DBUSMENU_IFACE),
+                        "GetLayout",
+                        &(parent_id, -1i32, empty_props),
+                    )
+                    .await
+                    .map_err(|e| {
+                        WaywiError::DbusError(format!("dbusmenu GetLayout failed: {e}"))
+                    })?;
+                type DbusMenuLayoutNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+                let (_rev, root): (u32, DbusMenuLayoutNode) = reply
+                    .body()
+                    .deserialize()
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+                let items = root.2.iter().filter_map(parse_dbusmenu_node).collect();
+                Ok(TrayMenuLayout {
+                    service: bus,
+                    menu_path: path,
+                    parent_id,
+                    items,
+                })
+            },
+        )
     }
 
     /// Triggers a `com.canonical.dbusmenu.Event("clicked")` for `item_id`.

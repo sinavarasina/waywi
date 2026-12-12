@@ -6,6 +6,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
 use crate::error::{Result, WaywiError};
 
+use super::super::worker::DbusDropCallGuard;
 use super::{PORTAL_DEST, PORTAL_PATH, PORTAL_REQUEST_IFACE, PORTAL_SESSION_IFACE};
 
 static NEXT_PORTAL_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -25,87 +26,24 @@ pub(super) fn portal_request_path(conn: &zbus::Connection, token: &str) -> Resul
     ))
 }
 
-/// RAII cleanup guard for an active `org.freedesktop.portal.Request` or
-/// `org.freedesktop.portal.Session` object.
-///
-/// When the owning future is dropped early (for example, on lane timeout or runtime shutdown),
-/// `Drop` schedules a best-effort non-blocking `Close` call on `zbus`'s internal connection
-/// executor without spawning a new thread or blocking the dropping thread.
-pub(super) struct PortalObjectCloseGuard {
-    conn: zbus::Connection,
-    interface: &'static str,
-    path: Option<String>,
-}
-
-impl PortalObjectCloseGuard {
-    pub(super) fn arm(conn: &zbus::Connection, interface: &'static str, path: String) -> Self {
-        Self {
-            conn: conn.clone(),
-            interface,
-            path: Some(path),
-        }
-    }
-
-    pub(super) fn update_path(&mut self, path: String) {
-        if self.path.is_some() {
-            self.path = Some(path);
-        }
-    }
-
-    pub(super) fn disarm(&mut self) {
-        self.path = None;
-    }
-
-    /// Explicitly awaits `Close` and disarms the guard (used on normal cancellation paths).
-    pub(super) async fn close_now(mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = self
-                .conn
-                .call_method(
-                    Some(PORTAL_DEST),
-                    path.as_str(),
-                    Some(self.interface),
-                    "Close",
-                    &(),
-                )
-                .await;
-        }
-    }
-}
-
-impl Drop for PortalObjectCloseGuard {
-    fn drop(&mut self) {
-        let Some(path) = self.path.take() else {
-            return;
-        };
-        let conn = self.conn.clone();
-        let iface = self.interface;
-        self.conn
-            .executor()
-            .spawn(
-                async move {
-                    let _ = conn
-                        .call_method(Some(PORTAL_DEST), path.as_str(), Some(iface), "Close", &())
-                        .await;
-                },
-                "waywi-portal-close",
-            )
-            .detach();
-    }
-}
-
 pub(super) fn arm_session_guard(
     conn: &zbus::Connection,
     session_handle: &str,
-) -> PortalObjectCloseGuard {
-    PortalObjectCloseGuard::arm(conn, PORTAL_SESSION_IFACE, session_handle.to_owned())
+) -> DbusDropCallGuard {
+    DbusDropCallGuard::arm_unit(
+        conn,
+        PORTAL_DEST,
+        session_handle.to_owned(),
+        PORTAL_SESSION_IFACE,
+        "Close",
+    )
 }
 
 /// Executes a standard XDG Desktop Portal `Request` method, pre-subscribing to
 /// `org.freedesktop.portal.Request.Response` before invoking the method to eliminate races.
 ///
-/// Arms a [`PortalObjectCloseGuard`] so dropping the future mid-flight (e.g. on timeout or
-/// shutdown) schedules a best-effort non-blocking `org.freedesktop.portal.Request.Close`.
+/// Arms a [`DbusDropCallGuard`] so dropping the future mid-flight (e.g. on timeout or shutdown)
+/// schedules a best-effort non-blocking `org.freedesktop.portal.Request.Close`.
 ///
 /// Returns `Ok(Some(results))` on `response == 0`, `Ok(None)` on user cancellation (`1`), or
 /// `Err` on portal failure (`>= 2`).
@@ -133,7 +71,13 @@ where
         .await
         .map_err(|e| WaywiError::DbusError(e.to_string()))?;
 
-    let mut req_guard = PortalObjectCloseGuard::arm(conn, PORTAL_REQUEST_IFACE, expected_path);
+    let mut req_guard = DbusDropCallGuard::arm_unit(
+        conn,
+        PORTAL_DEST,
+        expected_path,
+        PORTAL_REQUEST_IFACE,
+        "Close",
+    );
     let body = build_body(token);
     let reply = match conn
         .call_method(

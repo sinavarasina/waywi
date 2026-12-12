@@ -170,7 +170,8 @@ impl ModemClient<'_> {
     /// Queries `org.freedesktop.ModemManager1` synchronously on the system bus.
     pub fn snapshot_blocking(&self) -> Result<ModemSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(read_modem_snapshot(&conn))
+        self.0
+            .block_on_fast("ModemManager.Snapshot", read_modem_snapshot(&conn))
     }
 
     /// Enables or disables a cellular modem via `org.freedesktop.ModemManager1.Modem.Enable`.

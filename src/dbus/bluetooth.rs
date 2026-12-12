@@ -223,7 +223,7 @@ impl BluetoothClient<'_> {
     /// Queries `org.bluez` synchronously on the system bus for the current [`BluetoothSnapshot`].
     pub fn snapshot_blocking(&self) -> Result<BluetoothSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("BlueZ.Snapshot", async move {
             let objs = get_managed_objects(&conn, BLUEZ_DEST, BLUEZ_ROOT_PATH).await?;
             Ok(parse_bluez_objects(&objs))
         })

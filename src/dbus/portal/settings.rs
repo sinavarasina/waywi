@@ -39,7 +39,8 @@ impl PortalClient<'_> {
     /// `accent-color`) synchronously from `org.freedesktop.portal.Settings`.
     pub fn settings_blocking(&self) -> Result<PortalSettingsSnapshot> {
         let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(read_portal_settings(&conn))
+        self.0
+            .block_on_fast("portal.Settings.ReadAll", read_portal_settings(&conn))
     }
 
     /// Reads an arbitrary setting `(namespace, key)` synchronously from
@@ -49,7 +50,7 @@ impl PortalClient<'_> {
         let conn = self.0.async_connection(DbusBus::Session)?;
         let namespace = namespace.to_owned();
         let key = key.to_owned();
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("portal.Settings.Read", async move {
             let raw_val: OwnedValue = match conn
                 .call_method(
                     Some(PORTAL_DEST),

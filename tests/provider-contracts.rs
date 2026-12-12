@@ -682,12 +682,14 @@ fn audio_volume_and_orthogonal_target_contracts() {
 #[test]
 fn dbus_client_subhandles_and_options_contracts() {
     use waywi::dbus::{
-        BluetoothAgentReply, DbusActionLane, DbusActionReply, DbusBus, DbusClient, HotspotOptions,
-        NmSecretAgentReply, OutgoingNotification, PolkitAgentReply, PortalBackgroundOptions,
-        PortalFileChooserOptions, PortalInhibitFlags, PortalOpenUriOptions, PortalPersistMode,
-        PortalReply, PortalRestoreToken, PortalScreenCastCapabilities, PortalScreenCastCursorMode,
+        AvahiServiceEntry, BluetoothAgentReply, DbusActionLane, DbusActionReply, DbusBus,
+        DbusClient, HotspotOptions, NmSecretAgentReply, OutgoingNotification, PackageKitUpdate,
+        PolkitAgentReply, PolkitAuthResult, PortalBackgroundOptions, PortalFileChooserOptions,
+        PortalInhibitFlags, PortalOpenUriOptions, PortalPersistMode, PortalReply,
+        PortalRestoreToken, PortalScreenCastCapabilities, PortalScreenCastCursorMode,
         PortalScreenCastOptions, PortalScreenCastSourceType, PortalScreenshotOptions, PowerAction,
-        UDisksFormatOptions, UDisksMountOptions, WifiConnectOptions, WifiEnterpriseOptions,
+        TrayMenuLayout, UDisksFormatOptions, UDisksMountOptions, WifiConnectOptions,
+        WifiEnterpriseOptions,
     };
 
     let client = DbusClient::new();
@@ -777,6 +779,20 @@ fn dbus_client_subhandles_and_options_contracts() {
             .screencast_open_pipewire_remote_blocking("not-a-valid-path")
             .is_err()
     );
+    assert!(client.polkit().check_authorization("", false).is_err());
+    assert!(
+        client
+            .avahi()
+            .browse_services("", "", std::time::Duration::from_secs(1))
+            .is_err()
+    );
+    assert!(client.tray().menu_layout("", "/MenuBar").is_err());
+    assert!(
+        client
+            .tray()
+            .about_to_show("org.example.App", "bad", 0)
+            .is_err()
+    );
     assert!(client.fwupd().verify_device("").is_err());
     assert!(client.kdeconnect().ping("", "hi").is_err());
 
@@ -808,10 +824,22 @@ fn dbus_client_subhandles_and_options_contracts() {
     let caps = PortalScreenCastCapabilities::default();
     assert!(!caps.supports_persistence());
     let _ = DbusActionLane::Portal;
+    let _ = DbusActionLane::System;
     assert_eq!(
         DbusActionReply::from(PortalReply::Screenshot(None)),
         DbusActionReply::Portal(Box::new(PortalReply::Screenshot(None)))
     );
+    assert_eq!(DbusActionReply::from(true), DbusActionReply::Bool(true));
+    assert_eq!(
+        DbusActionReply::from(PolkitAuthResult::default()),
+        DbusActionReply::PolkitAuth(Box::default())
+    );
+    assert_eq!(
+        DbusActionReply::from(TrayMenuLayout::default()),
+        DbusActionReply::TrayMenu(Box::default())
+    );
+    let _ = DbusActionReply::PackageUpdates(Vec::<PackageKitUpdate>::new());
+    let _ = DbusActionReply::AvahiServices(Vec::<AvahiServiceEntry>::new());
     assert!(PortalInhibitFlags::IDLE.contains(PortalInhibitFlags::IDLE));
 
     assert_eq!(DbusActionReply::default(), DbusActionReply::Unit);

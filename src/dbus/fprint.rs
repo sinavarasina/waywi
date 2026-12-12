@@ -103,7 +103,7 @@ impl FprintClient<'_> {
     /// Lists available fingerprint reader devices synchronously.
     pub fn devices_blocking(&self) -> Result<Vec<FprintDeviceInfo>> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("Fprint.GetDevices", async move {
             let reply = conn
                 .call_method(
                     Some(FPRINT_DEST),
@@ -144,24 +144,25 @@ impl FprintClient<'_> {
         let path = validate_object_path(device_path, "fprint device path")?;
         let user = username.to_owned();
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
-            let reply = conn
-                .call_method(
-                    Some(FPRINT_DEST),
-                    path.as_str(),
-                    Some(FPRINT_DEV_IFACE),
-                    "ListEnrolledFingers",
-                    &(user.as_str(),),
-                )
-                .await
-                .map_err(|e| {
-                    WaywiError::DbusError(format!("Fprint.ListEnrolledFingers failed: {e}"))
-                })?;
-            reply
-                .body()
-                .deserialize()
-                .map_err(|e| WaywiError::DbusError(e.to_string()))
-        })
+        self.0
+            .block_on_fast("Fprint.ListEnrolledFingers", async move {
+                let reply = conn
+                    .call_method(
+                        Some(FPRINT_DEST),
+                        path.as_str(),
+                        Some(FPRINT_DEV_IFACE),
+                        "ListEnrolledFingers",
+                        &(user.as_str(),),
+                    )
+                    .await
+                    .map_err(|e| {
+                        WaywiError::DbusError(format!("Fprint.ListEnrolledFingers failed: {e}"))
+                    })?;
+                reply
+                    .body()
+                    .deserialize()
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))
+            })
     }
 }
 

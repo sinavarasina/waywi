@@ -409,8 +409,9 @@ pub enum PolkitAgentEvent {
     Error(String),
 }
 
-/// Outcome of [`PolkitClient::check_authorization_blocking`](super::PolkitClient::check_authorization_blocking)
-/// and [`PolkitClient::check_authorization_with_blocking`](super::PolkitClient::check_authorization_with_blocking).
+/// Outcome of [`PolkitClient::check_authorization`](super::PolkitClient::check_authorization)
+/// and [`PolkitClient::check_authorization_with`](super::PolkitClient::check_authorization_with),
+/// delivered inside [`DbusActionReply::PolkitAuth`](super::super::DbusActionReply::PolkitAuth).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PolkitAuthResult {
     pub is_authorized: bool,

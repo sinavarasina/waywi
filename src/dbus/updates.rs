@@ -10,9 +10,11 @@ use crate::arena::FrameSharedFn;
 use crate::error::{Result, WaywiError};
 use crate::subscription::{Subscription, SubscriptionSpec};
 
-use super::client::{DBUS_SLOW_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus, LaneActionSpec};
+use super::client::{
+    DBUS_SLOW_TIMEOUT, DbusActionLane, DbusActionReply, DbusClient, DbusSharedBus, LaneActionSpec,
+};
 use super::types::{Dbus, DbusBus};
-use super::worker::ServiceWatchWorker;
+use super::worker::{DbusDropCallGuard, ServiceWatchWorker};
 use super::zvariant_helpers::{dict_bool, dict_str, dict_u32, get_all};
 
 const FWUPD_DEST: &str = "org.freedesktop.fwupd";
@@ -63,7 +65,8 @@ pub struct PackageKitSnapshot {
     pub network_state: u32,
 }
 
-/// Pending package update entry returned by [`PackageKitClient::check_updates_blocking`].
+/// Pending package update entry returned inside [`DbusActionReply::PackageUpdates`] for
+/// [`PackageKitClient::check_updates`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PackageKitUpdate {
     pub info_code: u32,
@@ -111,7 +114,8 @@ impl FwupdClient<'_> {
 
     pub fn snapshot_blocking(&self) -> Result<FwupdSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(read_fwupd_snapshot(&conn))
+        self.0
+            .block_on_fast("fwupd.Snapshot", read_fwupd_snapshot(&conn))
     }
 
     /// Requests fwupd to clear/reload remote metadata (`ClearResults` / `UpdateMetadata` trigger
@@ -127,7 +131,7 @@ impl FwupdClient<'_> {
         let target = id.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "fwupd.Verify",
                 target,
@@ -156,18 +160,30 @@ pub struct PackageKitClient<'a>(pub(super) &'a DbusClient);
 impl PackageKitClient<'_> {
     pub fn snapshot_blocking(&self) -> Result<PackageKitSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("PackageKit.Snapshot", async move {
             let props = get_all(&conn, PK_DEST, PK_PATH, PK_IFACE).await?;
             Ok(parse_packagekit_props(&props))
         })
     }
 
     /// Creates a `PackageKit` transaction, executes `GetUpdates(filter=0)`, and collects pending
-    /// updates until `Finished` (bounded by `DBUS_SLOW_TIMEOUT`).
-    pub fn check_updates_blocking(&self) -> Result<Vec<PackageKitUpdate>> {
-        let conn = self.0.async_connection(DbusBus::System)?;
-        self.0
-            .block_on_with_timeout(DBUS_SLOW_TIMEOUT, "PackageKit.GetUpdates", async move {
+    /// updates asynchronously on [`DbusActionLane::System`] (bounded by `DBUS_SLOW_TIMEOUT`).
+    ///
+    /// Subscribe to [`Dbus::action_results`] to receive
+    /// [`DbusActionReply::PackageUpdates`]. If the transaction times out or is dropped early,
+    /// `Transaction.Cancel` is dispatched best-effort off-thread. Concurrent duplicate calls are
+    /// deduplicated silently.
+    pub fn check_updates(&self) -> Result<()> {
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::System,
+                DbusBus::System,
+                "PackageKit.GetUpdates",
+                PK_PATH,
+            )
+            .with_dedup("packagekit:get_updates")
+            .with_timeout(DBUS_SLOW_TIMEOUT),
+            move |conn| async move {
                 let tx_reply = conn
                     .call_method(
                         Some(PK_DEST),
@@ -184,6 +200,13 @@ impl PackageKitClient<'_> {
                     .body()
                     .deserialize()
                     .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+                let mut tx_guard = DbusDropCallGuard::arm_unit(
+                    &conn,
+                    PK_DEST,
+                    tx_path.to_string(),
+                    PK_TX_IFACE,
+                    "Cancel",
+                );
 
                 let rule = zbus::MatchRule::builder()
                     .msg_type(zbus::message::Type::Signal)
@@ -226,8 +249,10 @@ impl PackageKitClient<'_> {
                         _ => {}
                     }
                 }
-                Ok(updates)
-            })
+                tx_guard.disarm();
+                Ok(DbusActionReply::PackageUpdates(updates))
+            },
+        )
     }
 }
 

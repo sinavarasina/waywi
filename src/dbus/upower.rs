@@ -196,7 +196,8 @@ impl UPowerClient<'_> {
     /// Queries the system bus synchronously for the current [`UPowerSnapshot`].
     pub fn snapshot_blocking(&self) -> Result<UPowerSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(read_upower_snapshot(&conn))
+        self.0
+            .block_on_fast("UPower.Snapshot", read_upower_snapshot(&conn))
     }
 }
 

@@ -41,7 +41,7 @@ impl SecretsClient<'_> {
     /// Lists collection object paths exposed by `org.freedesktop.Secret.Service.Collections`.
     pub fn list_collections_blocking(&self) -> Result<Vec<String>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("Secrets.ListCollections", async move {
             let props = get_all(
                 &conn,
                 SECRETS_DEST,
@@ -60,7 +60,7 @@ impl SecretsClient<'_> {
     ) -> Result<Vec<SecretItemInfo>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
         let attrs = attributes.clone();
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("Secrets.SearchItems", async move {
             let reply = conn
                 .call_method(
                     Some(SECRETS_DEST),
@@ -115,7 +115,7 @@ impl SecretsClient<'_> {
     pub fn get_secret_blocking(&self, item_path: &str) -> Result<Vec<u8>> {
         let path = validate_object_path(item_path, "Secret item path")?;
         let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("Secrets.GetSecret", async move {
             let session = open_plain_session(&conn).await?;
             let res = async {
                 let reply = conn
@@ -166,7 +166,7 @@ impl SecretsClient<'_> {
         } else {
             content_type.to_owned()
         };
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("Secrets.CreateItem", async move {
             let session = open_plain_session(&conn).await?;
             let res = async {
                 let mut props: HashMap<&str, Value<'_>> = HashMap::new();

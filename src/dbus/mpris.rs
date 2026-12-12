@@ -185,7 +185,7 @@ impl MprisClient<'_> {
     /// priority (`Playing` first).
     pub fn snapshots_blocking(&self) -> Result<Vec<MprisSnapshot>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("MPRIS.Snapshots", async move {
             let names = list_mpris_names(&conn).await?;
             let conn_ref = &conn;
             let fetched = super::worker::map_bounded_concurrent(names, 8, |name| async move {
@@ -202,7 +202,8 @@ impl MprisClient<'_> {
     /// (`org.mpris.MediaPlayer2.*`).
     pub fn list_players_blocking(&self) -> Result<Vec<String>> {
         let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(list_mpris_names(&conn))
+        self.0
+            .block_on_fast("MPRIS.ListPlayers", list_mpris_names(&conn))
     }
 
     /// Invokes `org.mpris.MediaPlayer2.Player.Play` on `destination`.

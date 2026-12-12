@@ -146,9 +146,9 @@ pub use crate::dbus::{
     PowerProfileSnapshot, PowerProfilesClient, ScreenSaverClient, ScreenSaverSnapshot,
     SecretsClient, SensorOrientation, SensorProxySnapshot, SensorsClient, SystemdClient,
     SystemdUnitsSnapshot, TimedateClient, TimedateSnapshot, TrayClient, TrayEvent,
-    TrayItemSnapshot, UDisksClient, UDisksFormatOptions, UDisksMountOptions, UDisksSmartHealth,
-    UDisksSnapshot, UPowerClient, UPowerSnapshot, UserAccount, WifiConnectOptions,
-    WifiEnterpriseOptions,
+    TrayItemSnapshot, TrayMenuItem, TrayMenuLayout, UDisksClient, UDisksFormatOptions,
+    UDisksMountOptions, UDisksSmartHealth, UDisksSnapshot, UPowerClient, UPowerSnapshot,
+    UserAccount, WifiConnectOptions, WifiEnterpriseOptions,
 };
 #[cfg(feature = "global-shortcuts")]
 pub use crate::dbus::{BoundGlobalShortcut, GlobalShortcutDescriptor, GlobalShortcutEvent};

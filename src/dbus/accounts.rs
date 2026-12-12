@@ -115,14 +115,15 @@ impl AccountsClient<'_> {
 
     pub fn snapshot_blocking(&self) -> Result<AccountsSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(read_accounts_snapshot(&conn))
+        self.0
+            .block_on_fast("Accounts.Snapshot", read_accounts_snapshot(&conn))
     }
 
     /// Queries the current process user (`FindUserById(getuid())`) synchronously.
     pub fn current_user_blocking(&self) -> Result<UserAccount> {
         let conn = self.0.async_connection(DbusBus::System)?;
         let uid = i64::from(rustix::process::getuid().as_raw());
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("Accounts.FindUserById", async move {
             let reply = conn
                 .call_method(
                     Some(ACCOUNTS_DEST),
@@ -149,7 +150,7 @@ impl AccountsClient<'_> {
         let target = path.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Accounts.User.SetIconFile",
                 target,
@@ -177,7 +178,7 @@ impl AccountsClient<'_> {
         let target = path.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Accounts.User.SetRealName",
                 target,

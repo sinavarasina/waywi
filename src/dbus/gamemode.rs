@@ -46,13 +46,14 @@ impl GameModeClient<'_> {
 
     pub fn snapshot_blocking(&self) -> Result<GameModeSnapshot> {
         let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(read_gamemode_snapshot(&conn))
+        self.0
+            .block_on_fast("GameMode.Snapshot", read_gamemode_snapshot(&conn))
     }
 
     /// Queries GameMode status for `pid` (`0` = inactive, `1` = active, `2` = active & registered).
     pub fn query_status_blocking(&self, pid: i32) -> Result<i32> {
         let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("GameMode.QueryStatus", async move {
             let reply = conn
                 .call_method(
                     Some(GAMEMODE_DEST),

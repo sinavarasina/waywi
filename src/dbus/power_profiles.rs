@@ -110,7 +110,7 @@ impl PowerProfilesClient<'_> {
     /// Queries the system bus synchronously for the current [`PowerProfileSnapshot`].
     pub fn snapshot_blocking(&self) -> Result<PowerProfileSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("PowerProfiles.Snapshot", async move {
             let (_, _, snap) = fetch_power_profile_snapshot(&conn).await?;
             Ok(snap)
         })
@@ -166,34 +166,35 @@ impl PowerProfilesClient<'_> {
         let conn = self.0.async_connection(DbusBus::System)?;
         let reason = reason.to_owned();
         let app_id = app_id.to_owned();
-        futures_lite::future::block_on(async move {
-            let mut last_err = None;
-            for &(dest, path) in POWER_PROFILE_TARGETS {
-                match conn
-                    .call_method(
-                        Some(dest),
-                        path,
-                        Some(dest),
-                        "HoldProfile",
-                        &(profile.as_str(), reason.as_str(), app_id.as_str()),
-                    )
-                    .await
-                {
-                    Ok(reply) => {
-                        let cookie: u32 = reply
-                            .body()
-                            .deserialize()
-                            .map_err(|e| WaywiError::DbusError(e.to_string()))?;
-                        return Ok(cookie);
+        self.0
+            .block_on_fast("PowerProfiles.HoldProfile", async move {
+                let mut last_err = None;
+                for &(dest, path) in POWER_PROFILE_TARGETS {
+                    match conn
+                        .call_method(
+                            Some(dest),
+                            path,
+                            Some(dest),
+                            "HoldProfile",
+                            &(profile.as_str(), reason.as_str(), app_id.as_str()),
+                        )
+                        .await
+                    {
+                        Ok(reply) => {
+                            let cookie: u32 = reply
+                                .body()
+                                .deserialize()
+                                .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+                            return Ok(cookie);
+                        }
+                        Err(err) => last_err = Some(err),
                     }
-                    Err(err) => last_err = Some(err),
                 }
-            }
-            Err(WaywiError::DbusError(format!(
-                "HoldProfile failed: {}",
-                last_err.map_or_else(|| "unknown error".to_owned(), |e| e.to_string())
-            )))
-        })
+                Err(WaywiError::DbusError(format!(
+                    "HoldProfile failed: {}",
+                    last_err.map_or_else(|| "unknown error".to_owned(), |e| e.to_string())
+                )))
+            })
     }
 
     /// Releases a previously acquired power profile hold cookie.

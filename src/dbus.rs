@@ -112,7 +112,7 @@ pub(crate) use systemd::{SystemdUnitsWorker, spawn_timedate_worker};
 pub(crate) use tray::TrayWorker;
 pub use tray::{
     TrayCategory, TrayClient, TrayEvent, TrayIconPixmap, TrayItemSnapshot, TrayMenuItem,
-    TrayStatus, TrayToolTip,
+    TrayMenuLayout, TrayStatus, TrayToolTip,
 };
 pub use types::{Dbus, DbusBus, DbusSignalEvent, DbusValue};
 pub(crate) use udisks::spawn_udisks_worker;

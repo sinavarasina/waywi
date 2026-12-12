@@ -166,7 +166,8 @@ impl SystemdClient<'_> {
     /// Lists loaded systemd units synchronously on `bus`.
     pub fn list_units_blocking(&self, bus: DbusBus) -> Result<SystemdUnitsSnapshot> {
         let conn = self.0.async_connection(bus)?;
-        futures_lite::future::block_on(read_systemd_units(&conn, bus))
+        self.0
+            .block_on_fast("systemd1.ListUnits", read_systemd_units(&conn, bus))
     }
 
     /// Reads the `ActiveState` and `SubState` of a single unit synchronously.
@@ -178,7 +179,7 @@ impl SystemdClient<'_> {
         }
         let conn = self.0.async_connection(bus)?;
         let unit_owned = unit.to_owned();
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("systemd1.UnitState", async move {
             let reply = conn
                 .call_method(
                     Some(SYSTEMD_DEST),
@@ -236,7 +237,7 @@ impl SystemdClient<'_> {
         let target = owned.join(",");
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 bus,
                 "systemd1.EnableUnitFiles",
                 target,
@@ -269,7 +270,7 @@ impl SystemdClient<'_> {
         let target = owned.join(",");
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 bus,
                 "systemd1.DisableUnitFiles",
                 target,
@@ -296,7 +297,7 @@ impl SystemdClient<'_> {
     /// Triggers `org.freedesktop.systemd1.Manager.Reload` (`daemon-reload`).
     pub fn daemon_reload(&self, bus: DbusBus) -> Result<()> {
         self.0.call_lane_method_unit(
-            DbusActionLane::Desktop,
+            DbusActionLane::System,
             bus,
             SYSTEMD_DEST,
             SYSTEMD_PATH,
@@ -315,7 +316,7 @@ impl SystemdClient<'_> {
         let target = unit_owned.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 bus,
                 format!("systemd1.{method}"),
                 target,
@@ -357,7 +358,7 @@ impl TimedateClient<'_> {
 
     pub fn snapshot_blocking(&self) -> Result<TimedateSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("timedate1.Snapshot", async move {
             let props = get_all(&conn, TIMEDATE_DEST, TIMEDATE_PATH, TIMEDATE_IFACE).await?;
             Ok(parse_timedate_props(&props))
         })
@@ -365,7 +366,7 @@ impl TimedateClient<'_> {
 
     pub fn list_timezones_blocking(&self) -> Result<Vec<String>> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("timedate1.ListTimezones", async move {
             let reply = conn
                 .call_method(
                     Some(TIMEDATE_DEST),
@@ -393,7 +394,7 @@ impl TimedateClient<'_> {
         let target = tz.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "timedate1.SetTimezone",
                 target,
@@ -417,7 +418,7 @@ impl TimedateClient<'_> {
     pub fn set_ntp(&self, enabled: bool, interactive: bool) -> Result<()> {
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "timedate1.SetNTP",
                 enabled.to_string(),
@@ -446,7 +447,7 @@ impl TimedateClient<'_> {
     ) -> Result<()> {
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "timedate1.SetLocalRTC",
                 local_rtc.to_string(),
@@ -470,7 +471,7 @@ impl TimedateClient<'_> {
     pub fn set_time(&self, usec_utc: i64, relative: bool, interactive: bool) -> Result<()> {
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "timedate1.SetTime",
                 usec_utc.to_string(),
@@ -499,7 +500,7 @@ pub struct HostnameClient<'a>(pub(super) &'a DbusClient);
 impl HostnameClient<'_> {
     pub fn snapshot_blocking(&self) -> Result<HostnameSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("hostname1.Snapshot", async move {
             let props = get_all(&conn, HOSTNAME_DEST, HOSTNAME_PATH, HOSTNAME_IFACE).await?;
             Ok(parse_hostname_props(&props))
         })
@@ -510,7 +511,7 @@ impl HostnameClient<'_> {
         let target = owned.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "hostname1.SetPrettyHostname",
                 target,
@@ -538,7 +539,7 @@ impl HostnameClient<'_> {
         let target = owned.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "hostname1.SetStaticHostname",
                 target,
@@ -569,7 +570,7 @@ pub struct LocaleClient<'a>(pub(super) &'a DbusClient);
 impl LocaleClient<'_> {
     pub fn snapshot_blocking(&self) -> Result<LocaleSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("locale1.Snapshot", async move {
             let props = get_all(&conn, LOCALE_DEST, LOCALE_PATH, LOCALE_IFACE).await?;
             Ok(parse_locale_props(&props))
         })
@@ -591,7 +592,7 @@ impl LocaleClient<'_> {
         let target = layout.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "locale1.SetX11Keyboard",
                 target,
@@ -626,7 +627,7 @@ impl LocaleClient<'_> {
         let target = owned.join(",");
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "locale1.SetLocale",
                 target,

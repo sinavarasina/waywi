@@ -12,6 +12,7 @@ mod helper;
 mod types;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arena::FrameSharedFn;
 use crate::error::{Result, WaywiError};
@@ -21,6 +22,18 @@ use super::client::{
     DBUS_FAST_TIMEOUT, DBUS_PORTAL_INTERACTIVE_TIMEOUT, DbusActionLane, DbusClient, LaneActionSpec,
 };
 use super::types::{Dbus, DbusBus};
+use super::worker::DbusDropCallGuard;
+
+static NEXT_POLKIT_CANCEL_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn resolve_polkit_cancellation_id(explicit: &str) -> String {
+    let trimmed = explicit.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    let seq = NEXT_POLKIT_CANCEL_ID.fetch_add(1, Ordering::Relaxed);
+    format!("waywi-polkit-{}-{seq}", std::process::id())
+}
 
 pub(crate) use agent::{PolkitAgentSharedState, PolkitAgentWorker};
 pub(crate) use authority::spawn_polkit_authority_worker;
@@ -158,62 +171,75 @@ impl PolkitClient<'_> {
             })
     }
 
-    /// Checks whether the current process is authorized for `action_id` via
-    /// `org.freedesktop.PolicyKit1.Authority.CheckAuthorization`.
+    /// Checks whether the current process is authorized for `action_id` asynchronously on
+    /// [`DbusActionLane::System`] via `org.freedesktop.PolicyKit1.Authority.CheckAuthorization`.
     ///
-    /// # Blocking
-    /// When `allow_user_interaction` is `true`, this call may wait up to 120s for a Polkit
-    /// authentication dialog. Do not call it on the UI thread or inside the shared single-threaded
-    /// [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking) worker (which would
-    /// stall unrelated background tasks); spawn a dedicated thread for interactive checks.
-    pub fn check_authorization_blocking(
-        &self,
-        action_id: &str,
-        allow_user_interaction: bool,
-    ) -> Result<PolkitAuthResult> {
+    /// Subscribe to [`Dbus::action_results`] to receive
+    /// [`DbusActionReply::PolkitAuth`](super::DbusActionReply::PolkitAuth) containing
+    /// [`PolkitAuthResult`]. Interactive checks (`allow_user_interaction = true`) may remain
+    /// open up to 120s and automatically call `CancelCheckAuthorization` if timed out or dropped.
+    pub fn check_authorization(&self, action_id: &str, allow_user_interaction: bool) -> Result<()> {
         let flags = if allow_user_interaction {
             PolkitCheckFlags::ALLOW_USER_INTERACTION
         } else {
             PolkitCheckFlags::empty()
         };
         let subject = PolkitSubject::current_process();
-        self.check_authorization_with_blocking(&subject, action_id, &HashMap::new(), flags, "")
+        self.check_authorization_with(&subject, action_id, &HashMap::new(), flags, "")
     }
 
-    /// Full `org.freedesktop.PolicyKit1.Authority.CheckAuthorization` call accepting an explicit
-    /// [`PolkitSubject`], policy `details`, [`PolkitCheckFlags`], and optional `cancellation_id`.
+    /// Full `org.freedesktop.PolicyKit1.Authority.CheckAuthorization` call dispatched
+    /// asynchronously on [`DbusActionLane::System`], accepting an explicit [`PolkitSubject`],
+    /// policy `details`, [`PolkitCheckFlags`], and optional `cancellation_id`.
     ///
-    /// # Blocking
-    /// When `flags` includes [`PolkitCheckFlags::ALLOW_USER_INTERACTION`], this call may wait up
-    /// to 120s for a user authentication dialog. Avoid calling it on the UI thread or inside the
-    /// shared single-threaded [`EffectCtx::spawn_blocking`](crate::effect::EffectCtx::spawn_blocking)
-    /// worker; use a dedicated thread for interactive authorization checks.
-    pub fn check_authorization_with_blocking(
+    /// Subscribe to [`Dbus::action_results`] to receive
+    /// [`DbusActionReply::PolkitAuth`](super::DbusActionReply::PolkitAuth). When
+    /// `cancellation_id` is empty, an internal cancellation ID is generated automatically so
+    /// timeouts and shutdowns cancel any open Polkit prompt cleanly via
+    /// `CancelCheckAuthorization`. Passing an explicit `cancellation_id` additionally allows
+    /// cancelling the in-flight request via [`Self::cancel_check_authorization`] (which runs on
+    /// [`DbusActionLane::Desktop`] and is never blocked by [`DbusActionLane::System`]).
+    pub fn check_authorization_with(
         &self,
         subject: &PolkitSubject,
         action_id: &str,
         details: &HashMap<String, String>,
         flags: PolkitCheckFlags,
         cancellation_id: &str,
-    ) -> Result<PolkitAuthResult> {
+    ) -> Result<()> {
         if action_id.trim().is_empty() {
             return Err(WaywiError::DbusError(
                 "Polkit action_id cannot be empty".into(),
             ));
         }
-        let conn = self.0.async_connection(DbusBus::System)?;
         let subject_owned = subject.clone();
         let action_owned = action_id.to_owned();
         let details_owned = details.clone();
-        let cancel_owned = cancellation_id.to_owned();
+        let cancel_owned = resolve_polkit_cancellation_id(cancellation_id);
         let timeout = if flags.contains(PolkitCheckFlags::ALLOW_USER_INTERACTION) {
             DBUS_PORTAL_INTERACTIVE_TIMEOUT
         } else {
             DBUS_FAST_TIMEOUT
         };
-        self.0
-            .block_on_with_timeout(timeout, "Polkit.CheckAuthorization", async move {
-                authority::check_authorization(
+        let target = action_owned.clone();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::System,
+                DbusBus::System,
+                "Authority.CheckAuthorization",
+                target,
+            )
+            .with_timeout(timeout),
+            move |conn| async move {
+                let mut cancel_guard = DbusDropCallGuard::arm_str_arg(
+                    &conn,
+                    types::POLKIT_DEST,
+                    types::POLKIT_AUTHORITY_PATH.to_owned(),
+                    types::POLKIT_AUTHORITY_IFACE,
+                    "CancelCheckAuthorization",
+                    cancel_owned.clone(),
+                );
+                let result = authority::check_authorization(
                     &conn,
                     &subject_owned,
                     &action_owned,
@@ -221,8 +247,11 @@ impl PolkitClient<'_> {
                     flags,
                     &cancel_owned,
                 )
-                .await
-            })
+                .await;
+                cancel_guard.disarm();
+                result
+            },
+        )
     }
 
     /// Cancels an in-flight `CheckAuthorization` call identified by `cancellation_id`
@@ -266,7 +295,7 @@ impl PolkitClient<'_> {
         let subject_owned = subject.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Authority.RevokeTemporaryAuthorizations",
                 format!("{subject_owned:?}"),
@@ -288,7 +317,7 @@ impl PolkitClient<'_> {
         let id_owned = id.to_owned();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Authority.RevokeTemporaryAuthorizationById",
                 id_owned.clone(),
@@ -297,5 +326,24 @@ impl PolkitClient<'_> {
                 authority::revoke_temporary_authorization_by_id(&conn, &id_owned).await
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polkit_cancellation_id_preserves_explicit_and_generates_unique_defaults() {
+        assert_eq!(
+            resolve_polkit_cancellation_id("my-cancel-id"),
+            "my-cancel-id"
+        );
+        assert_eq!(resolve_polkit_cancellation_id("  trimmed  "), "trimmed");
+        let a = resolve_polkit_cancellation_id("");
+        let b = resolve_polkit_cancellation_id("   ");
+        assert!(a.starts_with("waywi-polkit-"));
+        assert!(b.starts_with("waywi-polkit-"));
+        assert_ne!(a, b);
     }
 }

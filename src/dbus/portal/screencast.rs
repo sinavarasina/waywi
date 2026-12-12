@@ -116,7 +116,7 @@ impl PortalClient<'_> {
                     })
                     .await?;
                 if sel.is_none() {
-                    session_guard.close_now().await;
+                    session_guard.run_now().await;
                     return Ok(PortalReply::ScreenCast(None));
                 }
 
@@ -128,7 +128,7 @@ impl PortalClient<'_> {
                     })
                     .await?
                 else {
-                    session_guard.close_now().await;
+                    session_guard.run_now().await;
                     return Ok(PortalReply::ScreenCast(None));
                 };
 

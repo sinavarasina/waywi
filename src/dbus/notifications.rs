@@ -470,14 +470,6 @@ impl NotificationsClient<'_> {
         )
     }
 
-    /// Sends a desktop notification synchronously via `org.freedesktop.Notifications.Notify` and
-    /// returns the assigned notification ID.
-    pub fn send_blocking(&self, notification: &OutgoingNotification) -> Result<u32> {
-        let conn = self.0.async_connection(DbusBus::Session)?;
-        let notif = notification.clone();
-        futures_lite::future::block_on(async move { send_notification_async(&conn, &notif).await })
-    }
-
     /// Requests the session's `org.freedesktop.Notifications` daemon to close notification `id`
     /// (`CloseNotification`).
     pub fn close_notification(&self, id: u32) -> Result<()> {

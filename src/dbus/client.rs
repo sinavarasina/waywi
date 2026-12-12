@@ -23,22 +23,23 @@ use super::modem::{ModemClient, ModemSnapshot};
 use super::mpris::{MprisClient, MprisSnapshot};
 use super::network_manager::{NetworkManagerClient, NetworkManagerSnapshot};
 use super::notifications::NotificationsClient;
-use super::polkit::{PolkitAuthoritySnapshot, PolkitClient};
+use super::polkit::{PolkitAuthResult, PolkitAuthoritySnapshot, PolkitClient};
 use super::portal::{PortalClient, PortalReply, PortalSettingsSnapshot};
 use super::power_profiles::{PowerProfileSnapshot, PowerProfilesClient};
 use super::secrets::SecretsClient;
 use super::sensors::{SensorProxySnapshot, SensorsClient};
 use super::services::{
-    AvahiClient, ColordClient, ColordSnapshot, KdeConnectClient, KdeConnectSnapshot,
+    AvahiClient, AvahiServiceEntry, ColordClient, ColordSnapshot, KdeConnectClient,
+    KdeConnectSnapshot,
 };
 use super::systemd::{
     HostnameClient, LocaleClient, SystemdClient, SystemdUnitsSnapshot, TimedateClient,
     TimedateSnapshot,
 };
-use super::tray::{TrayClient, TrayEvent, TrayItemSnapshot};
+use super::tray::{TrayClient, TrayEvent, TrayItemSnapshot, TrayMenuLayout};
 use super::types::{Dbus, DbusBus, DbusValue};
 use super::udisks::{UDisksClient, UDisksSnapshot};
-use super::updates::{FwupdClient, FwupdSnapshot, PackageKitClient};
+use super::updates::{FwupdClient, FwupdSnapshot, PackageKitClient, PackageKitUpdate};
 use super::upower::{UPowerClient, UPowerSnapshot};
 use super::worker::AsyncStopSignal;
 
@@ -90,9 +91,9 @@ pub(crate) const DBUS_FAST_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const DBUS_SLOW_TIMEOUT: Duration = Duration::from_secs(25);
 pub(crate) const DBUS_PORTAL_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Isolated execution lanes preventing slow radio paging, interactive portal dialogs, or a hung
-/// service from blocking unrelated desktop subsystems while preserving strict FIFO ordering within
-/// each subsystem.
+/// Isolated execution lanes preventing slow radio paging, interactive portal dialogs, privileged
+/// system-bus transactions, or a hung service from blocking unrelated desktop subsystems while
+/// preserving strict FIFO ordering within each subsystem.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DbusActionLane {
@@ -100,10 +101,16 @@ pub enum DbusActionLane {
     BluetoothDevice,
     NetworkManager,
     Mpris,
+    /// Fast desktop session actions (`<= 4s`) and priority cancellations (`Portal::close_*`,
+    /// `Polkit::cancel_check_authorization`).
     Desktop,
     /// Dedicated lane for XDG Desktop Portal `Request` flows (up to 120s interactive timeout) so
     /// open system dialogs never stall unrelated `Desktop` lane actions or `spawn_blocking`.
     Portal,
+    /// Dedicated lane for privileged, Polkit-gated, or long-running system-bus transactions
+    /// (`Polkit`, `PackageKit`, `Avahi`, `UDisks2`, `systemd`/`timedate`/`hostname`/`locale`,
+    /// `Accounts`, `Colord`, `fwupd`, `logind` power transitions).
+    System,
 }
 
 impl DbusActionLane {
@@ -115,6 +122,7 @@ impl DbusActionLane {
             Self::Mpris => 3,
             Self::Desktop => 4,
             Self::Portal => 5,
+            Self::System => 6,
         }
     }
 
@@ -126,6 +134,7 @@ impl DbusActionLane {
             Self::Mpris => "waywi-dbus-mpris-act",
             Self::Desktop => "waywi-dbus-desktop-act",
             Self::Portal => "waywi-dbus-portal-act",
+            Self::System => "waywi-dbus-system-act",
         }
     }
 }
@@ -136,6 +145,7 @@ impl DbusActionLane {
 pub enum DbusActionReply {
     #[default]
     Unit,
+    Bool(bool),
     ObjectPath(String),
     MountPath(PathBuf),
     Count(usize),
@@ -143,11 +153,39 @@ pub enum DbusActionReply {
     /// Typed reply from an asynchronous XDG Desktop Portal `Request` action on
     /// [`DbusActionLane::Portal`].
     Portal(Box<PortalReply>),
+    /// Outcome of an asynchronous `org.freedesktop.PolicyKit1.Authority.CheckAuthorization` call
+    /// on [`DbusActionLane::System`].
+    PolkitAuth(Box<PolkitAuthResult>),
+    /// Layout entries fetched from a `com.canonical.dbusmenu` endpoint on
+    /// [`DbusActionLane::Desktop`].
+    TrayMenu(Box<TrayMenuLayout>),
+    /// Pending updates collected by a `PackageKit` transaction on [`DbusActionLane::System`].
+    PackageUpdates(Vec<PackageKitUpdate>),
+    /// Discovered mDNS services collected by `Avahi` on [`DbusActionLane::System`].
+    AvahiServices(Vec<AvahiServiceEntry>),
 }
 
 impl From<()> for DbusActionReply {
     fn from((): ()) -> Self {
         Self::Unit
+    }
+}
+
+impl From<bool> for DbusActionReply {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<PolkitAuthResult> for DbusActionReply {
+    fn from(result: PolkitAuthResult) -> Self {
+        Self::PolkitAuth(Box::new(result))
+    }
+}
+
+impl From<TrayMenuLayout> for DbusActionReply {
+    fn from(layout: TrayMenuLayout) -> Self {
+        Self::TrayMenu(Box::new(layout))
     }
 }
 
@@ -472,16 +510,16 @@ fn run_lane_thread(
         };
 
         let slot = match item.bus {
-            DbusBus::Session => &sess,
-            DbusBus::System => &sys,
+            DbusBus::Session => Arc::clone(&sess),
+            DbusBus::System => Arc::clone(&sys),
         };
-        let outcome = match connect_shared_bus(item.bus, slot) {
-            Ok(conn) => {
-                let fut = (item.job)(conn);
-                run_with_timeout_or_stop(fut, item.timeout, &stop, &timer)
-            }
-            Err(err) => LaneExecOutcome::Finished(Err(err)),
-        };
+        let bus = item.bus;
+        let job = item.job;
+        let fut: BoxedDbusFuture = Box::pin(async move {
+            let conn = connect_shared_bus_async(bus, &slot).await?;
+            job(conn).await
+        });
+        let outcome = run_with_timeout_or_stop(fut, item.timeout, &stop, &timer);
         let result = match outcome {
             LaneExecOutcome::Stopped => return,
             LaneExecOutcome::TimedOut => {
@@ -611,6 +649,22 @@ impl SharedDbusTimer {
     }
 }
 
+/// Lightweight clonable handle to the shared D-Bus timeout coordinator so async lane futures
+/// (such as Avahi browsing or tray `AboutToShow` sub-timeouts) can register deadlines without
+/// spawning temporary timer threads.
+#[derive(Clone)]
+pub(crate) struct DbusTimerHandle(Arc<SharedDbusTimer>);
+
+impl DbusTimerHandle {
+    pub(crate) fn register(&self, timeout: Duration) -> (u64, AsyncStopSignal) {
+        self.0.register(timeout)
+    }
+
+    pub(crate) fn cancel(&self, id: u64) {
+        self.0.cancel(id);
+    }
+}
+
 fn run_shared_timer_thread(shared: Arc<(Mutex<SharedTimerState>, Condvar)>) {
     let (lock, cvar) = &*shared;
     loop {
@@ -671,9 +725,9 @@ fn run_with_timeout_or_stop(
     outcome
 }
 
-/// Pool of 6 bounded, per-domain D-Bus action lanes sharing a single timeout coordinator.
+/// Pool of 7 bounded, per-domain D-Bus action lanes sharing a single timeout coordinator.
 pub(crate) struct DbusActionPool {
-    lanes: [LaneWorker; 6],
+    lanes: [LaneWorker; 7],
     timer: Arc<SharedDbusTimer>,
     outbox: Arc<DbusActionOutbox>,
     shared_session: DbusSharedBus,
@@ -713,6 +767,11 @@ impl DbusActionPool {
                 ),
                 LaneWorker::new(
                     DbusActionLane::Portal,
+                    Arc::clone(&timer),
+                    Arc::clone(&outbox),
+                ),
+                LaneWorker::new(
+                    DbusActionLane::System,
                     Arc::clone(&timer),
                     Arc::clone(&outbox),
                 ),
@@ -919,18 +978,16 @@ impl DbusClient {
             DbusBus::Session => &self.shared_session,
             DbusBus::System => &self.shared_system,
         };
-        connect_shared_bus(bus, slot)
+        // Fast path: return cached connection with 1 mutex lock and zero timer interaction.
+        if let Some(conn) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Ok(conn);
+        }
+        self.block_on_fast("D-Bus connect", connect_shared_bus_async(bus, slot))
     }
 
-    /// Registers a cancellable deadline on the shared D-Bus timer coordinator (zero extra thread
-    /// per call). Always pair with [`Self::cancel_timeout`] once the awaited future completes.
-    pub(super) fn register_timeout(&self, timeout: Duration) -> (u64, AsyncStopSignal) {
-        self.action_pool.timer.register(timeout)
-    }
-
-    /// Cancels a pending deadline registered via [`Self::register_timeout`].
-    pub(super) fn cancel_timeout(&self, id: u64) {
-        self.action_pool.timer.cancel(id);
+    /// Returns a clonable handle to the shared D-Bus timeout coordinator for lane futures.
+    pub(crate) fn timer_handle(&self) -> DbusTimerHandle {
+        DbusTimerHandle(Arc::clone(&self.action_pool.timer))
     }
 
     /// Schedules a bounded, timeout-protected asynchronous D-Bus action described by `spec`.
@@ -1143,6 +1200,15 @@ impl DbusClient {
 
     // ---- Core raw D-Bus operations ----
 
+    /// Executes an async D-Bus query synchronously with the default fast deadline
+    /// (`DBUS_FAST_TIMEOUT`, 4s) backed by the shared [`SharedDbusTimer`].
+    pub(crate) fn block_on_fast<T, Fut>(&self, label: &str, fut: Fut) -> Result<T>
+    where
+        Fut: Future<Output = Result<T>>,
+    {
+        self.block_on_with_timeout(DBUS_FAST_TIMEOUT, label, fut)
+    }
+
     /// Executes an async D-Bus operation synchronously with an enforced deadline backed by the
     /// shared [`SharedDbusTimer`].
     pub(crate) fn block_on_with_timeout<T, Fut>(
@@ -1169,7 +1235,8 @@ impl DbusClient {
         outcome
     }
 
-    /// Reads a D-Bus property synchronously via `org.freedesktop.DBus.Properties.Get`.
+    /// Reads a D-Bus property synchronously via `org.freedesktop.DBus.Properties.Get` (bounded by
+    /// `DBUS_FAST_TIMEOUT`).
     pub fn get_property_blocking(
         &self,
         bus: DbusBus,
@@ -1183,7 +1250,7 @@ impl DbusClient {
         let iface = validate_bus_name(interface, "interface")?;
         let prop = validate_bus_name(property, "property")?;
         let conn = self.async_connection(bus)?;
-        futures_lite::future::block_on(async move {
+        self.block_on_fast("Properties.Get", async move {
             let reply = conn
                 .call_method(
                     Some(dest.as_str()),
@@ -1239,7 +1306,7 @@ impl DbusClient {
         method: &str,
         args: &[DbusValue],
     ) -> Result<()> {
-        let lane = classify_target_lane(destination, interface);
+        let lane = classify_target_lane(bus, destination, interface);
         let dest = validate_bus_name(destination, "destination")?;
         let path_owned = validate_object_path(path, "object path")?;
         let iface = validate_bus_name(interface, "interface")?;
@@ -1300,7 +1367,8 @@ impl DbusClient {
         let method_owned = validate_bus_name(method, "method")?;
         let encoded_args = encode_dbus_args(args)?;
         let conn = self.async_connection(bus)?;
-        futures_lite::future::block_on(async move {
+        let label = format!("{iface}.{method_owned}");
+        self.block_on_with_timeout(DBUS_SLOW_TIMEOUT, &label, async move {
             let msg = if encoded_args.is_empty() {
                 conn.call_method(
                     Some(dest.as_str()),
@@ -1371,7 +1439,7 @@ impl DbusClient {
         property: &str,
         value: Value<'_>,
     ) -> Result<()> {
-        let lane = classify_target_lane(destination, interface);
+        let lane = classify_target_lane(bus, destination, interface);
         let dest = validate_bus_name(destination, "destination")?;
         let path_owned = validate_object_path(path, "object path")?;
         let iface = validate_bus_name(interface, "interface")?;
@@ -1401,7 +1469,7 @@ impl DbusClient {
     }
 }
 
-fn classify_target_lane(destination: &str, interface: &str) -> DbusActionLane {
+fn classify_target_lane(bus: DbusBus, destination: &str, interface: &str) -> DbusActionLane {
     if destination == "org.bluez" || interface.starts_with("org.bluez.") {
         if interface == "org.bluez.Device1" {
             DbusActionLane::BluetoothDevice
@@ -1422,6 +1490,8 @@ fn classify_target_lane(destination: &str, interface: &str) -> DbusActionLane {
         && interface != "org.freedesktop.portal.Session"
     {
         DbusActionLane::Portal
+    } else if bus == DbusBus::System {
+        DbusActionLane::System
     } else {
         DbusActionLane::Desktop
     }
@@ -1590,15 +1660,16 @@ mod tests {
         assert!(validate_object_path("not_a_path", "adapter").is_err());
         assert!(validate_bus_name("", "service").is_err());
         assert_eq!(
-            classify_target_lane("org.bluez", "org.bluez.Adapter1"),
+            classify_target_lane(DbusBus::System, "org.bluez", "org.bluez.Adapter1"),
             DbusActionLane::BluetoothAdapter
         );
         assert_eq!(
-            classify_target_lane("org.bluez", "org.bluez.Device1"),
+            classify_target_lane(DbusBus::System, "org.bluez", "org.bluez.Device1"),
             DbusActionLane::BluetoothDevice
         );
         assert_eq!(
             classify_target_lane(
+                DbusBus::Session,
                 "org.mpris.MediaPlayer2.spotify",
                 "org.mpris.MediaPlayer2.Player"
             ),
@@ -1606,6 +1677,7 @@ mod tests {
         );
         assert_eq!(
             classify_target_lane(
+                DbusBus::Session,
                 "org.freedesktop.portal.Desktop",
                 "org.freedesktop.portal.ScreenCast"
             ),
@@ -1613,6 +1685,7 @@ mod tests {
         );
         assert_eq!(
             classify_target_lane(
+                DbusBus::Session,
                 "org.freedesktop.portal.Desktop",
                 "org.freedesktop.portal.Request"
             ),
@@ -1620,8 +1693,25 @@ mod tests {
         );
         assert_eq!(
             classify_target_lane(
+                DbusBus::Session,
                 "org.freedesktop.portal.Desktop",
                 "org.freedesktop.portal.Session"
+            ),
+            DbusActionLane::Desktop
+        );
+        assert_eq!(
+            classify_target_lane(
+                DbusBus::System,
+                "org.freedesktop.UDisks2",
+                "org.freedesktop.UDisks2.Filesystem"
+            ),
+            DbusActionLane::System
+        );
+        assert_eq!(
+            classify_target_lane(
+                DbusBus::Session,
+                "org.freedesktop.Notifications",
+                "org.freedesktop.Notifications"
             ),
             DbusActionLane::Desktop
         );
@@ -1630,10 +1720,15 @@ mod tests {
             DbusActionLane::Portal.thread_name(),
             "waywi-dbus-portal-act"
         );
+        assert_eq!(DbusActionLane::System.index(), 6);
+        assert_eq!(
+            DbusActionLane::System.thread_name(),
+            "waywi-dbus-system-act"
+        );
         assert_eq!(
             std::mem::size_of::<DbusActionReply>(),
             32,
-            "DbusActionReply must stay compact (32B) with boxed PortalReply"
+            "DbusActionReply must stay compact (32B) with boxed variants"
         );
         let pool = DbusActionPool::new(Arc::new(Mutex::new(None)), Arc::new(Mutex::new(None)));
         for lane in &pool.lanes {

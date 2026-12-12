@@ -109,7 +109,7 @@ impl SensorsClient<'_> {
     /// Reads the current `net.hadess.SensorProxy` properties synchronously from the system bus.
     pub fn snapshot_blocking(&self) -> Result<SensorProxySnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("SensorProxy.Snapshot", async move {
             let props = get_all(&conn, SENSOR_DEST, SENSOR_PATH, SENSOR_IFACE).await?;
             Ok(parse_sensor_props(&props))
         })

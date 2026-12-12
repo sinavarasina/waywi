@@ -5,22 +5,25 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Breaking Changes
-- **Dedicated `DbusActionLane::Portal` & asynchronous XDG Portal `Request` API (`dbus`)**:
+- **Dedicated `DbusActionLane::Portal` & `DbusActionLane::System` + unified non-blocking D-Bus API (`dbus`)**:
   - Replaced blocking interactive XDG Portal `Request` methods (`screenshot_blocking`, `pick_color_blocking`, `open_file_blocking`, `save_file_blocking`, `request_background_blocking`, `screencast_start_blocking`) with non-blocking lane-dispatched methods (`screenshot`, `pick_color`, `open_file`, `save_file`, `request_background`, `screencast_start`) that deliver typed outcomes (`PortalReply`) through `Dbus::action_results` (`DbusActionReply::Portal(Box<PortalReply>)`).
-  - Added `DbusActionLane::Portal` and `DbusActionReply::Portal(Box<PortalReply>)`, marked both `DbusActionLane` and `DbusActionReply` `#[non_exhaustive]`, and routed `open_uri`, `open_file_uri`, and `open_directory` to `DbusActionLane::Portal` (while keeping `close_request` and `close_session` on `DbusActionLane::Desktop`).
-  - Marked `PortalScreenCastOptions`, `PortalScreenCastStream`, `PortalScreenCastResult`, and `PortalScreenCastCapabilities` `#[non_exhaustive]` (use `PortalScreenCastOptions::new()` builders).
+  - Replaced `PolkitClient::{check_authorization_blocking, check_authorization_with_blocking}`, `PackageKitClient::check_updates_blocking`, `AvahiClient::browse_services_blocking`, and `TrayClient::{about_to_show_blocking, menu_layout_blocking, submenu_layout_blocking}` with non-blocking lane methods (`check_authorization`, `check_authorization_with`, `check_updates`, `browse_services`, `about_to_show`, `menu_layout`, `submenu_layout`) delivering typed replies (`DbusActionReply::{Bool, PolkitAuth, TrayMenu, PackageUpdates, AvahiServices}`) via `Dbus::action_results`.
+  - Removed duplicate `NotificationsClient::send_blocking` (use `NotificationsClient::send`, which already delivers `DbusActionReply::Count(id)` on `DbusActionLane::Desktop`).
+  - Added `DbusActionLane::Portal` and `DbusActionLane::System`, marked `DbusActionLane` and `DbusActionReply` `#[non_exhaustive]` (preserving compact 32-byte `DbusActionReply` size), routed `open_uri`/`open_file_uri`/`open_directory` to `Portal`, and routed privileged/long-running system-bus mutations (`UDisks2`, `systemd`, `timedate1`, `hostname1`, `locale1`, `Accounts`, `Colord`, `fwupd`, `logind::power`, `Polkit`, `PackageKit`, `Avahi`) to `System` while keeping fast desktop UI actions and priority cancellations (`Portal::close_*`, `Polkit::cancel_check_authorization`) on `Desktop`.
+  - Marked `PortalScreenCastOptions`, `PortalScreenCastStream`, `PortalScreenCastResult`, `PortalScreenCastCapabilities`, and `TrayMenuLayout` `#[non_exhaustive]` (use `PortalScreenCastOptions::new()` builders).
   - Renamed module `waywi::dbus::portal_settings` to `waywi::dbus::portal` (split into `portal/{types,request,settings,dialogs,screencast}.rs`; top-level `waywi::dbus::*` and `waywi::prelude::*` re-exports are unchanged).
 
 ### Added
-- **Complete neutral client-side XDG Portal `ScreenCast` support (`dbus::portal`)**:
+- **Complete neutral client-side XDG Portal `ScreenCast` support & shared RAII D-Bus cleanup (`dbus`)**:
   - Added `PortalClient::screencast_capabilities_blocking()` (`version`, `AvailableSourceTypes`, `AvailableCursorModes`) with automatic capability negotiation inside `screencast_start()` so unsupported flags or v4+ persistence options never fail on older portals.
   - Added `PortalPersistMode` (`DoNot`, `WhileRunning`, `UntilRevoked`) and redacted single-use `PortalRestoreToken` (`Debug` prints `<redacted>`, no `Display`; applications own token storage).
   - Added `PortalScreenCastStream::{id, mapping_id}` (portal v3/v5 stream metadata) and `PortalClient::screencast_open_pipewire_remote_blocking(session_handle) -> Result<std::os::fd::OwnedFd>` (zero `zbus` types leaked).
-  - Added `PortalReply` (`Screenshot`, `Color`, `Files`, `Background`, `ScreenCast`) and RAII best-effort off-thread `Request.Close` / `Session.Close` cleanup guards on lane timeout or cancellation via `zbus`'s internal executor (0 extra threads).
+  - Added `PortalReply`, `TrayMenuLayout`, and shared RAII `DbusDropCallGuard` using `zbus`'s internal executor to cancel/close remote `Portal` requests/sessions, `Polkit` authorizations (with auto-generated `cancellation_id`), `PackageKit` transactions, and `Avahi` browsers off-thread on timeout or drop (0 extra threads).
 
 ### Changed
-- **Documentation (`dbus::polkit`, `docs/`)**:
-  - Clarified that long interactive blocking calls (such as `PolkitClient::check_authorization*_blocking` with `ALLOW_USER_INTERACTION`) should not run on the shared single-threaded `EffectCtx::spawn_blocking` worker.
+- **Comprehensive timeout hardening across all remaining `*_blocking` D-Bus queries (`dbus`)**:
+  - Bounded all 50 remaining `*_blocking` queries and FD acquisitions with `block_on_with_timeout` via the shared `SharedDbusTimer` (`DBUS_FAST_TIMEOUT` 4s for fast reads/FDs, `DBUS_SLOW_TIMEOUT` 25s for generic `call_method_blocking`, and a 1s best-effort sub-timeout on `dbusmenu.AboutToShow` inside `TrayClient::submenu_layout`).
+  - Added a fast-path cached connection check before cold-connect timeout in `DbusClient::async_connection` and moved lane connection acquisition inside `run_with_timeout_or_stop` so cold D-Bus connects also respect timeouts and shutdown signals.
 
 ## [0.3.4] - 2026-12-10
 

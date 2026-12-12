@@ -67,7 +67,8 @@ impl ScreenSaverClient<'_> {
     /// Queries synchronously whether `org.freedesktop.ScreenSaver` reports active lock/blanking.
     pub fn active_blocking(&self) -> Result<bool> {
         let conn = self.0.async_connection(DbusBus::Session)?;
-        futures_lite::future::block_on(query_screensaver_active(&conn))
+        self.0
+            .block_on_fast("ScreenSaver.GetActive", query_screensaver_active(&conn))
     }
 
     /// Locks the desktop screensaver via `org.freedesktop.ScreenSaver.Lock`.
@@ -88,7 +89,7 @@ impl ScreenSaverClient<'_> {
         let conn = self.0.async_connection(DbusBus::Session)?;
         let app = app.to_owned();
         let reason = reason.to_owned();
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("ScreenSaver.Inhibit", async move {
             let reply = conn
                 .call_method(
                     Some(SCREENSAVER_DEST),

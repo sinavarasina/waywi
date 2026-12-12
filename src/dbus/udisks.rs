@@ -362,7 +362,7 @@ impl UDisksClient<'_> {
     /// Queries `org.freedesktop.UDisks2` synchronously on the system bus.
     pub fn snapshot_blocking(&self) -> Result<UDisksSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("UDisks2.Snapshot", async move {
             let objs = get_managed_objects(&conn, UDISKS_DEST, UDISKS_PATH).await?;
             Ok(parse_udisks_objects(&objs))
         })
@@ -391,7 +391,7 @@ impl UDisksClient<'_> {
 
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Filesystem.Mount",
                 target,
@@ -431,7 +431,7 @@ impl UDisksClient<'_> {
         let target = path.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Filesystem.Unmount",
                 target,
@@ -463,7 +463,7 @@ impl UDisksClient<'_> {
         let target = path.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Drive.Eject",
                 target,
@@ -493,7 +493,7 @@ impl UDisksClient<'_> {
         let target = path.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Drive.PowerOff",
                 target,
@@ -527,7 +527,7 @@ impl UDisksClient<'_> {
         let target = path.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Encrypted.Unlock",
                 target,
@@ -562,7 +562,7 @@ impl UDisksClient<'_> {
         let target = path.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Encrypted.Lock",
                 target,
@@ -600,7 +600,7 @@ impl UDisksClient<'_> {
         let interactive = options.interactive;
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 "Block.Format",
                 target,

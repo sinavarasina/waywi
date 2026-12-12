@@ -174,7 +174,7 @@ impl LogindClient<'_> {
     /// Queries the system bus synchronously for the active user session [`LogindSnapshot`].
     pub fn snapshot_blocking(&self) -> Result<LogindSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("logind.Snapshot", async move {
             let caps = read_power_capabilities(&conn).await;
             read_logind_snapshot(&conn, caps).await
         })
@@ -183,9 +183,10 @@ impl LogindClient<'_> {
     /// Queries the system bus synchronously for real-time [`LogindPowerCapabilities`].
     pub fn power_capabilities_blocking(&self) -> Result<LogindPowerCapabilities> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        Ok(futures_lite::future::block_on(read_power_capabilities(
-            &conn,
-        )))
+        self.0
+            .block_on_fast("logind.PowerCapabilities", async move {
+                Ok(read_power_capabilities(&conn).await)
+            })
     }
 
     /// Executes a system power transition (`Suspend`, `Hibernate`, `Reboot`, `PowerOff`,
@@ -202,7 +203,7 @@ impl LogindClient<'_> {
         };
         self.0.submit_lane_action(
             LaneActionSpec::fast(
-                DbusActionLane::Desktop,
+                DbusActionLane::System,
                 DbusBus::System,
                 format!("Manager.{method}"),
                 LOGIN1_MANAGER_PATH,
@@ -309,7 +310,7 @@ impl LogindClient<'_> {
         let who = who.to_owned();
         let why = why.to_owned();
         let mode = mode.to_owned();
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("logind.Inhibit", async move {
             let reply = conn
                 .call_method(
                     Some(LOGIN1_DEST),

@@ -536,7 +536,7 @@ impl NetworkManagerClient<'_> {
     /// Queries the system bus synchronously for a complete [`NetworkManagerSnapshot`].
     pub fn snapshot_blocking(&self) -> Result<NetworkManagerSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
-        futures_lite::future::block_on(async move {
+        self.0.block_on_fast("NetworkManager.Snapshot", async move {
             let mut cache = NmWorkerCache::default();
             read_nm_snapshot_cached(&conn, &mut cache, true, true).await
         })

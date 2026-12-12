@@ -41,6 +41,137 @@ impl Drop for DbusWorkerHandle {
     }
 }
 
+/// Reusable RAII cleanup guard for a remote D-Bus object or in-flight operation.
+///
+/// When dropped while still armed (for example on lane timeout or runtime shutdown), schedules a
+/// best-effort non-blocking cleanup call on `zbus`'s internal connection executor without spawning
+/// a new thread or blocking the dropping thread.
+pub(crate) struct DbusDropCallGuard {
+    conn: zbus::Connection,
+    destination: &'static str,
+    interface: &'static str,
+    method: &'static str,
+    path: Option<String>,
+    arg_str: Option<String>,
+}
+
+impl DbusDropCallGuard {
+    /// Arms a zero-argument cleanup method call (`Close`, `Cancel`, `Free`, etc.).
+    pub(crate) fn arm_unit(
+        conn: &zbus::Connection,
+        destination: &'static str,
+        path: String,
+        interface: &'static str,
+        method: &'static str,
+    ) -> Self {
+        Self {
+            conn: conn.clone(),
+            destination,
+            interface,
+            method,
+            path: Some(path),
+            arg_str: None,
+        }
+    }
+
+    /// Arms a single-`&str`-argument cleanup method call (e.g. `CancelCheckAuthorization(id)`).
+    pub(crate) fn arm_str_arg(
+        conn: &zbus::Connection,
+        destination: &'static str,
+        path: String,
+        interface: &'static str,
+        method: &'static str,
+        arg: String,
+    ) -> Self {
+        Self {
+            conn: conn.clone(),
+            destination,
+            interface,
+            method,
+            path: Some(path),
+            arg_str: Some(arg),
+        }
+    }
+
+    pub(crate) fn update_path(&mut self, path: String) {
+        if self.path.is_some() {
+            self.path = Some(path);
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.path = None;
+        self.arg_str = None;
+    }
+
+    /// Explicitly awaits the cleanup call and disarms the guard (used on normal cancel paths).
+    pub(crate) async fn run_now(mut self) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        let arg = self.arg_str.take();
+        dispatch_drop_call(
+            &self.conn,
+            self.destination,
+            path.as_str(),
+            self.interface,
+            self.method,
+            arg.as_deref(),
+        )
+        .await;
+    }
+}
+
+impl Drop for DbusDropCallGuard {
+    fn drop(&mut self) {
+        let Some(path) = self.path.take() else {
+            return;
+        };
+        let arg = self.arg_str.take();
+        let conn = self.conn.clone();
+        let destination = self.destination;
+        let interface = self.interface;
+        let method = self.method;
+        self.conn
+            .executor()
+            .spawn(
+                async move {
+                    dispatch_drop_call(
+                        &conn,
+                        destination,
+                        path.as_str(),
+                        interface,
+                        method,
+                        arg.as_deref(),
+                    )
+                    .await;
+                },
+                "waywi-dbus-cleanup",
+            )
+            .detach();
+    }
+}
+
+async fn dispatch_drop_call(
+    conn: &zbus::Connection,
+    destination: &str,
+    path: &str,
+    interface: &str,
+    method: &str,
+    arg_str: Option<&str>,
+) {
+    let _ = match arg_str {
+        Some(arg) => {
+            conn.call_method(Some(destination), path, Some(interface), method, &(arg,))
+                .await
+        }
+        None => {
+            conn.call_method(Some(destination), path, Some(interface), method, &())
+                .await
+        }
+    };
+}
+
 /// Dedicated lightweight D-Bus signal listener thread using `zbus` + `futures_lite` (zero `tokio`).
 pub(crate) struct DbusSignalWorker(#[allow(dead_code)] DbusWorkerHandle);
 
