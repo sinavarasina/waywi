@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-13
 
 ### Breaking Changes
 - **Dedicated `DbusActionLane::Portal` & `DbusActionLane::System` + unified non-blocking D-Bus API (`dbus`)**:
