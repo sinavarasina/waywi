@@ -3332,20 +3332,21 @@ fn capabilities_subscribe_and_input_method_headless_flow() {
     #[cfg(feature = "input-method")]
     caps.set(Capability::InputMethod, true);
 
-    let mut rt =
-        HeadlessRuntime::<CapImApp>::new(caps.clone(), vec![OutputInfo::default()]).unwrap();
+    let mut rt = HeadlessRuntime::<CapImApp>::new(caps, vec![OutputInfo::default()]).unwrap();
     // Initial capabilities snapshot delivered on subscribe; step processes it.
     rt.step().unwrap();
     assert_eq!(rt.state().cap_updates, vec![(true, true)]);
 
-    // Setting identical capabilities is a no-op (no duplicate message).
-    rt.set_capabilities(caps.clone());
+    // Setting identical capabilities (cloned from the live runtime, where `GpuRenderer` has
+    // been reconciled to the active renderer backend) is a no-op (no duplicate message).
+    let mut live_caps = rt.capabilities().clone();
+    rt.set_capabilities(live_caps.clone());
     rt.step().unwrap();
     assert_eq!(rt.state().cap_updates, vec![(true, true)]);
 
     // Detaching keyboard emits an updated capability snapshot.
-    caps.set(Capability::KeyboardInput, false);
-    rt.set_capabilities(caps);
+    live_caps.set(Capability::KeyboardInput, false);
+    rt.set_capabilities(live_caps);
     rt.step().unwrap();
     assert_eq!(rt.state().cap_updates, vec![(true, true), (false, true)]);
 

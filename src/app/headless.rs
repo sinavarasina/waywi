@@ -104,6 +104,10 @@ pub struct HeadlessRuntime<A: Application> {
 
 impl<A: Application> HeadlessRuntime<A> {
     /// Boots `A` against a synthetic output list and explicit [`Capabilities`].
+    ///
+    /// Note that [`Capability::GpuRenderer`] is reconciled on startup to reflect whether the
+    /// active renderer actually initialized with GPU acceleration (which may fall back to
+    /// software on headless/CI hosts without a Vulkan/GLES adapter).
     pub fn new(capabilities: Capabilities, outputs: Vec<OutputInfo>) -> Result<Self> {
         Self::with_memory(
             capabilities,
@@ -865,6 +869,9 @@ impl<A: Application> HeadlessRuntime<A> {
 
     /// Replaces the synthetic runtime [`Capabilities`] and notifies active
     /// [`Capabilities::subscribe`] subscribers when the capability set changes.
+    ///
+    /// To toggle individual flags relative to the runtime's initialized state (including the
+    /// resolved [`Capability::GpuRenderer`] flag), clone [`Self::capabilities`] before mutating.
     pub fn set_capabilities(&mut self, capabilities: Capabilities) {
         if self.core.capabilities != capabilities {
             self.core.capabilities = capabilities.clone();
