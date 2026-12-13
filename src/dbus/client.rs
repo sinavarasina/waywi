@@ -315,13 +315,30 @@ impl Drop for DbusActionResultWorker {
 type BoxedDbusFuture = Pin<Box<dyn Future<Output = Result<DbusActionReply>> + Send + 'static>>;
 type BoxedDbusJob = Box<dyn FnOnce(zbus::Connection) -> BoxedDbusFuture + Send + 'static>;
 
+#[derive(Clone)]
+pub(crate) enum LaneDedupPolicy {
+    /// Idempotent trigger/query: skip when an identical key is already in-flight or queued.
+    SkipIfActive(String),
+    /// Latest-wins state setter: replace any queued job with the same key in-place and allow at
+    /// most one trailing queued job behind an in-flight call so the final value is never dropped.
+    ReplaceQueued(String),
+}
+
+impl LaneDedupPolicy {
+    fn key(&self) -> &str {
+        match self {
+            Self::SkipIfActive(k) | Self::ReplaceQueued(k) => k.as_str(),
+        }
+    }
+}
+
 /// Metadata describing a single queued D-Bus lane action.
 pub(crate) struct LaneActionSpec {
     pub(crate) lane: DbusActionLane,
     pub(crate) bus: DbusBus,
     pub(crate) operation: String,
     pub(crate) target: String,
-    pub(crate) dedup_key: Option<String>,
+    pub(crate) dedup: Option<LaneDedupPolicy>,
     pub(crate) timeout: Duration,
 }
 
@@ -337,13 +354,18 @@ impl LaneActionSpec {
             bus,
             operation: operation.into(),
             target: target.into(),
-            dedup_key: None,
+            dedup: None,
             timeout: DBUS_FAST_TIMEOUT,
         }
     }
 
     pub(crate) fn with_dedup(mut self, dedup_key: impl Into<String>) -> Self {
-        self.dedup_key = Some(dedup_key.into());
+        self.dedup = Some(LaneDedupPolicy::SkipIfActive(dedup_key.into()));
+        self
+    }
+
+    pub(crate) fn with_coalesce(mut self, coalesce_key: impl Into<String>) -> Self {
+        self.dedup = Some(LaneDedupPolicy::ReplaceQueued(coalesce_key.into()));
         self
     }
 
@@ -357,9 +379,15 @@ struct LaneJob {
     bus: DbusBus,
     operation: String,
     target: String,
-    dedup_key: Option<String>,
+    dedup: Option<LaneDedupPolicy>,
     timeout: Duration,
     job: BoxedDbusJob,
+}
+
+impl LaneJob {
+    fn dedup_key(&self) -> Option<&str> {
+        self.dedup.as_ref().map(LaneDedupPolicy::key)
+    }
 }
 
 struct LaneState {
@@ -416,14 +444,36 @@ impl LaneWorker {
         if st.stopped {
             return Err(WaywiError::Shutdown);
         }
-        if let Some(ref key) = spec.dedup_key
-            && (st.in_flight_key.as_deref() == Some(key.as_str())
-                || st
+        match &spec.dedup {
+            Some(LaneDedupPolicy::SkipIfActive(key)) => {
+                if st.in_flight_key.as_deref() == Some(key.as_str())
+                    || st
+                        .queue
+                        .iter()
+                        .any(|item| item.dedup_key() == Some(key.as_str()))
+                {
+                    return Ok(());
+                }
+            }
+            Some(LaneDedupPolicy::ReplaceQueued(key)) => {
+                if let Some(existing) = st
                     .queue
-                    .iter()
-                    .any(|item| item.dedup_key.as_deref() == Some(key.as_str())))
-        {
-            return Ok(());
+                    .iter_mut()
+                    .find(|item| item.dedup_key() == Some(key.as_str()))
+                {
+                    *existing = LaneJob {
+                        bus: spec.bus,
+                        operation: spec.operation,
+                        target: spec.target,
+                        dedup: spec.dedup,
+                        timeout: spec.timeout,
+                        job,
+                    };
+                    cvar.notify_one();
+                    return Ok(());
+                }
+            }
+            None => {}
         }
         if st.queue.len() >= LANE_CAPACITY {
             return Err(WaywiError::DbusError(format!(
@@ -458,7 +508,7 @@ impl LaneWorker {
             bus: spec.bus,
             operation: spec.operation,
             target: spec.target,
-            dedup_key: spec.dedup_key,
+            dedup: spec.dedup,
             timeout: spec.timeout,
             job,
         });
@@ -505,7 +555,7 @@ fn run_lane_thread(
             let Some(next) = st.queue.pop_front() else {
                 continue;
             };
-            st.in_flight_key = next.dedup_key.clone();
+            st.in_flight_key = next.dedup_key().map(str::to_owned);
             next
         };
 
@@ -1449,8 +1499,9 @@ impl DbusClient {
         })?;
         let op = format!("{iface}.Set({prop})");
         let target = path_owned.clone();
+        let coalesce = format!("prop:{bus:?}:{dest}:{path_owned}:{iface}:{prop}");
         self.submit_lane_action(
-            LaneActionSpec::fast(lane, bus, op, target),
+            LaneActionSpec::fast(lane, bus, op, target).with_coalesce(coalesce),
             move |conn| async move {
                 conn.call_method(
                     Some(dest.as_str()),
@@ -1940,5 +1991,67 @@ mod tests {
         // Invalid object path and empty struct rejected synchronously before enqueuing
         assert!(encode_dbus_args(&[DbusValue::ObjectPath("not/a/valid/path".to_owned())]).is_err());
         assert!(encode_dbus_args(&[DbusValue::Struct(Vec::new())]).is_err());
+    }
+
+    #[test]
+    fn lane_worker_coalesce_replaces_queued_latest_while_dedup_skips_active() {
+        let timer = Arc::new(SharedDbusTimer::new());
+        let outbox = Arc::new(DbusActionOutbox::default());
+        let worker = LaneWorker::new(DbusActionLane::Desktop, Arc::clone(&timer), outbox);
+        let sess: DbusSharedBus = Arc::new(Mutex::new(None));
+        let sys: DbusSharedBus = Arc::new(Mutex::new(None));
+
+        // Simulate an already-started worker with `k_slider` and `k_scan` currently in-flight.
+        {
+            let mut st = worker.state.0.lock().unwrap();
+            st.started = true;
+            st.in_flight_key = Some("k_slider".into());
+        }
+
+        // 1. Latest-wins `with_coalesce`: allows 1 trailing slot behind in-flight and overwrites
+        //    it in-place on subsequent submissions without growing queue length.
+        for target in ["10", "40", "95"] {
+            worker
+                .submit(
+                    LaneActionSpec::fast(
+                        DbusActionLane::Desktop,
+                        DbusBus::System,
+                        "SetBrightness",
+                        target,
+                    )
+                    .with_coalesce("k_slider"),
+                    &sess,
+                    &sys,
+                    Box::new(|_| Box::pin(async { Ok(DbusActionReply::Unit) })),
+                )
+                .unwrap();
+        }
+        {
+            let st = worker.state.0.lock().unwrap();
+            assert_eq!(st.queue.len(), 1);
+            assert_eq!(st.queue[0].target, "95");
+        }
+
+        // 2. Idempotent `with_dedup`: skips when matching key is in-flight or already queued.
+        {
+            let mut st = worker.state.0.lock().unwrap();
+            st.in_flight_key = Some("k_scan".into());
+        }
+        worker
+            .submit(
+                LaneActionSpec::fast(DbusActionLane::Desktop, DbusBus::System, "Scan", "scan_1")
+                    .with_dedup("k_scan"),
+                &sess,
+                &sys,
+                Box::new(|_| Box::pin(async { Ok(DbusActionReply::Unit) })),
+            )
+            .unwrap();
+        {
+            let st = worker.state.0.lock().unwrap();
+            assert_eq!(st.queue.len(), 1);
+            assert_eq!(st.queue[0].target, "95");
+        }
+
+        timer.shutdown();
     }
 }

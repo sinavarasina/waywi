@@ -82,7 +82,7 @@ impl UPowerClient<'_> {
     /// [`UPowerDevice::object_path`]). Executed asynchronously on [`DbusActionLane::System`].
     pub fn enable_charge_threshold(&self, device_path: &str, enabled: bool) -> Result<()> {
         let path = validate_object_path(device_path, "UPower device path")?;
-        let dedup = format!("upower:charge_threshold:{path}");
+        let coalesce = format!("upower:charge_threshold:{path}");
         self.0.submit_lane_action(
             LaneActionSpec::fast(
                 DbusActionLane::System,
@@ -90,7 +90,7 @@ impl UPowerClient<'_> {
                 "Device.EnableChargeThreshold",
                 path.clone(),
             )
-            .with_dedup(dedup),
+            .with_coalesce(coalesce),
             move |conn| async move {
                 conn.call_method(
                     Some(UPOWER_DEST),
@@ -128,7 +128,7 @@ impl UPowerClient<'_> {
                 "KbdBacklight.SetBrightness",
                 UPOWER_KBD_BACKLIGHT_PATH,
             )
-            .with_dedup("upower:kbd_backlight"),
+            .with_coalesce("upower:kbd_backlight"),
             move |conn| async move {
                 conn.call_method(
                     Some(UPOWER_DEST),

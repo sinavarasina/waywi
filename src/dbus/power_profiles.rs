@@ -125,7 +125,8 @@ impl PowerProfilesClient<'_> {
                 DbusBus::System,
                 "PowerProfiles.SetActiveProfile",
                 target,
-            ),
+            )
+            .with_coalesce("power_profiles:set_profile"),
             move |conn| async move {
                 let val_str = profile.as_str();
                 let mut last_err = None;

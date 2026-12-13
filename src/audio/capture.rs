@@ -410,6 +410,8 @@ impl AudioCaptureWorker {
                         pw_rx,
                         init_tx,
                     );
+                    let _ = &init_rx;
+                    #[cfg(any(feature = "pulseaudio", feature = "alsa"))]
                     if init_rx.try_recv() == Ok(true) || stop_cl.load(Ordering::Acquire) {
                         return;
                     }
@@ -428,6 +430,8 @@ impl AudioCaptureWorker {
                         wake_cl,
                         init_tx,
                     );
+                    let _ = &init_rx;
+                    #[cfg(feature = "alsa")]
                     if init_rx.try_recv() == Ok(true) || stop_cl.load(Ordering::Acquire) {
                         return;
                     }

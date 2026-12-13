@@ -97,6 +97,10 @@ impl<M: Clone + 'static> LoopRuntime<M> {
             let p = ping_tx.clone();
             core.system_samplers.set_wakeup(move || p.ping());
         }
+        {
+            let p = ping_tx.clone();
+            core.system.set_wakeup(move || p.ping());
+        }
         #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
         {
             let p = ping_tx.clone();

@@ -342,10 +342,16 @@ fn run_pulse_session(
     let mut pending_refresh_ops = 0usize;
     let mut refresh_queued = false;
     let mut records = PulseRecordState::default();
+    let mut deferred_msgs: std::collections::VecDeque<PulseWorkerMsg> =
+        std::collections::VecDeque::new();
 
     while !stop_flag.load(Ordering::Acquire) {
-        let Ok(msg) = rx.recv() else {
-            break;
+        let msg = match deferred_msgs.pop_front() {
+            Some(m) => m,
+            None => match rx.recv() {
+                Ok(m) => m,
+                Err(_) => break,
+            },
         };
 
         match msg {
@@ -497,7 +503,25 @@ fn run_pulse_session(
                 if !ready {
                     continue;
                 }
-                apply_pulse_command(&mut ml, &mut ctx, cmd, &mut records);
+                let mut batch = vec![cmd];
+                let mut saw_shutdown = false;
+                while let Ok(extra) = rx.try_recv() {
+                    match extra {
+                        PulseWorkerMsg::Cmd(AudioCommand::Shutdown) => {
+                            saw_shutdown = true;
+                            break;
+                        }
+                        PulseWorkerMsg::Cmd(c) => batch.push(c),
+                        other => deferred_msgs.push_back(other),
+                    }
+                }
+                if saw_shutdown {
+                    break;
+                }
+                super::backend::coalesce_audio_command_batch(&mut batch);
+                for c in batch {
+                    apply_pulse_command(&mut ml, &mut ctx, c, &mut records);
+                }
             }
         }
     }

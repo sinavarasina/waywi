@@ -147,7 +147,7 @@ impl LogindClient<'_> {
                 "Manager.SetRebootToBootLoaderEntry",
                 LOGIN1_MANAGER_PATH,
             )
-            .with_dedup("logind:SetRebootToBootLoaderEntry")
+            .with_coalesce("logind:SetRebootToBootLoaderEntry")
             .with_timeout(timeout),
             move |conn| async move {
                 call_manager_unit(
@@ -222,7 +222,7 @@ impl LogindClient<'_> {
                 "Manager.SetRebootToBootLoaderMenu",
                 LOGIN1_MANAGER_PATH,
             )
-            .with_dedup("logind:SetRebootToBootLoaderMenu")
+            .with_coalesce("logind:SetRebootToBootLoaderMenu")
             .with_timeout(timeout),
             move |conn| async move {
                 call_manager_unit(
@@ -280,7 +280,7 @@ impl LogindClient<'_> {
                 "Manager.SetRebootToFirmwareSetup",
                 LOGIN1_MANAGER_PATH,
             )
-            .with_dedup("logind:SetRebootToFirmwareSetup")
+            .with_coalesce("logind:SetRebootToFirmwareSetup")
             .with_timeout(timeout),
             move |conn| async move {
                 call_manager_unit(&conn, "SetRebootToFirmwareSetup", &(enabled,), interactive).await
@@ -313,7 +313,7 @@ impl LogindClient<'_> {
                 "Manager.SetRebootParameter",
                 LOGIN1_MANAGER_PATH,
             )
-            .with_dedup("logind:SetRebootParameter")
+            .with_coalesce("logind:SetRebootParameter")
             .with_timeout(timeout),
             move |conn| async move {
                 call_manager_unit(
@@ -405,13 +405,15 @@ impl LogindClient<'_> {
         let sub = subsystem.to_owned();
         let dev = name.to_owned();
         let target = format!("{sub}:{dev}");
+        let coalesce = format!("logind:brightness:{target}");
         self.0.submit_lane_action(
             LaneActionSpec::fast(
                 DbusActionLane::Desktop,
                 DbusBus::System,
                 "Session.SetBrightness",
                 target,
-            ),
+            )
+            .with_coalesce(coalesce),
             move |conn| async move {
                 let session_path = resolve_session_path(&conn, None)
                     .await

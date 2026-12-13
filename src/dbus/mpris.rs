@@ -313,13 +313,15 @@ impl MprisClient<'_> {
         let obj = OwnedObjectPath::try_from(track_id.to_owned()).map_err(|e| {
             WaywiError::DbusError(format!("invalid MPRIS track_id `{track_id}`: {e}"))
         })?;
+        let coalesce = format!("mpris:pos:{target}");
         self.0.submit_lane_action(
             LaneActionSpec::fast(
                 DbusActionLane::Mpris,
                 DbusBus::Session,
                 "Player.SetPosition",
                 target,
-            ),
+            )
+            .with_coalesce(coalesce),
             move |conn| async move {
                 conn.call_method(
                     Some(svc.as_str()),

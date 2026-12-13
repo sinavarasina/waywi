@@ -158,6 +158,26 @@ impl<T: Clone, M> PeriodicStream<T, M> {
         }
     }
 
+    fn deliver_push(&mut self, now: Instant, snap: T, out: &mut Vec<M>)
+    where
+        T: PartialEq,
+    {
+        if self.subs.is_empty() {
+            return;
+        }
+        if self.cached.as_ref() == Some(&snap) {
+            return;
+        }
+        self.last_sample_at = Some(now);
+        self.cached = Some(snap);
+        if let Some(ref cached) = self.cached {
+            for sub in &mut self.subs {
+                sub.last_sent = Some(now);
+                out.push(sub.map.call(cached.clone()));
+            }
+        }
+    }
+
     /// Computes UI timer deadlines ONLY for slower secondary subscribers (`interval > min_iv`)
     /// that can be serviced from the already-cached snapshot without waking the UI thread ahead
     /// of the background sampler worker's own wakeup ping.
@@ -345,10 +365,40 @@ impl SystemProviders {
     /// Stops idle workers and clears delta baselines to reclaim heap allocations.
     pub(crate) fn trim_memory(&mut self) {
         self.stop_idle_workers();
+        if !self.ddc_subscribed {
+            self.ddc_worker.clear_cache();
+        }
         self.cpu_sampler.reset();
         self.disk_sampler.reset();
         self.network_sampler.reset();
         self.gpu_sampler.reset();
+    }
+
+    /// Registers an event-loop wakeup callback (`calloop::ping`) invoked immediately when
+    /// `DdcWorker` or `PrivacyMonitor` background threads observe hardware state changes.
+    pub(crate) fn set_wakeup<F>(&self, wake: F)
+    where
+        F: Fn() + Send + Sync + Clone + 'static,
+    {
+        let w1 = wake.clone();
+        self.ddc_worker.set_wakeup(w1);
+        self.privacy_monitor.set_wakeup(wake);
+    }
+
+    /// Lock-free check indicating whether `DdcWorker` or `PrivacyMonitor` published an async
+    /// hardware update ready for immediate delivery.
+    #[inline]
+    pub(crate) fn has_async_updates(&self) -> bool {
+        (self.ddc_subscribed && self.ddc_worker.has_dirty())
+            || (self.privacy_monitor.is_subscribed() && self.privacy_monitor.has_dirty())
+    }
+
+    pub(crate) fn take_ddc_dirty_snapshot(&self) -> Option<Vec<hardware::DdcMonitorInfo>> {
+        self.ddc_worker.take_dirty_snapshot()
+    }
+
+    pub(crate) fn take_privacy_dirty(&self) -> bool {
+        self.privacy_monitor.take_dirty()
     }
 
     pub(crate) fn set_privacy_subscribed(&mut self, active: bool) {
@@ -559,11 +609,16 @@ impl<M> SystemSamplers<M> {
         // Always-inline O(1) zero-I/O streams:
         self.time
             .collect_due(now, || Some(time::now_snapshot()), &mut out);
-        self.privacy.collect_due(
-            now,
-            || Some(providers.sample_privacy_subscribed()),
-            &mut out,
-        );
+        if providers.take_privacy_dirty() {
+            let snap = providers.sample_privacy_subscribed();
+            self.privacy.deliver_push(now, snap, &mut out);
+        } else {
+            self.privacy.collect_due(
+                now,
+                || Some(providers.sample_privacy_subscribed()),
+                &mut out,
+            );
+        }
 
         if let Some(ref worker) = self.worker {
             let ready = worker.drain_ready().unwrap_or_default();
@@ -575,12 +630,31 @@ impl<M> SystemSamplers<M> {
             self.battery.deliver_sample(now, ready.battery, &mut out);
             self.sensors.deliver_sample(now, ready.sensors, &mut out);
             self.uptime.deliver_sample(now, ready.uptime, &mut out);
-            let brightness_snap = ready.backlights.map(|backlights| BrightnessSnapshot {
-                backlights,
-                external_monitors: providers.poll_ddc_external_monitors(),
-            });
-            self.brightness
-                .deliver_sample(now, brightness_snap, &mut out);
+            if let Some(backlights) = ready.backlights {
+                let brightness_snap = BrightnessSnapshot {
+                    backlights,
+                    external_monitors: providers.poll_ddc_external_monitors(),
+                };
+                self.brightness
+                    .deliver_sample(now, Some(brightness_snap), &mut out);
+            } else if let Some(external_monitors) = providers.take_ddc_dirty_snapshot() {
+                let backlights = self
+                    .brightness
+                    .cached
+                    .as_ref()
+                    .map(|c| c.backlights.clone())
+                    .unwrap_or_default();
+                self.brightness.deliver_push(
+                    now,
+                    BrightnessSnapshot {
+                        backlights,
+                        external_monitors,
+                    },
+                    &mut out,
+                );
+            } else {
+                self.brightness.deliver_sample(now, None, &mut out);
+            }
             return out;
         }
 

@@ -528,6 +528,9 @@ impl<M: Clone + 'static> CoreEngine<M> {
 
     #[must_use]
     pub(crate) fn next_core_deadline(&self, now: Instant) -> Option<Instant> {
+        if self.system.has_async_updates() {
+            return Some(now);
+        }
         let next_timer = self.timers.next_deadline();
         let next_sys = self.system_samplers.next_deadline(now);
         let next_anim = self.reconciler.next_animation_deadline();

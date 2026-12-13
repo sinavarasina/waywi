@@ -44,6 +44,59 @@ pub(crate) enum AudioCommand {
     Shutdown,
 }
 
+/// Coalesces consecutive slider/mutation commands targeting the same [`AudioTarget`] in place
+/// without reordering across structural commands (`Shutdown`, `SetDefaultDevice`, `MoveStream`,
+/// `SetPort`, `SetCardProfile`) or different targets.
+#[cfg_attr(not(any(feature = "pulseaudio", feature = "alsa")), allow(dead_code))]
+pub(crate) fn coalesce_audio_command_batch(cmds: &mut Vec<AudioCommand>) {
+    if cmds.len() < 2 {
+        return;
+    }
+    let mut out: Vec<AudioCommand> = Vec::with_capacity(cmds.len());
+    for cmd in cmds.drain(..) {
+        match (out.last_mut(), cmd) {
+            (
+                Some(AudioCommand::SetVolume(prev_t, prev_v)),
+                AudioCommand::SetVolume(next_t, next_v),
+            ) if *prev_t == next_t => {
+                *prev_v = next_v;
+            }
+            (
+                Some(slot @ AudioCommand::AdjustVolume(_, _)),
+                AudioCommand::SetVolume(next_t, next_v),
+            ) if matches!(*slot, AudioCommand::AdjustVolume(t, _) if t == next_t) => {
+                *slot = AudioCommand::SetVolume(next_t, next_v);
+            }
+            (
+                Some(AudioCommand::AdjustVolume(prev_t, prev_d)),
+                AudioCommand::AdjustVolume(next_t, next_d),
+            ) if *prev_t == next_t => {
+                *prev_d += next_d;
+            }
+            (
+                Some(AudioCommand::SetBalance(prev_t, prev_b)),
+                AudioCommand::SetBalance(next_t, next_b),
+            ) if *prev_t == next_t => {
+                *prev_b = next_b;
+            }
+            (
+                Some(AudioCommand::SetChannelVolumes(prev_t, prev_ch)),
+                AudioCommand::SetChannelVolumes(next_t, next_ch),
+            ) if *prev_t == next_t => {
+                *prev_ch = next_ch;
+            }
+            (
+                Some(AudioCommand::SetMute(prev_t, prev_m)),
+                AudioCommand::SetMute(next_t, next_m),
+            ) if *prev_t == next_t => {
+                *prev_m = next_m;
+            }
+            (_, next) => out.push(next),
+        }
+    }
+    *cmds = out;
+}
+
 /// Thread-safe state shared between [`super::AudioClient`] and the active backend worker.
 pub(crate) struct SharedAudioState {
     pub(crate) snapshot: Option<Arc<AudioSnapshot>>,
@@ -614,5 +667,44 @@ mod tests {
             card_id: 45,
             active_profile: Some("pro-audio".into()),
         }));
+    }
+
+    #[test]
+    fn coalesces_consecutive_audio_slider_commands_and_preserves_barriers() {
+        let mut batch = vec![
+            AudioCommand::AdjustVolume(AudioTarget::DefaultSink, 0.05),
+            AudioCommand::AdjustVolume(AudioTarget::DefaultSink, 0.05),
+            AudioCommand::SetVolume(AudioTarget::DefaultSink, 0.2),
+            AudioCommand::SetVolume(AudioTarget::DefaultSink, 0.5),
+            AudioCommand::SetVolume(AudioTarget::DefaultSink, 0.85),
+            AudioCommand::SetBalance(AudioTarget::DefaultSink, -0.3),
+            AudioCommand::SetBalance(AudioTarget::DefaultSink, 0.4),
+            AudioCommand::SetMute(AudioTarget::Sink(2), true),
+            AudioCommand::SetMute(AudioTarget::Sink(2), false),
+            AudioCommand::Shutdown,
+        ];
+        super::coalesce_audio_command_batch(&mut batch);
+        assert_eq!(batch.len(), 4);
+        assert!(
+            matches!(batch[0], AudioCommand::SetVolume(AudioTarget::DefaultSink, v) if (v - 0.85).abs() < 1e-6)
+        );
+        assert!(
+            matches!(batch[1], AudioCommand::SetBalance(AudioTarget::DefaultSink, b) if (b - 0.4).abs() < 1e-6)
+        );
+        assert!(matches!(
+            batch[2],
+            AudioCommand::SetMute(AudioTarget::Sink(2), false)
+        ));
+        assert!(matches!(batch[3], AudioCommand::Shutdown));
+
+        let mut rel = vec![
+            AudioCommand::AdjustVolume(AudioTarget::DefaultSink, 0.05),
+            AudioCommand::AdjustVolume(AudioTarget::DefaultSink, -0.02),
+        ];
+        super::coalesce_audio_command_batch(&mut rel);
+        assert_eq!(rel.len(), 1);
+        assert!(
+            matches!(rel[0], AudioCommand::AdjustVolume(AudioTarget::DefaultSink, d) if (d - 0.03).abs() < 1e-6)
+        );
     }
 }

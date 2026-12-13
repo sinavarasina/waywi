@@ -187,7 +187,12 @@ fn run_alsa_worker(
             drain_eventfd(&wake_fd);
             let _ = mixer.handle_events();
 
+            let mut pending_cmds = Vec::new();
             while let Ok(cmd) = cmd_rx.try_recv() {
+                pending_cmds.push(cmd);
+            }
+            super::backend::coalesce_audio_command_batch(&mut pending_cmds);
+            for cmd in pending_cmds {
                 match cmd {
                     AudioCommand::Shutdown => {
                         shutdown = true;
