@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::animation::MotionPreference;
 use crate::render::Color;
 
 /// Desktop color-scheme preference reported by `org.freedesktop.portal.Settings`
@@ -81,6 +82,39 @@ impl PortalAccentColor {
     }
 }
 
+/// Desktop reduced-motion preference reported by `org.freedesktop.portal.Settings`
+/// (`org.freedesktop.appearance` / `reduced-motion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PortalReducedMotion {
+    /// No preference — full animations enabled (`0`).
+    #[default]
+    NoPreference,
+    /// User prefers reduced motion (`1`).
+    Reduced,
+}
+
+impl PortalReducedMotion {
+    /// Decodes the XDG Portal `reduced-motion` integer (`0` = no preference, `1` = reduced).
+    #[inline]
+    #[must_use]
+    pub const fn from_portal_u32(raw: u32) -> Self {
+        match raw {
+            1 => Self::Reduced,
+            _ => Self::NoPreference,
+        }
+    }
+
+    /// Maps this portal preference directly to WayWi's [`MotionPreference`].
+    #[inline]
+    #[must_use]
+    pub const fn to_motion_preference(self) -> MotionPreference {
+        match self {
+            Self::NoPreference => MotionPreference::Full,
+            Self::Reduced => MotionPreference::Reduced,
+        }
+    }
+}
+
 /// Snapshot of desktop appearance preferences from `org.freedesktop.portal.Settings`
 /// (`org.freedesktop.appearance`).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -88,6 +122,142 @@ pub struct PortalSettingsSnapshot {
     pub color_scheme: PortalColorScheme,
     pub contrast: PortalContrast,
     pub accent_color: Option<PortalAccentColor>,
+    pub reduced_motion: PortalReducedMotion,
+}
+
+/// D-Bus source that delivered a [`LowMemoryEvent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LowMemorySource {
+    /// `org.freedesktop.portal.MemoryMonitor` on the session bus (sandbox-safe).
+    Portal,
+    /// `org.freedesktop.LowMemoryMonitor` on the system bus (host fallback).
+    System,
+}
+
+/// Coarse severity tier derived from a `LowMemoryWarning(level: u8)` signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LowMemorySeverity {
+    /// Mild memory pressure (`level < 100`, typically `50`): drop optional caches.
+    Low,
+    /// Moderate memory pressure (`100..255`, typically `100`): reclaim aggressive caches.
+    Medium,
+    /// Critical memory pressure (`level == 255`): reclaim everything possible immediately.
+    Critical,
+}
+
+/// Memory pressure notification emitted by [`Dbus::memory_monitor`](super::super::Dbus::memory_monitor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LowMemoryEvent {
+    /// Raw 0–255 pressure level from `LowMemoryWarning(y)`.
+    pub level: u8,
+    /// Whether the signal came from the session portal or system `low-memory-monitor`.
+    pub source: LowMemorySource,
+}
+
+impl LowMemoryEvent {
+    /// Classifies [`Self::level`] into standard `low-memory-monitor` severity tiers.
+    #[inline]
+    #[must_use]
+    pub const fn severity(self) -> LowMemorySeverity {
+        match self.level {
+            255 => LowMemorySeverity::Critical,
+            100..=254 => LowMemorySeverity::Medium,
+            _ => LowMemorySeverity::Low,
+        }
+    }
+}
+
+/// Target surface for `org.freedesktop.portal.Wallpaper` (`set-on` option).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum PortalWallpaperTarget {
+    #[default]
+    Background,
+    Lockscreen,
+    Both,
+}
+
+impl PortalWallpaperTarget {
+    #[inline]
+    #[must_use]
+    pub const fn as_portal_str(self) -> &'static str {
+        match self {
+            Self::Background => "background",
+            Self::Lockscreen => "lockscreen",
+            Self::Both => "both",
+        }
+    }
+}
+
+/// Options for [`PortalClient::set_wallpaper_uri`](super::PortalClient::set_wallpaper_uri) and
+/// [`PortalClient::set_wallpaper_file`](super::PortalClient::set_wallpaper_file).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalWallpaperOptions {
+    pub parent_window: String,
+    pub show_preview: bool,
+    pub set_on: PortalWallpaperTarget,
+}
+
+impl PortalWallpaperOptions {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn parent_window(mut self, window: impl Into<String>) -> Self {
+        self.parent_window = window.into();
+        self
+    }
+
+    #[must_use]
+    pub fn show_preview(mut self, show_preview: bool) -> Self {
+        self.show_preview = show_preview;
+        self
+    }
+
+    #[must_use]
+    pub fn set_on(mut self, set_on: PortalWallpaperTarget) -> Self {
+        self.set_on = set_on;
+        self
+    }
+}
+
+/// Options for [`PortalClient::get_user_information`](super::PortalClient::get_user_information).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalAccountOptions {
+    pub parent_window: String,
+    pub reason: Option<String>,
+}
+
+impl PortalAccountOptions {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn parent_window(mut self, window: impl Into<String>) -> Self {
+        self.parent_window = window.into();
+        self
+    }
+
+    #[must_use]
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+}
+
+/// User profile details returned inside [`PortalReply::UserInfo`] for
+/// `org.freedesktop.portal.Account.GetUserInformation`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalUserInfo {
+    /// Login/account ID (e.g. Unix username).
+    pub id: String,
+    /// Human-readable display / full name.
+    pub name: String,
+    /// Optional avatar image URI (e.g. `file:///...`).
+    pub image_uri: Option<String>,
 }
 
 /// Options for [`PortalClient::open_uri`](super::PortalClient::open_uri) /
@@ -582,6 +752,10 @@ pub enum PortalReply {
     Background(Option<PortalBackgroundResult>),
     /// Outcome of a `ScreenCast` handshake (`None` if cancelled).
     ScreenCast(Option<PortalScreenCastResult>),
+    /// Outcome of a `Wallpaper.SetWallpaperURI` / `SetWallpaperFile` request (`false` if cancelled).
+    Wallpaper(bool),
+    /// Outcome of an `Account.GetUserInformation` request (`None` if cancelled).
+    UserInfo(Option<PortalUserInfo>),
 }
 
 impl From<PortalReply> for super::super::client::DbusActionReply {

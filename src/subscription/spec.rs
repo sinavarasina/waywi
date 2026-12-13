@@ -23,11 +23,30 @@ pub(crate) struct AudioCaptureSpec<M> {
 #[derive(Clone)]
 pub(crate) struct DbusSignalSpec<M> {
     pub(crate) key: SubscriptionKey,
-    pub(crate) bus: crate::dbus::DbusBus,
-    pub(crate) interface: String,
-    pub(crate) member: String,
-    pub(crate) path: Option<String>,
+    pub(crate) filter: crate::dbus::DbusSignalFilter,
     pub(crate) map: FrameSharedFn<crate::dbus::DbusSignalEvent, M>,
+}
+
+/// Boxed payload for [`SubscriptionSpec::DbusWatchName`] so the enum stays compact.
+#[cfg(feature = "dbus")]
+#[derive(Clone)]
+pub(crate) struct DbusWatchNameSpec<M> {
+    pub(crate) key: SubscriptionKey,
+    pub(crate) bus: crate::dbus::DbusBus,
+    pub(crate) name: String,
+    pub(crate) map: FrameSharedFn<crate::dbus::DbusNameOwnerEvent, M>,
+}
+
+/// Boxed payload for [`SubscriptionSpec::DbusWatchProperties`] so the enum stays compact.
+#[cfg(feature = "dbus")]
+#[derive(Clone)]
+pub(crate) struct DbusWatchPropertiesSpec<M> {
+    pub(crate) key: SubscriptionKey,
+    pub(crate) bus: crate::dbus::DbusBus,
+    pub(crate) destination: String,
+    pub(crate) path: String,
+    pub(crate) interface: String,
+    pub(crate) map: FrameSharedFn<crate::dbus::DbusPropertiesEvent, M>,
 }
 
 /// Boxed payload for [`SubscriptionSpec::GlobalShortcuts`] so the enum stays compact.
@@ -188,6 +207,10 @@ pub(crate) enum SubscriptionSpec<M> {
     #[cfg(feature = "dbus")]
     DbusSignal(Box<DbusSignalSpec<M>>),
     #[cfg(feature = "dbus")]
+    DbusWatchName(Box<DbusWatchNameSpec<M>>),
+    #[cfg(feature = "dbus")]
+    DbusWatchProperties(Box<DbusWatchPropertiesSpec<M>>),
+    #[cfg(feature = "dbus")]
     DbusNotifications {
         capabilities: Option<crate::dbus::NotificationCapabilities>,
         map: FrameSharedFn<crate::dbus::NotificationEvent, M>,
@@ -203,6 +226,18 @@ pub(crate) enum SubscriptionSpec<M> {
     #[cfg(feature = "dbus")]
     DbusNetworkManager {
         map: FrameSharedFn<crate::dbus::NetworkManagerSnapshot, M>,
+    },
+    #[cfg(feature = "dbus")]
+    DbusIwd {
+        map: FrameSharedFn<crate::dbus::IwdSnapshot, M>,
+    },
+    #[cfg(feature = "dbus")]
+    DbusIwdAgent {
+        map: FrameSharedFn<crate::dbus::IwdAgentEvent, M>,
+    },
+    #[cfg(feature = "dbus")]
+    DbusNetworkd {
+        map: FrameSharedFn<crate::dbus::NetworkdSnapshot, M>,
     },
     #[cfg(feature = "dbus")]
     DbusUPower {
@@ -241,6 +276,10 @@ pub(crate) enum SubscriptionSpec<M> {
         map: FrameSharedFn<crate::dbus::PortalSettingsSnapshot, M>,
     },
     #[cfg(feature = "dbus")]
+    DbusMemoryMonitor {
+        map: FrameSharedFn<crate::dbus::LowMemoryEvent, M>,
+    },
+    #[cfg(feature = "dbus")]
     DbusMpris {
         map: FrameSharedFn<crate::dbus::MprisEvent, M>,
     },
@@ -270,6 +309,14 @@ pub(crate) enum SubscriptionSpec<M> {
     #[cfg(feature = "dbus")]
     DbusTimedate {
         map: FrameSharedFn<crate::dbus::TimedateSnapshot, M>,
+    },
+    #[cfg(feature = "dbus")]
+    DbusHostname {
+        map: FrameSharedFn<crate::dbus::HostnameSnapshot, M>,
+    },
+    #[cfg(feature = "dbus")]
+    DbusLocale {
+        map: FrameSharedFn<crate::dbus::LocaleSnapshot, M>,
     },
     #[cfg(feature = "dbus")]
     DbusAccounts {
@@ -409,20 +456,44 @@ impl<M: 'static> Subscription<M> {
                     }
                     #[cfg(feature = "dbus")]
                     SubscriptionSpec::DbusSignal(spec) => {
-                        let DbusSignalSpec {
-                            key,
-                            bus,
-                            interface,
-                            member,
-                            path,
-                            map,
-                        } = *spec;
+                        let DbusSignalSpec { key, filter, map } = *spec;
                         SubscriptionSpec::DbusSignal(Box::new(DbusSignalSpec {
                             key,
+                            filter,
+                            map: compose(mapper, map),
+                        }))
+                    }
+                    #[cfg(feature = "dbus")]
+                    SubscriptionSpec::DbusWatchName(spec) => {
+                        let DbusWatchNameSpec {
+                            key,
                             bus,
-                            interface,
-                            member,
+                            name,
+                            map,
+                        } = *spec;
+                        SubscriptionSpec::DbusWatchName(Box::new(DbusWatchNameSpec {
+                            key,
+                            bus,
+                            name,
+                            map: compose(mapper, map),
+                        }))
+                    }
+                    #[cfg(feature = "dbus")]
+                    SubscriptionSpec::DbusWatchProperties(spec) => {
+                        let DbusWatchPropertiesSpec {
+                            key,
+                            bus,
+                            destination,
                             path,
+                            interface,
+                            map,
+                        } = *spec;
+                        SubscriptionSpec::DbusWatchProperties(Box::new(DbusWatchPropertiesSpec {
+                            key,
+                            bus,
+                            destination,
+                            path,
+                            interface,
                             map: compose(mapper, map),
                         }))
                     }
@@ -503,6 +574,12 @@ impl<M: 'static> Subscription<M> {
             #[cfg(feature = "dbus")]
             DbusNetworkManager {},
             #[cfg(feature = "dbus")]
+            DbusIwd {},
+            #[cfg(feature = "dbus")]
+            DbusIwdAgent {},
+            #[cfg(feature = "dbus")]
+            DbusNetworkd {},
+            #[cfg(feature = "dbus")]
             DbusUPower {},
             #[cfg(feature = "dbus")]
             DbusUDisks {},
@@ -521,6 +598,8 @@ impl<M: 'static> Subscription<M> {
             #[cfg(feature = "dbus")]
             DbusPortalSettings {},
             #[cfg(feature = "dbus")]
+            DbusMemoryMonitor {},
+            #[cfg(feature = "dbus")]
             DbusMpris {},
             #[cfg(feature = "dbus")]
             DbusActionResults {},
@@ -534,6 +613,10 @@ impl<M: 'static> Subscription<M> {
             DbusSystemdUnits { bus },
             #[cfg(feature = "dbus")]
             DbusTimedate {},
+            #[cfg(feature = "dbus")]
+            DbusHostname {},
+            #[cfg(feature = "dbus")]
+            DbusLocale {},
             #[cfg(feature = "dbus")]
             DbusAccounts {},
             #[cfg(feature = "dbus")]

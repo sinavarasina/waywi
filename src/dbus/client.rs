@@ -15,13 +15,17 @@ use crate::subscription::{Subscription, SubscriptionSpec};
 
 use super::accounts::{AccountsClient, AccountsSnapshot};
 use super::bluetooth::{BluetoothClient, BluetoothSnapshot};
+use super::file_manager::{ApplicationClient, FileManagerClient};
 use super::fprint::FprintClient;
 use super::gamemode::{GameModeClient, GameModeSnapshot};
 use super::idle_privacy::{GeoClueClient, GeoClueSnapshot, ScreenSaverClient, ScreenSaverSnapshot};
 use super::logind::{LogindClient, LogindSnapshot};
 use super::modem::{ModemClient, ModemSnapshot};
 use super::mpris::{MprisClient, MprisSnapshot};
-use super::network_manager::{NetworkManagerClient, NetworkManagerSnapshot};
+use super::network::{
+    IwdClient, IwdSnapshot, NetworkManagerClient, NetworkManagerSnapshot, NetworkdClient,
+    NetworkdSnapshot,
+};
 use super::notifications::NotificationsClient;
 use super::polkit::{PolkitAuthResult, PolkitAuthoritySnapshot, PolkitClient};
 use super::portal::{PortalClient, PortalReply, PortalSettingsSnapshot};
@@ -33,8 +37,8 @@ use super::services::{
     KdeConnectSnapshot,
 };
 use super::systemd::{
-    HostnameClient, LocaleClient, SystemdClient, SystemdUnitsSnapshot, TimedateClient,
-    TimedateSnapshot,
+    HostnameClient, HostnameSnapshot, LocaleClient, LocaleSnapshot, SystemdClient,
+    SystemdUnitsSnapshot, TimedateClient, TimedateSnapshot,
 };
 use super::tray::{TrayClient, TrayEvent, TrayItemSnapshot, TrayMenuLayout};
 use super::types::{Dbus, DbusBus, DbusValue};
@@ -109,8 +113,10 @@ pub enum DbusActionLane {
     Portal,
     /// Dedicated lane for privileged, Polkit-gated, or long-running system-bus transactions
     /// (`Polkit`, `PackageKit`, `Avahi`, `UDisks2`, `systemd`/`timedate`/`hostname`/`locale`,
-    /// `Accounts`, `Colord`, `fwupd`, `logind` power transitions).
+    /// `systemd-networkd`, `Accounts`, `Colord`, `fwupd`, `logind` power transitions).
     System,
+    /// Dedicated lazy lane for standalone `net.connman.iwd` radio scans, connects, and SoftAP.
+    Iwd,
 }
 
 impl DbusActionLane {
@@ -123,6 +129,7 @@ impl DbusActionLane {
             Self::Desktop => 4,
             Self::Portal => 5,
             Self::System => 6,
+            Self::Iwd => 7,
         }
     }
 
@@ -135,6 +142,7 @@ impl DbusActionLane {
             Self::Desktop => "waywi-dbus-desktop-act",
             Self::Portal => "waywi-dbus-portal-act",
             Self::System => "waywi-dbus-system-act",
+            Self::Iwd => "waywi-dbus-iwd-act",
         }
     }
 }
@@ -777,7 +785,7 @@ fn run_with_timeout_or_stop(
 
 /// Pool of 7 bounded, per-domain D-Bus action lanes sharing a single timeout coordinator.
 pub(crate) struct DbusActionPool {
-    lanes: [LaneWorker; 7],
+    lanes: [LaneWorker; 8],
     timer: Arc<SharedDbusTimer>,
     outbox: Arc<DbusActionOutbox>,
     shared_session: DbusSharedBus,
@@ -825,6 +833,7 @@ impl DbusActionPool {
                     Arc::clone(&timer),
                     Arc::clone(&outbox),
                 ),
+                LaneWorker::new(DbusActionLane::Iwd, Arc::clone(&timer), Arc::clone(&outbox)),
             ],
             timer,
             outbox,
@@ -864,6 +873,8 @@ pub(crate) struct DbusSnapshotCache {
     pub(crate) mpris: RwLock<Option<Vec<MprisSnapshot>>>,
     pub(crate) bluetooth: RwLock<Option<BluetoothSnapshot>>,
     pub(crate) network_manager: RwLock<Option<NetworkManagerSnapshot>>,
+    pub(crate) iwd: RwLock<Option<IwdSnapshot>>,
+    pub(crate) networkd: RwLock<Option<NetworkdSnapshot>>,
     pub(crate) upower: RwLock<Option<UPowerSnapshot>>,
     pub(crate) udisks: RwLock<Option<UDisksSnapshot>>,
     pub(crate) power_profiles: RwLock<Option<PowerProfileSnapshot>>,
@@ -875,6 +886,8 @@ pub(crate) struct DbusSnapshotCache {
     pub(crate) systemd_user: RwLock<Option<SystemdUnitsSnapshot>>,
     pub(crate) systemd_system: RwLock<Option<SystemdUnitsSnapshot>>,
     pub(crate) timedate: RwLock<Option<TimedateSnapshot>>,
+    pub(crate) hostname: RwLock<Option<HostnameSnapshot>>,
+    pub(crate) locale: RwLock<Option<LocaleSnapshot>>,
     pub(crate) accounts: RwLock<Option<AccountsSnapshot>>,
     pub(crate) gamemode: RwLock<Option<GameModeSnapshot>>,
     pub(crate) fwupd: RwLock<Option<FwupdSnapshot>>,
@@ -895,6 +908,8 @@ impl DbusSnapshotCache {
         clear_slot(&self.mpris);
         clear_slot(&self.bluetooth);
         clear_slot(&self.network_manager);
+        clear_slot(&self.iwd);
+        clear_slot(&self.networkd);
         clear_slot(&self.upower);
         clear_slot(&self.udisks);
         clear_slot(&self.power_profiles);
@@ -906,6 +921,8 @@ impl DbusSnapshotCache {
         clear_slot(&self.systemd_user);
         clear_slot(&self.systemd_system);
         clear_slot(&self.timedate);
+        clear_slot(&self.hostname);
+        clear_slot(&self.locale);
         clear_slot(&self.accounts);
         clear_slot(&self.gamemode);
         clear_slot(&self.fwupd);
@@ -955,7 +972,8 @@ pub struct DbusClient {
     pub(crate) cache: Arc<DbusSnapshotCache>,
     pub(crate) notifications_state: Arc<super::notifications::NotificationServerState>,
     pub(crate) bluetooth_agent_pending: super::bluetooth::PendingAgentMap,
-    pub(crate) nm_secret_agent_pending: super::network_manager::PendingNmSecretMap,
+    pub(crate) nm_secret_agent_pending: super::network::PendingNmSecretMap,
+    pub(crate) iwd_agent_pending: super::network::PendingIwdAgentMap,
     pub(crate) polkit_agent_state: Arc<super::polkit::PolkitAgentSharedState>,
     cache_snapshots: bool,
     idle_disconnect: bool,
@@ -989,6 +1007,7 @@ impl DbusClient {
             notifications_state: Arc::new(super::notifications::NotificationServerState::default()),
             bluetooth_agent_pending: Arc::new(Mutex::new(HashMap::new())),
             nm_secret_agent_pending: Arc::new(Mutex::new(HashMap::new())),
+            iwd_agent_pending: Arc::new(Mutex::new(HashMap::new())),
             polkit_agent_state: Arc::new(super::polkit::PolkitAgentSharedState::default()),
             cache_snapshots,
             idle_disconnect,
@@ -1064,6 +1083,20 @@ impl DbusClient {
     #[must_use]
     pub fn nm(&self) -> NetworkManagerClient<'_> {
         NetworkManagerClient(self)
+    }
+
+    /// Returns the standalone `iwd` domain handle (`net.connman.iwd`).
+    #[inline]
+    #[must_use]
+    pub fn iwd(&self) -> IwdClient<'_> {
+        IwdClient(self)
+    }
+
+    /// Returns the `systemd-networkd` domain handle (`org.freedesktop.network1`).
+    #[inline]
+    #[must_use]
+    pub fn networkd(&self) -> NetworkdClient<'_> {
+        NetworkdClient(self)
     }
 
     /// Returns the BlueZ Bluetooth domain handle (`org.bluez`).
@@ -1246,6 +1279,20 @@ impl DbusClient {
     #[must_use]
     pub fn avahi(&self) -> AvahiClient<'_> {
         AvahiClient(self)
+    }
+
+    /// Returns the `org.freedesktop.FileManager1` domain handle.
+    #[inline]
+    #[must_use]
+    pub fn file_manager(&self) -> FileManagerClient<'_> {
+        FileManagerClient(self)
+    }
+
+    /// Returns the `org.freedesktop.Application` D-Bus activation domain handle.
+    #[inline]
+    #[must_use]
+    pub fn application(&self) -> ApplicationClient<'_> {
+        ApplicationClient(self)
     }
 
     // ---- Core raw D-Bus operations ----

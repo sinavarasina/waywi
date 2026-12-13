@@ -50,6 +50,11 @@ bitflags! {
         const PERSISTENCE     = 1 << 8;
         /// Server handles `sound-file` / `sound-name` hints (`"sound"`).
         const SOUND           = 1 << 9;
+        /// Server supports inline text replies and emits `NotificationReplied` (`"inline-reply"`).
+        ///
+        /// Opt-in (not part of [`Default`]) so daemons only advertise inline replies when their
+        /// UI actually provides a reply input.
+        const INLINE_REPLY    = 1 << 10;
     }
 }
 
@@ -93,6 +98,9 @@ impl NotificationCapabilities {
         }
         if self.contains(Self::SOUND) {
             out.push("sound");
+        }
+        if self.contains(Self::INLINE_REPLY) {
+            out.push("inline-reply");
         }
         out
     }
@@ -532,10 +540,55 @@ impl NotificationsClient<'_> {
         )
     }
 
+    /// Emits `org.freedesktop.Notifications.ActivationToken(id, activation_token)` from the active
+    /// server so Wayland applications can safely focus/raise their windows via `xdg_activation_v1`.
+    pub fn emit_activation_token(&self, id: u32, activation_token: &str) -> Result<()> {
+        if activation_token.trim().is_empty() {
+            return Err(WaywiError::DbusError(
+                "Notifications.ActivationToken called with empty token".into(),
+            ));
+        }
+        let conn = self.active_notifications_conn()?;
+        let token = activation_token.to_owned();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::Desktop,
+                DbusBus::Session,
+                "Notifications.ActivationToken",
+                id.to_string(),
+            ),
+            move |_| async move {
+                let iface = conn
+                    .object_server()
+                    .interface::<_, NotificationsIface>(NOTIFICATIONS_OBJECT_PATH)
+                    .await
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+                NotificationsIface::activation_token(iface.signal_emitter(), id, token.as_str())
+                    .await
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))
+            },
+        )
+    }
+
     /// Emits `org.freedesktop.Notifications.ActionInvoked(id, action_key)` from the active server.
     pub fn invoke_action(&self, id: u32, action_key: &str) -> Result<()> {
+        self.invoke_action_with_token(id, action_key, None)
+    }
+
+    /// Emits `ActivationToken(id, token)` (when `activation_token` is `Some` and non-empty)
+    /// immediately before `ActionInvoked(id, action_key)` in the same lane task so Wayland
+    /// wire ordering is guaranteed.
+    pub fn invoke_action_with_token(
+        &self,
+        id: u32,
+        action_key: &str,
+        activation_token: Option<&str>,
+    ) -> Result<()> {
         let conn = self.active_notifications_conn()?;
         let key = action_key.to_owned();
+        let token = activation_token
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_owned);
         self.0.submit_lane_action(
             LaneActionSpec::fast(
                 DbusActionLane::Desktop,
@@ -549,7 +602,37 @@ impl NotificationsClient<'_> {
                     .interface::<_, NotificationsIface>(NOTIFICATIONS_OBJECT_PATH)
                     .await
                     .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+                if let Some(tok) = token {
+                    NotificationsIface::activation_token(iface.signal_emitter(), id, tok.as_str())
+                        .await
+                        .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+                }
                 NotificationsIface::action_invoked(iface.signal_emitter(), id, key.as_str())
+                    .await
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))
+            },
+        )
+    }
+
+    /// Emits `org.freedesktop.Notifications.NotificationReplied(id, text)` from the active server
+    /// for daemons advertising [`NotificationCapabilities::INLINE_REPLY`].
+    pub fn reply(&self, id: u32, text: &str) -> Result<()> {
+        let conn = self.active_notifications_conn()?;
+        let body = text.to_owned();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::Desktop,
+                DbusBus::Session,
+                "Notifications.NotificationReplied",
+                id.to_string(),
+            ),
+            move |_| async move {
+                let iface = conn
+                    .object_server()
+                    .interface::<_, NotificationsIface>(NOTIFICATIONS_OBJECT_PATH)
+                    .await
+                    .map_err(|e| WaywiError::DbusError(e.to_string()))?;
+                NotificationsIface::notification_replied(iface.signal_emitter(), id, body.as_str())
                     .await
                     .map_err(|e| WaywiError::DbusError(e.to_string()))
             },
@@ -744,6 +827,20 @@ impl NotificationsIface {
         emitter: &SignalEmitter<'_>,
         id: u32,
         action_key: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn activation_token(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        activation_token: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    async fn notification_replied(
+        emitter: &SignalEmitter<'_>,
+        id: u32,
+        text: &str,
     ) -> zbus::Result<()>;
 }
 
@@ -993,6 +1090,26 @@ mod tests {
         assert_eq!(
             hints.get("transient"),
             Some(&zbus::zvariant::Value::from(true))
+        );
+    }
+
+    #[test]
+    fn inline_reply_capability_is_opt_in_and_activation_token_validates_non_empty() {
+        assert!(
+            !NotificationCapabilities::default()
+                .to_xdg_strings()
+                .contains(&"inline-reply")
+        );
+        let with_reply =
+            NotificationCapabilities::default() | NotificationCapabilities::INLINE_REPLY;
+        assert!(with_reply.to_xdg_strings().contains(&"inline-reply"));
+
+        let client = DbusClient::new();
+        assert!(
+            client
+                .notifications()
+                .emit_activation_token(1, "   ")
+                .is_err()
         );
     }
 }

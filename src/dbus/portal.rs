@@ -6,6 +6,7 @@
 //! imposing visual theme, storage, or media-consumption policies on applications.
 
 mod dialogs;
+mod memory_monitor;
 mod request;
 mod screencast;
 mod settings;
@@ -23,18 +24,24 @@ pub(super) const PORTAL_INHIBIT_IFACE: &str = "org.freedesktop.portal.Inhibit";
 pub(super) const PORTAL_TRASH_IFACE: &str = "org.freedesktop.portal.Trash";
 pub(super) const PORTAL_BACKGROUND_IFACE: &str = "org.freedesktop.portal.Background";
 pub(super) const PORTAL_SCREENCAST_IFACE: &str = "org.freedesktop.portal.ScreenCast";
+pub(super) const PORTAL_MEMORY_MONITOR_IFACE: &str = "org.freedesktop.portal.MemoryMonitor";
+pub(super) const PORTAL_WALLPAPER_IFACE: &str = "org.freedesktop.portal.Wallpaper";
+pub(super) const PORTAL_ACCOUNT_IFACE: &str = "org.freedesktop.portal.Account";
 pub(super) const PORTAL_REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 pub(super) const PORTAL_SESSION_IFACE: &str = "org.freedesktop.portal.Session";
 pub(super) const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
 
+pub(crate) use memory_monitor::MemoryMonitorWorker;
 pub(crate) use settings::spawn_portal_settings_worker;
 pub use types::{
-    PortalAccentColor, PortalBackgroundOptions, PortalBackgroundResult, PortalColorScheme,
-    PortalContrast, PortalFileChooserOptions, PortalFileFilter, PortalInhibitFlags,
-    PortalOpenUriOptions, PortalPersistMode, PortalReply, PortalRestoreToken,
+    LowMemoryEvent, LowMemorySeverity, LowMemorySource, PortalAccentColor, PortalAccountOptions,
+    PortalBackgroundOptions, PortalBackgroundResult, PortalColorScheme, PortalContrast,
+    PortalFileChooserOptions, PortalFileFilter, PortalInhibitFlags, PortalOpenUriOptions,
+    PortalPersistMode, PortalReducedMotion, PortalReply, PortalRestoreToken,
     PortalScreenCastCapabilities, PortalScreenCastCursorMode, PortalScreenCastOptions,
     PortalScreenCastResult, PortalScreenCastSourceType, PortalScreenCastStream,
-    PortalScreenshotOptions, PortalSettingsSnapshot,
+    PortalScreenshotOptions, PortalSettingsSnapshot, PortalUserInfo, PortalWallpaperOptions,
+    PortalWallpaperTarget,
 };
 
 /// Zero-cost domain handle for XDG Desktop Portal services (`Settings`, `OpenURI`, `Screenshot`,

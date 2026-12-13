@@ -15,13 +15,15 @@ use super::super::zvariant_helpers::{dict_bool, dict_str, dict_str_vec};
 use super::request::{call_portal_request, next_portal_token};
 use super::settings::value_as_accent_color;
 use super::types::{
-    PortalBackgroundOptions, PortalBackgroundResult, PortalFileChooserOptions, PortalInhibitFlags,
-    PortalOpenUriOptions, PortalReply, PortalScreenshotOptions,
+    PortalAccountOptions, PortalBackgroundOptions, PortalBackgroundResult,
+    PortalFileChooserOptions, PortalInhibitFlags, PortalOpenUriOptions, PortalReply,
+    PortalScreenshotOptions, PortalUserInfo, PortalWallpaperOptions,
 };
 use super::{
-    PORTAL_BACKGROUND_IFACE, PORTAL_DEST, PORTAL_FILE_CHOOSER_IFACE, PORTAL_INHIBIT_IFACE,
-    PORTAL_OPEN_URI_IFACE, PORTAL_PATH, PORTAL_REQUEST_IFACE, PORTAL_SCREENSHOT_IFACE,
-    PORTAL_SESSION_IFACE, PORTAL_TRASH_IFACE, PortalClient,
+    PORTAL_ACCOUNT_IFACE, PORTAL_BACKGROUND_IFACE, PORTAL_DEST, PORTAL_FILE_CHOOSER_IFACE,
+    PORTAL_INHIBIT_IFACE, PORTAL_OPEN_URI_IFACE, PORTAL_PATH, PORTAL_REQUEST_IFACE,
+    PORTAL_SCREENSHOT_IFACE, PORTAL_SESSION_IFACE, PORTAL_TRASH_IFACE, PORTAL_WALLPAPER_IFACE,
+    PortalClient,
 };
 
 impl PortalClient<'_> {
@@ -441,11 +443,145 @@ impl PortalClient<'_> {
             },
         )
     }
+
+    /// Requests the desktop environment to set the wallpaper from a URI via
+    /// `org.freedesktop.portal.Wallpaper.SetWallpaperURI` asynchronously on
+    /// [`DbusActionLane::Portal`].
+    ///
+    /// Subscribe to [`Dbus::action_results`](super::super::Dbus::action_results) to receive
+    /// [`PortalReply::Wallpaper`] (`true` when accepted, `false` when cancelled).
+    pub fn set_wallpaper_uri(&self, uri: &str, options: &PortalWallpaperOptions) -> Result<()> {
+        if uri.trim().is_empty() {
+            return Err(WaywiError::DbusError(
+                "portal SetWallpaperURI called with empty URI".into(),
+            ));
+        }
+        let uri_owned = uri.to_owned();
+        let opts = options.clone();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::Portal,
+                DbusBus::Session,
+                "portal.Wallpaper.SetWallpaperURI",
+                uri_owned.clone(),
+            )
+            .with_dedup("portal.Wallpaper")
+            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            move |conn| async move {
+                let confirmed = call_portal_request(
+                    &conn,
+                    PORTAL_WALLPAPER_IFACE,
+                    "SetWallpaperURI",
+                    |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        m.insert("show-preview", Value::from(opts.show_preview));
+                        m.insert("set-on", Value::from(opts.set_on.as_portal_str()));
+                        (opts.parent_window.as_str(), uri_owned.as_str(), m)
+                    },
+                )
+                .await?
+                .is_some();
+                Ok(PortalReply::Wallpaper(confirmed))
+            },
+        )
+    }
+
+    /// Requests the desktop environment to set the wallpaper from a local file path via
+    /// `org.freedesktop.portal.Wallpaper.SetWallpaperFile` asynchronously on
+    /// [`DbusActionLane::Portal`].
+    pub fn set_wallpaper_file(&self, path: &Path, options: &PortalWallpaperOptions) -> Result<()> {
+        let path_owned = path.to_path_buf();
+        let target = path_owned.display().to_string();
+        let opts = options.clone();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::Portal,
+                DbusBus::Session,
+                "portal.Wallpaper.SetWallpaperFile",
+                target,
+            )
+            .with_dedup("portal.Wallpaper")
+            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            move |conn| async move {
+                let file = File::open(&path_owned).map_err(|e| {
+                    WaywiError::DbusError(format!(
+                        "SetWallpaperFile cannot open `{}`: {e}",
+                        path_owned.display()
+                    ))
+                })?;
+                let confirmed = call_portal_request(
+                    &conn,
+                    PORTAL_WALLPAPER_IFACE,
+                    "SetWallpaperFile",
+                    |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        m.insert("show-preview", Value::from(opts.show_preview));
+                        m.insert("set-on", Value::from(opts.set_on.as_portal_str()));
+                        (opts.parent_window.as_str(), Fd::from(&file), m)
+                    },
+                )
+                .await?
+                .is_some();
+                drop(file);
+                Ok(PortalReply::Wallpaper(confirmed))
+            },
+        )
+    }
+
+    /// Queries sandbox-safe user profile details (`id`, `name`, `image`) via
+    /// `org.freedesktop.portal.Account.GetUserInformation` asynchronously on
+    /// [`DbusActionLane::Portal`].
+    ///
+    /// Subscribe to [`Dbus::action_results`](super::super::Dbus::action_results) to receive
+    /// [`PortalReply::UserInfo`] (`None` if cancelled).
+    pub fn get_user_information(&self, options: &PortalAccountOptions) -> Result<()> {
+        let opts = options.clone();
+        let target = opts.parent_window.clone();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::Portal,
+                DbusBus::Session,
+                "portal.Account.GetUserInformation",
+                target,
+            )
+            .with_dedup("portal.Account.GetUserInformation")
+            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            move |conn| async move {
+                let Some(results) = call_portal_request(
+                    &conn,
+                    PORTAL_ACCOUNT_IFACE,
+                    "GetUserInformation",
+                    |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        if let Some(ref reason) = opts.reason {
+                            m.insert("reason", Value::from(reason.as_str()));
+                        }
+                        (opts.parent_window.as_str(), m)
+                    },
+                )
+                .await?
+                else {
+                    return Ok(PortalReply::UserInfo(None));
+                };
+                Ok(PortalReply::UserInfo(Some(PortalUserInfo {
+                    id: dict_str(&results, "id").unwrap_or_default(),
+                    name: dict_str(&results, "name").unwrap_or_default(),
+                    image_uri: dict_str(&results, "image").filter(|s| !s.is_empty()),
+                })))
+            },
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::types::{PortalFileChooserOptions, PortalFileFilter};
+    use super::super::types::{
+        PortalAccountOptions, PortalFileChooserOptions, PortalFileFilter, PortalWallpaperOptions,
+        PortalWallpaperTarget,
+    };
 
     #[test]
     fn filter_and_file_chooser_builders_populate_fields() {
@@ -458,5 +594,30 @@ mod tests {
             .filter(filter);
         assert!(chooser.multiple);
         assert_eq!(chooser.filters.len(), 1);
+    }
+
+    #[test]
+    fn wallpaper_and_account_option_builders_match_portal_spec() {
+        let wp = PortalWallpaperOptions::new()
+            .parent_window("wayland:abc")
+            .show_preview(true)
+            .set_on(PortalWallpaperTarget::Both);
+        assert_eq!(wp.parent_window, "wayland:abc");
+        assert!(wp.show_preview);
+        assert_eq!(wp.set_on.as_portal_str(), "both");
+        assert_eq!(
+            PortalWallpaperTarget::Background.as_portal_str(),
+            "background"
+        );
+        assert_eq!(
+            PortalWallpaperTarget::Lockscreen.as_portal_str(),
+            "lockscreen"
+        );
+
+        let acct = PortalAccountOptions::new()
+            .parent_window("wayland:def")
+            .reason("Display profile in panel");
+        assert_eq!(acct.parent_window, "wayland:def");
+        assert_eq!(acct.reason.as_deref(), Some("Display profile in panel"));
     }
 }

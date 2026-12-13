@@ -204,9 +204,20 @@ struct AudioCaptureWorkerEntry {
 }
 
 #[cfg(feature = "dbus")]
-pub(crate) type DbusSignalKey = (crate::dbus::DbusBus, String, String, Option<String>);
+pub(crate) type DbusSignalKey = crate::dbus::DbusSignalFilter;
 #[cfg(feature = "dbus")]
 type DbusSignalWorkerEntry = (crate::dbus::DbusSignalWorker, calloop::RegistrationToken);
+#[cfg(feature = "dbus")]
+pub(crate) type DbusNameWatchKey = (crate::dbus::DbusBus, String);
+#[cfg(feature = "dbus")]
+type DbusNameWatchWorkerEntry = (crate::dbus::DbusNameWatchWorker, calloop::RegistrationToken);
+#[cfg(feature = "dbus")]
+pub(crate) type DbusPropertiesWatchKey = (crate::dbus::DbusBus, String, String, String);
+#[cfg(feature = "dbus")]
+type DbusPropertiesWatchWorkerEntry = (
+    crate::dbus::DbusPropertiesWatchWorker,
+    calloop::RegistrationToken,
+);
 #[cfg(feature = "global-shortcuts")]
 type GlobalShortcutSub<M> = (
     SubscriptionKey,
@@ -250,6 +261,12 @@ pub(crate) struct LoopInbox<M> {
     pub(crate) sway_events: VecDeque<crate::compositor::sway::SwayEvent>,
     #[cfg(feature = "dbus")]
     pub(crate) dbus_signal_events: VecDeque<(DbusSignalKey, crate::dbus::DbusSignalEvent)>,
+    #[cfg(feature = "dbus")]
+    pub(crate) dbus_watch_name_events:
+        VecDeque<(DbusNameWatchKey, crate::dbus::DbusNameOwnerEvent)>,
+    #[cfg(feature = "dbus")]
+    pub(crate) dbus_watch_properties_events:
+        VecDeque<(DbusPropertiesWatchKey, crate::dbus::DbusPropertiesEvent)>,
     #[cfg(feature = "global-shortcuts")]
     pub(crate) global_shortcut_events:
         VecDeque<(SubscriptionKey, crate::dbus::GlobalShortcutEvent)>,
@@ -272,6 +289,10 @@ impl<M> Default for LoopInbox<M> {
             sway_events: VecDeque::new(),
             #[cfg(feature = "dbus")]
             dbus_signal_events: VecDeque::new(),
+            #[cfg(feature = "dbus")]
+            dbus_watch_name_events: VecDeque::new(),
+            #[cfg(feature = "dbus")]
+            dbus_watch_properties_events: VecDeque::new(),
             #[cfg(feature = "global-shortcuts")]
             global_shortcut_events: VecDeque::new(),
             #[cfg(feature = "control-ipc")]
@@ -357,6 +378,20 @@ pub(crate) struct SubscriptionManager<M> {
     #[cfg(feature = "dbus")]
     dbus_signal_workers: HashMap<DbusSignalKey, DbusSignalWorkerEntry>,
     #[cfg(feature = "dbus")]
+    pub(crate) dbus_watch_name_subs: Vec<(
+        DbusNameWatchKey,
+        FrameSharedFn<crate::dbus::DbusNameOwnerEvent, M>,
+    )>,
+    #[cfg(feature = "dbus")]
+    dbus_watch_name_workers: HashMap<DbusNameWatchKey, DbusNameWatchWorkerEntry>,
+    #[cfg(feature = "dbus")]
+    pub(crate) dbus_watch_properties_subs: Vec<(
+        DbusPropertiesWatchKey,
+        FrameSharedFn<crate::dbus::DbusPropertiesEvent, M>,
+    )>,
+    #[cfg(feature = "dbus")]
+    dbus_watch_properties_workers: HashMap<DbusPropertiesWatchKey, DbusPropertiesWatchWorkerEntry>,
+    #[cfg(feature = "dbus")]
     pub(crate) dbus_notifications:
         BroadcastSlot<crate::dbus::NotificationEvent, crate::dbus::NotificationServerWorker, M>,
     #[cfg(feature = "dbus")]
@@ -394,6 +429,9 @@ pub(crate) struct SubscriptionManager<M> {
     pub(crate) dbus_portal_settings:
         BroadcastSlot<crate::dbus::PortalSettingsSnapshot, crate::dbus::ServiceWatchWorker, M>,
     #[cfg(feature = "dbus")]
+    pub(crate) dbus_memory_monitor:
+        BroadcastSlot<crate::dbus::LowMemoryEvent, crate::dbus::MemoryMonitorWorker, M>,
+    #[cfg(feature = "dbus")]
     pub(crate) dbus_mpris: BroadcastSlot<crate::dbus::MprisEvent, crate::dbus::MprisWorker, M>,
     #[cfg(feature = "dbus")]
     pub(crate) dbus_action_results:
@@ -401,6 +439,14 @@ pub(crate) struct SubscriptionManager<M> {
     #[cfg(feature = "dbus")]
     pub(crate) dbus_nm_secret_agent:
         BroadcastSlot<crate::dbus::NmSecretAgentEvent, crate::dbus::NmSecretAgentWorker, M>,
+    #[cfg(feature = "dbus")]
+    pub(crate) dbus_iwd: BroadcastSlot<crate::dbus::IwdSnapshot, crate::dbus::IwdWorker, M>,
+    #[cfg(feature = "dbus")]
+    pub(crate) dbus_iwd_agent:
+        BroadcastSlot<crate::dbus::IwdAgentEvent, crate::dbus::IwdAgentWorker, M>,
+    #[cfg(feature = "dbus")]
+    pub(crate) dbus_networkd:
+        BroadcastSlot<crate::dbus::NetworkdSnapshot, crate::dbus::ServiceWatchWorker, M>,
     #[cfg(feature = "dbus")]
     pub(crate) dbus_sensors:
         BroadcastSlot<crate::dbus::SensorProxySnapshot, crate::dbus::SensorsWorker, M>,
@@ -426,6 +472,12 @@ pub(crate) struct SubscriptionManager<M> {
     #[cfg(feature = "dbus")]
     pub(crate) dbus_timedate:
         BroadcastSlot<crate::dbus::TimedateSnapshot, crate::dbus::ServiceWatchWorker, M>,
+    #[cfg(feature = "dbus")]
+    pub(crate) dbus_hostname:
+        BroadcastSlot<crate::dbus::HostnameSnapshot, crate::dbus::ServiceWatchWorker, M>,
+    #[cfg(feature = "dbus")]
+    pub(crate) dbus_locale:
+        BroadcastSlot<crate::dbus::LocaleSnapshot, crate::dbus::ServiceWatchWorker, M>,
     #[cfg(feature = "dbus")]
     pub(crate) dbus_accounts:
         BroadcastSlot<crate::dbus::AccountsSnapshot, crate::dbus::ServiceWatchWorker, M>,
@@ -512,6 +564,14 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             #[cfg(feature = "dbus")]
             dbus_signal_workers: HashMap::new(),
             #[cfg(feature = "dbus")]
+            dbus_watch_name_subs: Vec::new(),
+            #[cfg(feature = "dbus")]
+            dbus_watch_name_workers: HashMap::new(),
+            #[cfg(feature = "dbus")]
+            dbus_watch_properties_subs: Vec::new(),
+            #[cfg(feature = "dbus")]
+            dbus_watch_properties_workers: HashMap::new(),
+            #[cfg(feature = "dbus")]
             dbus_notifications: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
             dbus_tray: BroadcastSlot::new(),
@@ -538,11 +598,19 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             #[cfg(feature = "dbus")]
             dbus_portal_settings: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
+            dbus_memory_monitor: BroadcastSlot::new(),
+            #[cfg(feature = "dbus")]
             dbus_mpris: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
             dbus_action_results: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
             dbus_nm_secret_agent: BroadcastSlot::new(),
+            #[cfg(feature = "dbus")]
+            dbus_iwd: BroadcastSlot::new(),
+            #[cfg(feature = "dbus")]
+            dbus_iwd_agent: BroadcastSlot::new(),
+            #[cfg(feature = "dbus")]
+            dbus_networkd: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
             dbus_sensors: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
@@ -559,6 +627,10 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             dbus_systemd_system: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
             dbus_timedate: BroadcastSlot::new(),
+            #[cfg(feature = "dbus")]
+            dbus_hostname: BroadcastSlot::new(),
+            #[cfg(feature = "dbus")]
+            dbus_locale: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
             dbus_accounts: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
@@ -643,6 +715,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         #[cfg(feature = "dbus")]
         {
             self.dbus_signal_subs.clear();
+            self.dbus_watch_name_subs.clear();
+            self.dbus_watch_properties_subs.clear();
             self.dbus_notifications.clear_subs();
             self.dbus_tray.clear_subs();
             self.dbus_power_profiles.clear_subs();
@@ -656,9 +730,13 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             self.dbus_screensaver.clear_subs();
             self.dbus_geoclue.clear_subs();
             self.dbus_portal_settings.clear_subs();
+            self.dbus_memory_monitor.clear_subs();
             self.dbus_mpris.clear_subs();
             self.dbus_action_results.clear_subs();
             self.dbus_nm_secret_agent.clear_subs();
+            self.dbus_iwd.clear_subs();
+            self.dbus_iwd_agent.clear_subs();
+            self.dbus_networkd.clear_subs();
             self.dbus_sensors.clear_subs();
             self.dbus_polkit_agent.clear_subs();
             self.polkit_agent_desired_options = None;
@@ -666,6 +744,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             self.dbus_systemd_user.clear_subs();
             self.dbus_systemd_system.clear_subs();
             self.dbus_timedate.clear_subs();
+            self.dbus_hostname.clear_subs();
+            self.dbus_locale.clear_subs();
             self.dbus_accounts.clear_subs();
             self.dbus_fprint_verify.clear_subs();
             self.dbus_fprint_username = None;
@@ -766,12 +846,22 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 }
                 #[cfg(feature = "dbus")]
                 SubscriptionSpec::DbusSignal(spec) => {
-                    self.dbus_signal_subs.push((
+                    self.dbus_signal_subs
+                        .push((spec.filter.clone(), spec.map.clone()));
+                }
+                #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusWatchName(spec) => {
+                    self.dbus_watch_name_subs
+                        .push(((spec.bus, spec.name.clone()), spec.map.clone()));
+                }
+                #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusWatchProperties(spec) => {
+                    self.dbus_watch_properties_subs.push((
                         (
                             spec.bus,
-                            spec.interface.clone(),
-                            spec.member.clone(),
+                            spec.destination.clone(),
                             spec.path.clone(),
+                            spec.interface.clone(),
                         ),
                         spec.map.clone(),
                     ));
@@ -832,6 +922,10 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     self.dbus_portal_settings.subs.push(map.clone());
                 }
                 #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusMemoryMonitor { map } => {
+                    self.dbus_memory_monitor.subs.push(map.clone());
+                }
+                #[cfg(feature = "dbus")]
                 SubscriptionSpec::DbusMpris { map } => {
                     self.dbus_mpris.subs.push(map.clone());
                 }
@@ -842,6 +936,18 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 #[cfg(feature = "dbus")]
                 SubscriptionSpec::DbusNmSecretAgent { map } => {
                     self.dbus_nm_secret_agent.subs.push(map.clone());
+                }
+                #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusIwd { map } => {
+                    self.dbus_iwd.subs.push(map.clone());
+                }
+                #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusIwdAgent { map } => {
+                    self.dbus_iwd_agent.subs.push(map.clone());
+                }
+                #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusNetworkd { map } => {
+                    self.dbus_networkd.subs.push(map.clone());
                 }
                 #[cfg(feature = "dbus")]
                 SubscriptionSpec::DbusSensors { map } => {
@@ -866,6 +972,14 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 #[cfg(feature = "dbus")]
                 SubscriptionSpec::DbusTimedate { map } => {
                     self.dbus_timedate.subs.push(map.clone());
+                }
+                #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusHostname { map } => {
+                    self.dbus_hostname.subs.push(map.clone());
+                }
+                #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusLocale { map } => {
+                    self.dbus_locale.subs.push(map.clone());
                 }
                 #[cfg(feature = "dbus")]
                 SubscriptionSpec::DbusAccounts { map } => {
@@ -1202,7 +1316,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 if let std::collections::hash_map::Entry::Vacant(entry) =
                     self.dbus_signal_workers.entry(key)
                 {
-                    let (bus, interface, member, path) = entry.key().clone();
+                    let filter = entry.key().clone();
+                    let bus = filter.bus;
                     let (tx, rx) = calloop_channel::channel();
                     let inbox_cl = Rc::clone(inbox);
                     let k_for_cb = entry.key().clone();
@@ -1215,10 +1330,97 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                         }
                     }) {
                         let worker = crate::dbus::DbusSignalWorker::spawn(
+                            filter,
+                            tx,
+                            dbus_client.shared_bus(bus),
+                        );
+                        entry.insert((worker, token));
+                    }
+                }
+            }
+        }
+
+        if !self.dbus_watch_name_subs.is_empty() || !self.dbus_watch_name_workers.is_empty() {
+            let desired: HashSet<_> = self
+                .dbus_watch_name_subs
+                .iter()
+                .map(|(k, _)| k.clone())
+                .collect();
+            let existing: Vec<_> = self.dbus_watch_name_workers.keys().cloned().collect();
+            for key in existing {
+                if !desired.contains(&key)
+                    && let Some((worker, token)) = self.dbus_watch_name_workers.remove(&key)
+                {
+                    drop(worker);
+                    loop_handle.remove(token);
+                }
+            }
+            for key in desired {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.dbus_watch_name_workers.entry(key)
+                {
+                    let (bus, name) = entry.key().clone();
+                    let (tx, rx) = calloop_channel::channel();
+                    let inbox_cl = Rc::clone(inbox);
+                    let k_for_cb = entry.key().clone();
+                    if let Ok(token) = loop_handle.insert_source(rx, move |evt, _, _| {
+                        if let calloop_channel::Event::Msg(ev) = evt {
+                            inbox_cl
+                                .borrow_mut()
+                                .dbus_watch_name_events
+                                .push_back((k_for_cb.clone(), ev));
+                        }
+                    }) {
+                        let worker = crate::dbus::DbusNameWatchWorker::spawn(
                             bus,
-                            interface,
-                            member,
+                            name,
+                            tx,
+                            dbus_client.shared_bus(bus),
+                        );
+                        entry.insert((worker, token));
+                    }
+                }
+            }
+        }
+
+        if !self.dbus_watch_properties_subs.is_empty()
+            || !self.dbus_watch_properties_workers.is_empty()
+        {
+            let desired: HashSet<_> = self
+                .dbus_watch_properties_subs
+                .iter()
+                .map(|(k, _)| k.clone())
+                .collect();
+            let existing: Vec<_> = self.dbus_watch_properties_workers.keys().cloned().collect();
+            for key in existing {
+                if !desired.contains(&key)
+                    && let Some((worker, token)) = self.dbus_watch_properties_workers.remove(&key)
+                {
+                    drop(worker);
+                    loop_handle.remove(token);
+                }
+            }
+            for key in desired {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.dbus_watch_properties_workers.entry(key)
+                {
+                    let (bus, destination, path, interface) = entry.key().clone();
+                    let (tx, rx) = calloop_channel::channel();
+                    let inbox_cl = Rc::clone(inbox);
+                    let k_for_cb = entry.key().clone();
+                    if let Ok(token) = loop_handle.insert_source(rx, move |evt, _, _| {
+                        if let calloop_channel::Event::Msg(ev) = evt {
+                            inbox_cl
+                                .borrow_mut()
+                                .dbus_watch_properties_events
+                                .push_back((k_for_cb.clone(), ev));
+                        }
+                    }) {
+                        let worker = crate::dbus::DbusPropertiesWatchWorker::spawn(
+                            bus,
+                            destination,
                             path,
+                            interface,
                             tx,
                             dbus_client.shared_bus(bus),
                         );
@@ -1362,6 +1564,11 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             portal_settings,
             crate::dbus::spawn_portal_settings_worker
         );
+        self.dbus_memory_monitor.sync_worker_lazy(
+            loop_handle,
+            || |_: &_| {},
+            |tx| crate::dbus::MemoryMonitorWorker::spawn(tx, sess_bus.clone(), sys_bus.clone()),
+        );
         if self.dbus_mpris.sync_shared_worker_lazy(
             loop_handle,
             &sess_bus,
@@ -1400,6 +1607,24 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     std::sync::Arc::clone(&dbus_client.nm_secret_agent_pending),
                 )
             },
+        );
+        sync_cached_shared!(self.dbus_iwd, sys_bus, iwd, crate::dbus::IwdWorker::spawn);
+        self.dbus_iwd_agent.sync_worker_lazy(
+            loop_handle,
+            || |_| {},
+            |tx| {
+                crate::dbus::IwdAgentWorker::spawn(
+                    tx,
+                    std::sync::Arc::clone(&dbus_client.iwd_agent_pending),
+                    sys_bus.clone(),
+                )
+            },
+        );
+        sync_cached_shared!(
+            self.dbus_networkd,
+            sys_bus,
+            networkd,
+            crate::dbus::spawn_networkd_worker
         );
         sync_cached_shared!(
             self.dbus_sensors,
@@ -1448,6 +1673,18 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             sys_bus,
             timedate,
             crate::dbus::spawn_timedate_worker
+        );
+        sync_cached_shared!(
+            self.dbus_hostname,
+            sys_bus,
+            hostname,
+            crate::dbus::spawn_hostname_worker
+        );
+        sync_cached_shared!(
+            self.dbus_locale,
+            sys_bus,
+            locale,
+            crate::dbus::spawn_locale_worker
         );
         sync_cached_shared!(
             self.dbus_accounts,
@@ -1596,6 +1833,14 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 drop(worker);
                 loop_handle.remove(token);
             }
+            for (_, (worker, token)) in self.dbus_watch_name_workers.drain() {
+                drop(worker);
+                loop_handle.remove(token);
+            }
+            for (_, (worker, token)) in self.dbus_watch_properties_workers.drain() {
+                drop(worker);
+                loop_handle.remove(token);
+            }
             self.dbus_notifications.cleanup(loop_handle);
             self.dbus_tray.cleanup(loop_handle);
             self.dbus_power_profiles.cleanup(loop_handle);
@@ -1609,9 +1854,13 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             self.dbus_screensaver.cleanup(loop_handle);
             self.dbus_geoclue.cleanup(loop_handle);
             self.dbus_portal_settings.cleanup(loop_handle);
+            self.dbus_memory_monitor.cleanup(loop_handle);
             self.dbus_mpris.cleanup(loop_handle);
             self.dbus_action_results.cleanup(loop_handle);
             self.dbus_nm_secret_agent.cleanup(loop_handle);
+            self.dbus_iwd.cleanup(loop_handle);
+            self.dbus_iwd_agent.cleanup(loop_handle);
+            self.dbus_networkd.cleanup(loop_handle);
             self.dbus_sensors.cleanup(loop_handle);
             self.dbus_polkit_agent.cleanup(loop_handle);
             self.polkit_agent_active_options = None;
@@ -1619,6 +1868,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             self.dbus_systemd_user.cleanup(loop_handle);
             self.dbus_systemd_system.cleanup(loop_handle);
             self.dbus_timedate.cleanup(loop_handle);
+            self.dbus_hostname.cleanup(loop_handle);
+            self.dbus_locale.cleanup(loop_handle);
             self.dbus_accounts.cleanup(loop_handle);
             self.dbus_fprint_verify.cleanup(loop_handle);
             self.dbus_fprint_active_username = None;

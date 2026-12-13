@@ -98,6 +98,8 @@ pub struct DesktopEntry {
     pub icon: Option<String>,
     pub categories: Vec<String>,
     pub keywords: Vec<String>,
+    /// MIME types declared in `MimeType=` per the freedesktop Desktop Entry Specification.
+    pub mime_types: Vec<String>,
     pub terminal: bool,
     pub no_display: bool,
     pub hidden: bool,
@@ -783,6 +785,7 @@ fn parse_desktop_entry_with_locale(
         icon: fields.get("Icon").filter(|v| !v.is_empty()).cloned(),
         categories: parse_list("Categories"),
         keywords: parse_list("Keywords"),
+        mime_types: parse_list("MimeType"),
         terminal: parse_bool("Terminal"),
         no_display: parse_bool("NoDisplay"),
         hidden: parse_bool("Hidden"),

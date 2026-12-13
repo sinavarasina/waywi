@@ -1,9 +1,14 @@
+use std::collections::HashMap;
 use std::thread::JoinHandle;
+
+use zbus::zvariant::OwnedValue;
 
 pub(crate) use crate::sync::{AsyncReplySlot, AsyncStopSignal};
 
-use super::client::{DbusSharedBus, connect_shared_bus, decode_message_body};
-use super::types::{DbusBus, DbusSignalEvent};
+use super::client::{DbusSharedBus, connect_shared_bus, decode_message_body, owned_value_to_dbus};
+use super::types::{
+    DbusBus, DbusNameOwnerEvent, DbusPropertiesEvent, DbusSignalEvent, DbusSignalFilter, DbusValue,
+};
 
 /// Reusable RAII thread handle for background D-Bus workers.
 ///
@@ -172,42 +177,51 @@ async fn dispatch_drop_call(
     };
 }
 
+/// Builds a server-side `zbus::MatchRule` from a [`DbusSignalFilter`].
+pub(crate) fn build_signal_match_rule(filter: &DbusSignalFilter) -> Option<zbus::MatchRule<'_>> {
+    let mut rule = zbus::MatchRule::builder().msg_type(zbus::message::Type::Signal);
+    if let Some(ref sender) = filter.sender {
+        rule = rule.sender(sender.as_str()).ok()?;
+    }
+    if let Some(ref iface) = filter.interface {
+        rule = rule.interface(iface.as_str()).ok()?;
+    }
+    if let Some(ref member) = filter.member {
+        rule = rule.member(member.as_str()).ok()?;
+    }
+    if let Some(ref path) = filter.path {
+        rule = rule.path(path.as_str()).ok()?;
+    }
+    if let Some(ref ns) = filter.path_namespace {
+        rule = rule.path_namespace(ns.as_str()).ok()?;
+    }
+    if let Some(ref arg0) = filter.arg0 {
+        rule = rule.arg(0, arg0.as_str()).ok()?;
+    }
+    Some(rule.build())
+}
+
 /// Dedicated lightweight D-Bus signal listener thread using `zbus` + `futures_lite` (zero `tokio`).
 pub(crate) struct DbusSignalWorker(#[allow(dead_code)] DbusWorkerHandle);
 
 impl DbusSignalWorker {
     pub(crate) fn spawn(
-        bus: DbusBus,
-        interface: String,
-        member: String,
-        path: Option<String>,
+        filter: DbusSignalFilter,
         sender: calloop::channel::Sender<DbusSignalEvent>,
         shared: DbusSharedBus,
     ) -> Self {
         Self(DbusWorkerHandle::spawn(
             "waywi-dbus-signal",
             move |stop_sig| {
-                let Ok(conn) = connect_shared_bus(bus, &shared) else {
+                let Ok(conn) = connect_shared_bus(filter.bus, &shared) else {
                     return;
                 };
                 futures_lite::future::block_on(async move {
-                    let Ok(rule) = zbus::MatchRule::builder()
-                        .msg_type(zbus::message::Type::Signal)
-                        .interface(interface.as_str())
-                        .and_then(|b| b.member(member.as_str()))
-                    else {
+                    let Some(rule) = build_signal_match_rule(&filter) else {
                         return;
                     };
-                    let rule = if let Some(ref p) = path {
-                        let Ok(r2) = rule.path(p.as_str()) else {
-                            return;
-                        };
-                        r2
-                    } else {
-                        rule
-                    };
                     let Ok(mut stream) =
-                        zbus::MessageStream::for_match_rule(rule.build(), &conn, Some(64)).await
+                        zbus::MessageStream::for_match_rule(rule, &conn, Some(64)).await
                     else {
                         return;
                     };
@@ -229,17 +243,256 @@ impl DbusSignalWorker {
                                 let ev = DbusSignalEvent {
                                     sender: header.sender().map(|s| s.to_string()),
                                     path: header.path().map(|p| p.to_string()),
-                                    interface: header
-                                        .interface()
-                                        .map_or_else(|| interface.clone(), |i| i.to_string()),
-                                    member: header
-                                        .member()
-                                        .map_or_else(|| member.clone(), |m| m.to_string()),
+                                    interface: header.interface().map_or_else(
+                                        || filter.interface.clone().unwrap_or_default(),
+                                        |i| i.to_string(),
+                                    ),
+                                    member: header.member().map_or_else(
+                                        || filter.member.clone().unwrap_or_default(),
+                                        |m| m.to_string(),
+                                    ),
                                     args: decode_message_body(&msg),
                                 };
                                 let _ = sender.send(ev);
                             }
                             Some(Err(_)) | None => break,
+                        }
+                    }
+                });
+            },
+        ))
+    }
+}
+
+/// Watches `org.freedesktop.DBus.NameOwnerChanged` for a single well-known name.
+pub(crate) struct DbusNameWatchWorker(#[allow(dead_code)] DbusWorkerHandle);
+
+impl DbusNameWatchWorker {
+    pub(crate) fn spawn(
+        bus: DbusBus,
+        name: String,
+        sender: calloop::channel::Sender<DbusNameOwnerEvent>,
+        shared: DbusSharedBus,
+    ) -> Self {
+        Self(DbusWorkerHandle::spawn(
+            "waywi-dbus-name-watch",
+            move |stop_sig| {
+                let Ok(conn) = connect_shared_bus(bus, &shared) else {
+                    return;
+                };
+                futures_lite::future::block_on(async move {
+                    let Ok(rule) = zbus::MatchRule::builder()
+                        .msg_type(zbus::message::Type::Signal)
+                        .sender("org.freedesktop.DBus")
+                        .and_then(|b| b.interface("org.freedesktop.DBus"))
+                        .and_then(|b| b.member("NameOwnerChanged"))
+                        .and_then(|b| b.arg(0, name.as_str()))
+                    else {
+                        return;
+                    };
+                    let Ok(mut stream) =
+                        zbus::MessageStream::for_match_rule(rule.build(), &conn, Some(32)).await
+                    else {
+                        return;
+                    };
+
+                    let initial_owner = conn
+                        .call_method(
+                            Some("org.freedesktop.DBus"),
+                            "/org/freedesktop/DBus",
+                            Some("org.freedesktop.DBus"),
+                            "GetNameOwner",
+                            &(name.as_str(),),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|reply| reply.body().deserialize::<String>().ok())
+                        .filter(|s| !s.is_empty());
+                    let _ = sender.send(DbusNameOwnerEvent {
+                        name: name.clone(),
+                        old_owner: None,
+                        new_owner: initial_owner,
+                    });
+
+                    use futures_lite::StreamExt;
+                    while !stop_sig.is_stopped() {
+                        let next_msg =
+                            futures_lite::future::or(async { Some(stream.next().await) }, async {
+                                stop_sig.wait_stopped().await;
+                                None
+                            })
+                            .await;
+                        let Some(item) = next_msg else {
+                            break;
+                        };
+                        match item {
+                            Some(Ok(msg)) => {
+                                if let Ok((sig_name, old_owner, new_owner)) =
+                                    msg.body().deserialize::<(String, String, String)>()
+                                {
+                                    let _ = sender.send(DbusNameOwnerEvent {
+                                        name: sig_name,
+                                        old_owner: (!old_owner.is_empty()).then_some(old_owner),
+                                        new_owner: (!new_owner.is_empty()).then_some(new_owner),
+                                    });
+                                }
+                            }
+                            Some(Err(_)) | None => break,
+                        }
+                    }
+                });
+            },
+        ))
+    }
+}
+
+fn merge_properties_delta(
+    changed_acc: &mut HashMap<String, DbusValue>,
+    invalidated_acc: &mut Vec<String>,
+    changed: HashMap<String, OwnedValue>,
+    invalidated: Vec<String>,
+) {
+    for (k, v) in changed {
+        invalidated_acc.retain(|inv| inv != &k);
+        changed_acc.insert(k, owned_value_to_dbus(&v));
+    }
+    for inv in invalidated {
+        changed_acc.remove(&inv);
+        if !invalidated_acc.iter().any(|existing| existing == &inv) {
+            invalidated_acc.push(inv);
+        }
+    }
+}
+
+/// Watches `org.freedesktop.DBus.Properties.PropertiesChanged` for `(destination, path, interface)`.
+pub(crate) struct DbusPropertiesWatchWorker(#[allow(dead_code)] DbusWorkerHandle);
+
+impl DbusPropertiesWatchWorker {
+    pub(crate) fn spawn(
+        bus: DbusBus,
+        destination: String,
+        path: String,
+        interface: String,
+        sender: calloop::channel::Sender<DbusPropertiesEvent>,
+        shared: DbusSharedBus,
+    ) -> Self {
+        Self(DbusWorkerHandle::spawn(
+            "waywi-dbus-prop-watch",
+            move |stop_sig| {
+                let Ok(conn) = connect_shared_bus(bus, &shared) else {
+                    return;
+                };
+                futures_lite::future::block_on(async move {
+                    let Ok(rule) = zbus::MatchRule::builder()
+                        .msg_type(zbus::message::Type::Signal)
+                        .sender(destination.as_str())
+                        .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+                        .and_then(|b| b.member("PropertiesChanged"))
+                        .and_then(|b| b.path(path.as_str()))
+                        .and_then(|b| b.arg(0, interface.as_str()))
+                    else {
+                        return;
+                    };
+                    let Ok(mut stream) =
+                        zbus::MessageStream::for_match_rule(rule.build(), &conn, Some(64)).await
+                    else {
+                        return;
+                    };
+
+                    if let Ok(reply) = conn
+                        .call_method(
+                            Some(destination.as_str()),
+                            path.as_str(),
+                            Some("org.freedesktop.DBus.Properties"),
+                            "GetAll",
+                            &(interface.as_str(),),
+                        )
+                        .await
+                        && let Ok(props) = reply.body().deserialize::<HashMap<String, OwnedValue>>()
+                    {
+                        let changed = props
+                            .into_iter()
+                            .map(|(k, v)| (k, owned_value_to_dbus(&v)))
+                            .collect();
+                        let _ = sender.send(DbusPropertiesEvent {
+                            destination: destination.clone(),
+                            path: path.clone(),
+                            interface: interface.clone(),
+                            changed,
+                            invalidated: Vec::new(),
+                        });
+                    }
+
+                    use futures_lite::StreamExt;
+                    while !stop_sig.is_stopped() {
+                        let next_msg =
+                            futures_lite::future::or(async { Some(stream.next().await) }, async {
+                                stop_sig.wait_stopped().await;
+                                None
+                            })
+                            .await;
+                        let Some(item) = next_msg else {
+                            break;
+                        };
+                        let Some(Ok(first_msg)) = item else {
+                            break;
+                        };
+
+                        let mut changed_acc = HashMap::new();
+                        let mut invalidated_acc = Vec::new();
+                        if let Ok((iface, changed, invalidated)) =
+                            first_msg
+                                .body()
+                                .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+                            && iface == interface
+                        {
+                            merge_properties_delta(
+                                &mut changed_acc,
+                                &mut invalidated_acc,
+                                changed,
+                                invalidated,
+                            );
+                        }
+
+                        // Coalesce immediately-ready burst updates without dropping property deltas.
+                        let mut stream_closed = false;
+                        while let Some(ready) = futures_lite::future::poll_once(stream.next()).await
+                        {
+                            match ready {
+                                Some(Ok(msg)) => {
+                                    if let Ok((iface, changed, invalidated)) = msg.body().deserialize::<(
+                                        String,
+                                        HashMap<String, OwnedValue>,
+                                        Vec<String>,
+                                    )>()
+                                        && iface == interface
+                                    {
+                                        merge_properties_delta(
+                                            &mut changed_acc,
+                                            &mut invalidated_acc,
+                                            changed,
+                                            invalidated,
+                                        );
+                                    }
+                                }
+                                Some(Err(_)) | None => {
+                                    stream_closed = true;
+                                    break;
+                                }
+                            }
+                        }
+
+                        if !changed_acc.is_empty() || !invalidated_acc.is_empty() {
+                            let _ = sender.send(DbusPropertiesEvent {
+                                destination: destination.clone(),
+                                path: path.clone(),
+                                interface: interface.clone(),
+                                changed: changed_acc,
+                                invalidated: invalidated_acc,
+                            });
+                        }
+                        if stream_closed {
+                            break;
                         }
                     }
                 });
@@ -394,4 +647,80 @@ where
     .await;
 
     results.into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_server_side_match_rule_from_signal_filter() {
+        let filter = DbusSignalFilter::new(DbusBus::Session)
+            .sender("org.freedesktop.portal.Desktop")
+            .interface("org.freedesktop.portal.Settings")
+            .member("SettingChanged")
+            .path("/org/freedesktop/portal/desktop")
+            .arg0("org.freedesktop.appearance");
+        let rule = build_signal_match_rule(&filter).expect("valid match rule");
+        let rendered = rule.to_string();
+        assert!(rendered.contains("type='signal'"));
+        assert!(rendered.contains("sender='org.freedesktop.portal.Desktop'"));
+        assert!(rendered.contains("interface='org.freedesktop.portal.Settings'"));
+        assert!(rendered.contains("member='SettingChanged'"));
+        assert!(rendered.contains("path='/org/freedesktop/portal/desktop'"));
+        assert!(rendered.contains("arg0='org.freedesktop.appearance'"));
+
+        let bad_path = DbusSignalFilter::new(DbusBus::System).path("not-a-valid-path");
+        assert!(build_signal_match_rule(&bad_path).is_none());
+    }
+
+    #[test]
+    fn merges_property_deltas_and_invalidations_deterministically() {
+        let mut changed = HashMap::new();
+        let mut invalidated = Vec::new();
+
+        let mut d1 = HashMap::new();
+        d1.insert("Volume".to_owned(), OwnedValue::from(0.5f64));
+        d1.insert("Muted".to_owned(), OwnedValue::from(false));
+        merge_properties_delta(&mut changed, &mut invalidated, d1, vec!["Track".to_owned()]);
+        assert_eq!(changed.get("Volume"), Some(&DbusValue::F64(0.5)));
+        assert_eq!(invalidated, vec!["Track".to_owned()]);
+
+        let mut d2 = HashMap::new();
+        d2.insert("Volume".to_owned(), OwnedValue::from(0.8f64));
+        d2.insert(
+            "Track".to_owned(),
+            OwnedValue::try_from(zbus::zvariant::Value::from("abc")).unwrap(),
+        );
+        merge_properties_delta(&mut changed, &mut invalidated, d2, vec!["Muted".to_owned()]);
+        assert_eq!(changed.get("Volume"), Some(&DbusValue::F64(0.8)));
+        assert_eq!(
+            changed.get("Track"),
+            Some(&DbusValue::String("abc".to_owned()))
+        );
+        assert!(!changed.contains_key("Muted"));
+        assert_eq!(invalidated, vec!["Muted".to_owned()]);
+    }
+
+    #[test]
+    fn name_owner_event_presence_handles_empty_and_active_owners() {
+        let absent = DbusNameOwnerEvent {
+            name: "org.example.Svc".to_owned(),
+            old_owner: Some(":1.4".to_owned()),
+            new_owner: None,
+        };
+        assert!(!absent.is_present());
+        let empty = DbusNameOwnerEvent {
+            name: "org.example.Svc".to_owned(),
+            old_owner: None,
+            new_owner: Some(String::new()),
+        };
+        assert!(!empty.is_present());
+        let present = DbusNameOwnerEvent {
+            name: "org.example.Svc".to_owned(),
+            old_owner: None,
+            new_owner: Some(":1.9".to_owned()),
+        };
+        assert!(present.is_present());
+    }
 }

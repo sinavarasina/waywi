@@ -47,6 +47,10 @@ pub(crate) fn collect_sources<M: Clone + 'static>(
         sway_events,
         #[cfg(feature = "dbus")]
         dbus_signal_events,
+        #[cfg(feature = "dbus")]
+        dbus_watch_name_events,
+        #[cfg(feature = "dbus")]
+        dbus_watch_properties_events,
         #[cfg(feature = "global-shortcuts")]
         global_shortcut_events,
         #[cfg(feature = "control-ipc")]
@@ -129,19 +133,17 @@ pub(crate) fn collect_sources<M: Clone + 'static>(
 
     #[cfg(feature = "dbus")]
     {
-        for (filter_key, ev) in dbus_signal_events.drain(..) {
-            let mut last_match: Option<usize> = None;
-            for (i, (sub_k, _)) in rt.sub_mgr.dbus_signal_subs.iter().enumerate() {
-                if *sub_k == filter_key
-                    && let Some(prev_i) = last_match.replace(i)
-                {
-                    messages.push_back(rt.sub_mgr.dbus_signal_subs[prev_i].1.call(ev.clone()));
-                }
-            }
-            if let Some(idx) = last_match {
-                messages.push_back(rt.sub_mgr.dbus_signal_subs[idx].1.call(ev));
-            }
-        }
+        fanout_keyed_events(dbus_signal_events, &rt.sub_mgr.dbus_signal_subs, messages);
+        fanout_keyed_events(
+            dbus_watch_name_events,
+            &rt.sub_mgr.dbus_watch_name_subs,
+            messages,
+        );
+        fanout_keyed_events(
+            dbus_watch_properties_events,
+            &rt.sub_mgr.dbus_watch_properties_subs,
+            messages,
+        );
 
         rt.sub_mgr.dbus_notifications.drain_into(messages);
         rt.sub_mgr.dbus_tray.drain_into(messages);
@@ -156,15 +158,21 @@ pub(crate) fn collect_sources<M: Clone + 'static>(
         rt.sub_mgr.dbus_screensaver.drain_into(messages);
         rt.sub_mgr.dbus_geoclue.drain_into(messages);
         rt.sub_mgr.dbus_portal_settings.drain_into(messages);
+        rt.sub_mgr.dbus_memory_monitor.drain_into(messages);
         rt.sub_mgr.dbus_mpris.drain_into(messages);
         rt.sub_mgr.dbus_action_results.drain_into(messages);
         rt.sub_mgr.dbus_nm_secret_agent.drain_into(messages);
+        rt.sub_mgr.dbus_iwd.drain_into(messages);
+        rt.sub_mgr.dbus_iwd_agent.drain_into(messages);
+        rt.sub_mgr.dbus_networkd.drain_into(messages);
         rt.sub_mgr.dbus_sensors.drain_into(messages);
         rt.sub_mgr.dbus_polkit_agent.drain_into(messages);
         rt.sub_mgr.dbus_polkit_authority.drain_into(messages);
         rt.sub_mgr.dbus_systemd_user.drain_into(messages);
         rt.sub_mgr.dbus_systemd_system.drain_into(messages);
         rt.sub_mgr.dbus_timedate.drain_into(messages);
+        rt.sub_mgr.dbus_hostname.drain_into(messages);
+        rt.sub_mgr.dbus_locale.drain_into(messages);
         rt.sub_mgr.dbus_accounts.drain_into(messages);
         rt.sub_mgr.dbus_fprint_verify.drain_into(messages);
         rt.sub_mgr.dbus_gamemode.drain_into(messages);
@@ -222,6 +230,27 @@ pub(crate) fn collect_sources<M: Clone + 'static>(
             .drain_and_dispatch(&rt.core.reconciler.surfaces, messages)
         {
             rt.a11y_dirty = true;
+        }
+    }
+}
+
+#[cfg(feature = "dbus")]
+fn fanout_keyed_events<K: PartialEq, E: Clone, M>(
+    events: &mut std::collections::VecDeque<(K, E)>,
+    subs: &[(K, crate::arena::FrameSharedFn<E, M>)],
+    messages: &mut std::collections::VecDeque<M>,
+) {
+    for (event_key, ev) in events.drain(..) {
+        let mut last_match: Option<usize> = None;
+        for (i, (sub_k, _)) in subs.iter().enumerate() {
+            if *sub_k == event_key
+                && let Some(prev_i) = last_match.replace(i)
+            {
+                messages.push_back(subs[prev_i].1.call(ev.clone()));
+            }
+        }
+        if let Some(idx) = last_match {
+            messages.push_back(subs[idx].1.call(ev));
         }
     }
 }

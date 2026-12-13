@@ -145,6 +145,26 @@ impl Dbus {
             },
         }
     }
+
+    /// Subscribes to `org.freedesktop.hostname1` hostname and hardware metadata changes on the
+    /// system bus.
+    pub fn hostname<M: 'static>(map: impl Fn(HostnameSnapshot) -> M + 'static) -> Subscription<M> {
+        Subscription {
+            spec: SubscriptionSpec::DbusHostname {
+                map: FrameSharedFn::new(map),
+            },
+        }
+    }
+
+    /// Subscribes to `org.freedesktop.locale1` locale and keyboard mapping changes on the system
+    /// bus.
+    pub fn locale<M: 'static>(map: impl Fn(LocaleSnapshot) -> M + 'static) -> Subscription<M> {
+        Subscription {
+            spec: SubscriptionSpec::DbusLocale {
+                map: FrameSharedFn::new(map),
+            },
+        }
+    }
 }
 
 /// Zero-cost domain handle for `org.freedesktop.systemd1.Manager`.
@@ -498,6 +518,13 @@ impl TimedateClient<'_> {
 pub struct HostnameClient<'a>(pub(super) &'a DbusClient);
 
 impl HostnameClient<'_> {
+    /// Returns the latest cached [`HostnameSnapshot`] from an active [`Dbus::hostname`]
+    /// subscription without issuing any D-Bus calls.
+    #[must_use]
+    pub fn cached_snapshot(&self) -> Option<HostnameSnapshot> {
+        self.0.cache.hostname.read().ok().and_then(|g| g.clone())
+    }
+
     pub fn snapshot_blocking(&self) -> Result<HostnameSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
         self.0.block_on_fast("hostname1.Snapshot", async move {
@@ -568,6 +595,13 @@ impl HostnameClient<'_> {
 pub struct LocaleClient<'a>(pub(super) &'a DbusClient);
 
 impl LocaleClient<'_> {
+    /// Returns the latest cached [`LocaleSnapshot`] from an active [`Dbus::locale`]
+    /// subscription without issuing any D-Bus calls.
+    #[must_use]
+    pub fn cached_snapshot(&self) -> Option<LocaleSnapshot> {
+        self.0.cache.locale.read().ok().and_then(|g| g.clone())
+    }
+
     pub fn snapshot_blocking(&self) -> Result<LocaleSnapshot> {
         let conn = self.0.async_connection(DbusBus::System)?;
         self.0.block_on_fast("locale1.Snapshot", async move {
@@ -795,6 +829,46 @@ pub(crate) fn spawn_timedate_worker(
                 .await
                 .ok()?;
             Some(parse_timedate_props(&props))
+        },
+    )
+}
+
+pub(crate) fn spawn_hostname_worker(
+    sender: calloop::channel::Sender<HostnameSnapshot>,
+    shared: DbusSharedBus,
+) -> ServiceWatchWorker {
+    ServiceWatchWorker::spawn(
+        DbusBus::System,
+        "waywi-dbus-hostname",
+        Some(HOSTNAME_DEST),
+        None,
+        sender,
+        shared,
+        |conn| async move {
+            let props = get_all(&conn, HOSTNAME_DEST, HOSTNAME_PATH, HOSTNAME_IFACE)
+                .await
+                .ok()?;
+            Some(parse_hostname_props(&props))
+        },
+    )
+}
+
+pub(crate) fn spawn_locale_worker(
+    sender: calloop::channel::Sender<LocaleSnapshot>,
+    shared: DbusSharedBus,
+) -> ServiceWatchWorker {
+    ServiceWatchWorker::spawn(
+        DbusBus::System,
+        "waywi-dbus-locale",
+        Some(LOCALE_DEST),
+        None,
+        sender,
+        shared,
+        |conn| async move {
+            let props = get_all(&conn, LOCALE_DEST, LOCALE_PATH, LOCALE_IFACE)
+                .await
+                .ok()?;
+            Some(parse_locale_props(&props))
         },
     )
 }

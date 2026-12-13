@@ -10,7 +10,10 @@ use super::super::client::{DbusSharedBus, owned_value_to_dbus};
 use super::super::types::{Dbus, DbusBus, DbusValue};
 use super::super::worker::ServiceWatchWorker;
 use super::super::zvariant_helpers::unwrap_value;
-use super::types::{PortalAccentColor, PortalColorScheme, PortalContrast, PortalSettingsSnapshot};
+use super::types::{
+    PortalAccentColor, PortalColorScheme, PortalContrast, PortalReducedMotion,
+    PortalSettingsSnapshot,
+};
 use super::{APPEARANCE_NAMESPACE, PORTAL_DEST, PORTAL_PATH, PORTAL_SETTINGS_IFACE, PortalClient};
 
 impl Dbus {
@@ -178,23 +181,31 @@ pub(crate) fn parse_appearance_map(
     let accent_color = map
         .get("accent-color")
         .and_then(|v| value_as_accent_color(v));
+    let reduced_motion = map
+        .get("reduced-motion")
+        .and_then(|v| value_as_u32(v))
+        .map(PortalReducedMotion::from_portal_u32)
+        .unwrap_or_default();
     PortalSettingsSnapshot {
         color_scheme,
         contrast,
         accent_color,
+        reduced_motion,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::animation::MotionPreference;
     use crate::render::Color;
 
     #[test]
-    fn parses_appearance_color_scheme_contrast_and_accent_color() {
+    fn parses_appearance_color_scheme_contrast_accent_and_reduced_motion() {
         let mut map: HashMap<String, OwnedValue> = HashMap::new();
         map.insert("color-scheme".to_owned(), OwnedValue::from(1u32));
         map.insert("contrast".to_owned(), OwnedValue::from(1u32));
+        map.insert("reduced-motion".to_owned(), OwnedValue::from(1u32));
         let accent_struct = zbus::zvariant::StructureBuilder::new()
             .add_field(0.25f64)
             .add_field(0.5f64)
@@ -209,6 +220,11 @@ mod tests {
         let snap = parse_appearance_map(Some(&map));
         assert_eq!(snap.color_scheme, PortalColorScheme::PreferDark);
         assert_eq!(snap.contrast, PortalContrast::High);
+        assert_eq!(snap.reduced_motion, PortalReducedMotion::Reduced);
+        assert_eq!(
+            snap.reduced_motion.to_motion_preference(),
+            MotionPreference::Reduced
+        );
         let accent = snap.accent_color.expect("valid accent color");
         assert_eq!(
             accent,
@@ -226,6 +242,7 @@ mod tests {
         let mut map: HashMap<String, OwnedValue> = HashMap::new();
         map.insert("color-scheme".to_owned(), OwnedValue::from(99u32));
         map.insert("contrast".to_owned(), OwnedValue::from(42u32));
+        map.insert("reduced-motion".to_owned(), OwnedValue::from(7u32));
         let bad_accent = zbus::zvariant::StructureBuilder::new()
             .add_field(-0.1f64)
             .add_field(0.5f64)
@@ -240,6 +257,11 @@ mod tests {
         let snap = parse_appearance_map(Some(&map));
         assert_eq!(snap.color_scheme, PortalColorScheme::NoPreference);
         assert_eq!(snap.contrast, PortalContrast::Normal);
+        assert_eq!(snap.reduced_motion, PortalReducedMotion::NoPreference);
+        assert_eq!(
+            snap.reduced_motion.to_motion_preference(),
+            MotionPreference::Full
+        );
         assert_eq!(snap.accent_color, None);
     }
 }

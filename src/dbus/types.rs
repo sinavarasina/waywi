@@ -152,7 +152,81 @@ impl DbusValue {
     }
 }
 
-/// Signal payload emitted by a [`Dbus::subscribe_signal`] subscription.
+/// Server-side D-Bus match filter for [`Dbus::subscribe_signal_filtered`].
+///
+/// Every configured field translates directly into a `zbus::MatchRule` clause evaluated by the
+/// D-Bus broker so non-matching traffic never wakes the client thread.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DbusSignalFilter {
+    pub bus: DbusBus,
+    pub sender: Option<String>,
+    pub interface: Option<String>,
+    pub member: Option<String>,
+    pub path: Option<String>,
+    pub path_namespace: Option<String>,
+    pub arg0: Option<String>,
+}
+
+impl DbusSignalFilter {
+    /// Creates an empty signal filter targeting `bus`.
+    #[must_use]
+    pub const fn new(bus: DbusBus) -> Self {
+        Self {
+            bus,
+            sender: None,
+            interface: None,
+            member: None,
+            path: None,
+            path_namespace: None,
+            arg0: None,
+        }
+    }
+
+    /// Matches only signals emitted by `sender` (well-known or unique bus name).
+    #[must_use]
+    pub fn sender(mut self, sender: impl Into<String>) -> Self {
+        self.sender = Some(sender.into());
+        self
+    }
+
+    /// Matches only signals on `interface`.
+    #[must_use]
+    pub fn interface(mut self, interface: impl Into<String>) -> Self {
+        self.interface = Some(interface.into());
+        self
+    }
+
+    /// Matches only signals with member name `member`.
+    #[must_use]
+    pub fn member(mut self, member: impl Into<String>) -> Self {
+        self.member = Some(member.into());
+        self
+    }
+
+    /// Matches only signals emitted from exact object path `path`.
+    #[must_use]
+    pub fn path(mut self, path: impl Into<String>) -> Self {
+        self.path = Some(path.into());
+        self
+    }
+
+    /// Matches signals emitted from any object path beneath `path_namespace`.
+    #[must_use]
+    pub fn path_namespace(mut self, path_namespace: impl Into<String>) -> Self {
+        self.path_namespace = Some(path_namespace.into());
+        self
+    }
+
+    /// Matches only signals whose first string argument (`arg0`) equals `arg0`.
+    #[must_use]
+    pub fn arg0(mut self, arg0: impl Into<String>) -> Self {
+        self.arg0 = Some(arg0.into());
+        self
+    }
+}
+
+/// Signal payload emitted by a [`Dbus::subscribe_signal`] or [`Dbus::subscribe_signal_filtered`]
+/// subscription.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DbusSignalEvent {
     pub sender: Option<String>,
@@ -160,6 +234,33 @@ pub struct DbusSignalEvent {
     pub interface: String,
     pub member: String,
     pub args: Vec<DbusValue>,
+}
+
+/// Bus-name lifecycle event emitted by [`Dbus::watch_name`] (`org.freedesktop.DBus.NameOwnerChanged`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DbusNameOwnerEvent {
+    pub name: String,
+    pub old_owner: Option<String>,
+    pub new_owner: Option<String>,
+}
+
+impl DbusNameOwnerEvent {
+    /// Returns `true` when `name` is currently owned by an active D-Bus connection.
+    #[must_use]
+    pub fn is_present(&self) -> bool {
+        self.new_owner.as_deref().is_some_and(|s| !s.is_empty())
+    }
+}
+
+/// Property snapshot/delta event emitted by [`Dbus::watch_properties`]
+/// (`org.freedesktop.DBus.Properties.PropertiesChanged`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DbusPropertiesEvent {
+    pub destination: String,
+    pub path: String,
+    pub interface: String,
+    pub changed: HashMap<String, DbusValue>,
+    pub invalidated: Vec<String>,
 }
 
 /// D-Bus subscription builder namespace.
@@ -174,23 +275,91 @@ impl Dbus {
         path: Option<String>,
         map: impl Fn(DbusSignalEvent) -> M + 'static,
     ) -> Subscription<M> {
-        let iface = interface.into();
-        let mem = member.into();
+        let mut filter = DbusSignalFilter::new(bus)
+            .interface(interface)
+            .member(member);
+        if let Some(p) = path {
+            filter = filter.path(p);
+        }
+        Self::subscribe_signal_filtered(filter, map)
+    }
+
+    /// Subscribes to D-Bus signals matching a server-side [`DbusSignalFilter`].
+    pub fn subscribe_signal_filtered<M: 'static>(
+        filter: DbusSignalFilter,
+        map: impl Fn(DbusSignalEvent) -> M + 'static,
+    ) -> Subscription<M> {
         let mut hasher = DefaultHasher::new();
-        TypeId::of::<(DbusBus, String, String, Option<String>)>().hash(&mut hasher);
-        bus.hash(&mut hasher);
-        iface.hash(&mut hasher);
-        mem.hash(&mut hasher);
-        path.hash(&mut hasher);
+        TypeId::of::<DbusSignalFilter>().hash(&mut hasher);
+        filter.hash(&mut hasher);
         let key = SubscriptionKey(hasher.finish());
         Subscription {
             spec: SubscriptionSpec::DbusSignal(Box::new(
                 crate::subscription::spec::DbusSignalSpec {
                     key,
+                    filter,
+                    map: FrameSharedFn::new(map),
+                },
+            )),
+        }
+    }
+
+    /// Watches a well-known D-Bus service name via `org.freedesktop.DBus.NameOwnerChanged`.
+    ///
+    /// Emits an initial [`DbusNameOwnerEvent`] reflecting the current owner (or `new_owner: None`
+    /// if absent), followed by server-filtered owner transitions.
+    pub fn watch_name<M: 'static>(
+        bus: DbusBus,
+        well_known_name: impl Into<String>,
+        map: impl Fn(DbusNameOwnerEvent) -> M + 'static,
+    ) -> Subscription<M> {
+        let name = well_known_name.into();
+        let mut hasher = DefaultHasher::new();
+        TypeId::of::<DbusNameOwnerEvent>().hash(&mut hasher);
+        bus.hash(&mut hasher);
+        name.hash(&mut hasher);
+        let key = SubscriptionKey(hasher.finish());
+        Subscription {
+            spec: SubscriptionSpec::DbusWatchName(Box::new(
+                crate::subscription::spec::DbusWatchNameSpec {
+                    key,
                     bus,
-                    interface: iface,
-                    member: mem,
+                    name,
+                    map: FrameSharedFn::new(map),
+                },
+            )),
+        }
+    }
+
+    /// Watches `org.freedesktop.DBus.Properties.PropertiesChanged` for `(destination, path, interface)`.
+    ///
+    /// Emits an initial snapshot fetched via `Properties.GetAll` when the target is active,
+    /// followed by coalesced property change deltas.
+    pub fn watch_properties<M: 'static>(
+        bus: DbusBus,
+        destination: impl Into<String>,
+        path: impl Into<String>,
+        interface: impl Into<String>,
+        map: impl Fn(DbusPropertiesEvent) -> M + 'static,
+    ) -> Subscription<M> {
+        let destination = destination.into();
+        let path = path.into();
+        let interface = interface.into();
+        let mut hasher = DefaultHasher::new();
+        TypeId::of::<DbusPropertiesEvent>().hash(&mut hasher);
+        bus.hash(&mut hasher);
+        destination.hash(&mut hasher);
+        path.hash(&mut hasher);
+        interface.hash(&mut hasher);
+        let key = SubscriptionKey(hasher.finish());
+        Subscription {
+            spec: SubscriptionSpec::DbusWatchProperties(Box::new(
+                crate::subscription::spec::DbusWatchPropertiesSpec {
+                    key,
+                    bus,
+                    destination,
                     path,
+                    interface,
                     map: FrameSharedFn::new(map),
                 },
             )),

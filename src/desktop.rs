@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 pub mod entry;
 pub mod icons;
+pub mod mime;
 pub mod xdg;
 
 pub use entry::{
@@ -22,6 +23,7 @@ pub use icons::{
     IconThemeInfo, XdgIconLookup, default_icon_dirs, detect_active_icon_theme,
     parse_icon_theme_index, resolve_icon_path,
 };
+pub use mime::{MimeApps, MimeGlobs, guess_mime_from_filename};
 pub use xdg::{XdgBaseDirs, XdgUserDirs};
 
 /// Configuration for detached child process spawning via [`spawn_with`] and [`spawn_shell`].
