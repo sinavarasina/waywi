@@ -45,8 +45,11 @@ pub(crate) use bluetooth::{BluetoothAgentWorker, spawn_bluetooth_worker};
 pub use client::{DbusActionLane, DbusActionReply, DbusActionResult, DbusClient};
 pub(crate) use client::{DbusActionResultWorker, DbusSharedBus};
 pub use file_manager::{ApplicationClient, FileManagerClient};
-pub(crate) use fprint::FprintVerifyWorker;
-pub use fprint::{FprintClient, FprintDeviceInfo, FprintEvent, FprintVerifyResult};
+pub use fprint::{
+    FprintClient, FprintDeviceInfo, FprintEnrollEvent, FprintEnrollOptions, FprintEnrollResult,
+    FprintEvent, FprintFinger, FprintVerifyFinger, FprintVerifyOptions, FprintVerifyResult,
+};
+pub(crate) use fprint::{FprintEnrollWorker, FprintVerifyWorker};
 pub(crate) use gamemode::spawn_gamemode_worker;
 pub use gamemode::{GameModeClient, GameModeSnapshot};
 #[cfg(feature = "global-shortcuts")]
@@ -95,8 +98,9 @@ pub(crate) use polkit::{PolkitAgentWorker, spawn_polkit_authority_worker};
 pub use portal::{
     LowMemoryEvent, LowMemorySeverity, LowMemorySource, PortalAccentColor, PortalAccountOptions,
     PortalBackgroundOptions, PortalBackgroundResult, PortalClient, PortalColorScheme,
-    PortalContrast, PortalFileChooserOptions, PortalFileFilter, PortalInhibitFlags,
-    PortalOpenUriOptions, PortalPersistMode, PortalReducedMotion, PortalReply, PortalRestoreToken,
+    PortalContrast, PortalFileChoice, PortalFileChooserOptions, PortalFileChooserResult,
+    PortalFileFilter, PortalInhibitFlags, PortalOpenUriOptions, PortalPersistMode,
+    PortalReducedMotion, PortalReply, PortalRestoreToken, PortalSaveFilesOptions,
     PortalScreenCastCapabilities, PortalScreenCastCursorMode, PortalScreenCastOptions,
     PortalScreenCastResult, PortalScreenCastSourceType, PortalScreenCastStream,
     PortalScreenshotOptions, PortalSettingsSnapshot, PortalUserInfo, PortalWallpaperOptions,

@@ -175,6 +175,7 @@ pub(crate) fn collect_sources<M: Clone + 'static>(
         rt.sub_mgr.dbus_locale.drain_into(messages);
         rt.sub_mgr.dbus_accounts.drain_into(messages);
         rt.sub_mgr.dbus_fprint_verify.drain_into(messages);
+        rt.sub_mgr.dbus_fprint_enroll.drain_into(messages);
         rt.sub_mgr.dbus_gamemode.drain_into(messages);
         rt.sub_mgr.dbus_fwupd.drain_into(messages);
         rt.sub_mgr.dbus_cups.drain_into(messages);

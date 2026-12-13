@@ -67,6 +67,22 @@ pub(crate) struct DbusPolkitAgentSpec<M> {
     pub(crate) map: FrameSharedFn<crate::dbus::PolkitAgentEvent, M>,
 }
 
+/// Boxed payload for [`SubscriptionSpec::DbusFprintVerify`] so the enum stays compact.
+#[cfg(feature = "dbus")]
+#[derive(Clone)]
+pub(crate) struct DbusFprintVerifySpec<M> {
+    pub(crate) options: crate::dbus::FprintVerifyOptions,
+    pub(crate) map: FrameSharedFn<crate::dbus::FprintEvent, M>,
+}
+
+/// Boxed payload for [`SubscriptionSpec::DbusFprintEnroll`] so the enum stays compact.
+#[cfg(feature = "dbus")]
+#[derive(Clone)]
+pub(crate) struct DbusFprintEnrollSpec<M> {
+    pub(crate) options: crate::dbus::FprintEnrollOptions,
+    pub(crate) map: FrameSharedFn<crate::dbus::FprintEnrollEvent, M>,
+}
+
 /// Internal subscription descriptor kinds reconciled by the runtime.
 #[derive(Clone)]
 pub(crate) enum SubscriptionSpec<M> {
@@ -323,10 +339,9 @@ pub(crate) enum SubscriptionSpec<M> {
         map: FrameSharedFn<crate::dbus::AccountsSnapshot, M>,
     },
     #[cfg(feature = "dbus")]
-    DbusFprintVerify {
-        username: String,
-        map: FrameSharedFn<crate::dbus::FprintEvent, M>,
-    },
+    DbusFprintVerify(Box<DbusFprintVerifySpec<M>>),
+    #[cfg(feature = "dbus")]
+    DbusFprintEnroll(Box<DbusFprintEnrollSpec<M>>),
     #[cfg(feature = "dbus")]
     DbusGameMode {
         map: FrameSharedFn<crate::dbus::GameModeSnapshot, M>,
@@ -520,6 +535,22 @@ impl<M: 'static> Subscription<M> {
                             map: compose(mapper, map),
                         }))
                     }
+                    #[cfg(feature = "dbus")]
+                    SubscriptionSpec::DbusFprintVerify(spec) => {
+                        let DbusFprintVerifySpec { options, map } = *spec;
+                        SubscriptionSpec::DbusFprintVerify(Box::new(DbusFprintVerifySpec {
+                            options,
+                            map: compose(mapper, map),
+                        }))
+                    }
+                    #[cfg(feature = "dbus")]
+                    SubscriptionSpec::DbusFprintEnroll(spec) => {
+                        let DbusFprintEnrollSpec { options, map } = *spec;
+                        SubscriptionSpec::DbusFprintEnroll(Box::new(DbusFprintEnrollSpec {
+                            options,
+                            map: compose(mapper, map),
+                        }))
+                    }
                     $(
                         $(#[$meta])*
                         SubscriptionSpec::$variant { $($field,)* map } => SubscriptionSpec::$variant {
@@ -619,8 +650,6 @@ impl<M: 'static> Subscription<M> {
             DbusLocale {},
             #[cfg(feature = "dbus")]
             DbusAccounts {},
-            #[cfg(feature = "dbus")]
-            DbusFprintVerify { username },
             #[cfg(feature = "dbus")]
             DbusGameMode {},
             #[cfg(feature = "dbus")]

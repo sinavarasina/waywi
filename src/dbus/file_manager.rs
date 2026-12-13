@@ -2,12 +2,11 @@
 //! (`org.freedesktop.Application`) session-bus clients.
 
 use std::collections::HashMap;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use zbus::zvariant::{OwnedValue, Value};
 
-use crate::desktop::DesktopEntry;
+use crate::desktop::{DesktopEntry, path_to_file_uri};
 use crate::error::{Result, WaywiError};
 
 use super::client::{
@@ -267,43 +266,10 @@ fn build_platform_data(activation_token: Option<&str>) -> HashMap<&'static str, 
     map
 }
 
-/// Percent-encodes an absolute POSIX path as an RFC 8089 `file://` URI.
-pub(crate) fn path_to_file_uri(path: &Path) -> Result<String> {
-    if !path.is_absolute() {
-        return Err(WaywiError::DbusError(format!(
-            "file URI requires an absolute path, got `{}`",
-            path.display()
-        )));
-    }
-    let bytes = path.as_os_str().as_bytes();
-    let mut out = String::with_capacity("file://".len() + bytes.len());
-    out.push_str("file://");
-    for &b in bytes {
-        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            out.push('%');
-            out.push(HEX[(b >> 4) as usize] as char);
-            out.push(HEX[(b & 0x0f) as usize] as char);
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::desktop::parse_desktop_entry;
-
-    #[test]
-    fn encodes_absolute_paths_to_file_uris_and_rejects_relative() {
-        assert_eq!(
-            path_to_file_uri(Path::new("/home/user/My Docs/report 100%.pdf")).unwrap(),
-            "file:///home/user/My%20Docs/report%20100%25.pdf"
-        );
-        assert!(path_to_file_uri(Path::new("relative/file.txt")).is_err());
-    }
 
     #[test]
     fn builds_wayland_platform_data_and_validates_desktop_entries() {

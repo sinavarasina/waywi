@@ -36,12 +36,12 @@ pub(crate) use settings::spawn_portal_settings_worker;
 pub use types::{
     LowMemoryEvent, LowMemorySeverity, LowMemorySource, PortalAccentColor, PortalAccountOptions,
     PortalBackgroundOptions, PortalBackgroundResult, PortalColorScheme, PortalContrast,
-    PortalFileChooserOptions, PortalFileFilter, PortalInhibitFlags, PortalOpenUriOptions,
-    PortalPersistMode, PortalReducedMotion, PortalReply, PortalRestoreToken,
-    PortalScreenCastCapabilities, PortalScreenCastCursorMode, PortalScreenCastOptions,
-    PortalScreenCastResult, PortalScreenCastSourceType, PortalScreenCastStream,
-    PortalScreenshotOptions, PortalSettingsSnapshot, PortalUserInfo, PortalWallpaperOptions,
-    PortalWallpaperTarget,
+    PortalFileChoice, PortalFileChooserOptions, PortalFileChooserResult, PortalFileFilter,
+    PortalInhibitFlags, PortalOpenUriOptions, PortalPersistMode, PortalReducedMotion, PortalReply,
+    PortalRestoreToken, PortalSaveFilesOptions, PortalScreenCastCapabilities,
+    PortalScreenCastCursorMode, PortalScreenCastOptions, PortalScreenCastResult,
+    PortalScreenCastSourceType, PortalScreenCastStream, PortalScreenshotOptions,
+    PortalSettingsSnapshot, PortalUserInfo, PortalWallpaperOptions, PortalWallpaperTarget,
 };
 
 /// Zero-cost domain handle for XDG Desktop Portal services (`Settings`, `OpenURI`, `Screenshot`,

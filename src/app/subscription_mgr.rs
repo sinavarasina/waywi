@@ -485,9 +485,16 @@ pub(crate) struct SubscriptionManager<M> {
     pub(crate) dbus_fprint_verify:
         BroadcastSlot<crate::dbus::FprintEvent, crate::dbus::FprintVerifyWorker, M>,
     #[cfg(feature = "dbus")]
-    dbus_fprint_username: Option<String>,
+    dbus_fprint_verify_options: Option<crate::dbus::FprintVerifyOptions>,
     #[cfg(feature = "dbus")]
-    dbus_fprint_active_username: Option<String>,
+    dbus_fprint_verify_active: Option<crate::dbus::FprintVerifyOptions>,
+    #[cfg(feature = "dbus")]
+    pub(crate) dbus_fprint_enroll:
+        BroadcastSlot<crate::dbus::FprintEnrollEvent, crate::dbus::FprintEnrollWorker, M>,
+    #[cfg(feature = "dbus")]
+    dbus_fprint_enroll_options: Option<crate::dbus::FprintEnrollOptions>,
+    #[cfg(feature = "dbus")]
+    dbus_fprint_enroll_active: Option<crate::dbus::FprintEnrollOptions>,
     #[cfg(feature = "dbus")]
     pub(crate) dbus_gamemode:
         BroadcastSlot<crate::dbus::GameModeSnapshot, crate::dbus::ServiceWatchWorker, M>,
@@ -636,9 +643,15 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             #[cfg(feature = "dbus")]
             dbus_fprint_verify: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
-            dbus_fprint_username: None,
+            dbus_fprint_verify_options: None,
             #[cfg(feature = "dbus")]
-            dbus_fprint_active_username: None,
+            dbus_fprint_verify_active: None,
+            #[cfg(feature = "dbus")]
+            dbus_fprint_enroll: BroadcastSlot::new(),
+            #[cfg(feature = "dbus")]
+            dbus_fprint_enroll_options: None,
+            #[cfg(feature = "dbus")]
+            dbus_fprint_enroll_active: None,
             #[cfg(feature = "dbus")]
             dbus_gamemode: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
@@ -748,7 +761,9 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             self.dbus_locale.clear_subs();
             self.dbus_accounts.clear_subs();
             self.dbus_fprint_verify.clear_subs();
-            self.dbus_fprint_username = None;
+            self.dbus_fprint_verify_options = None;
+            self.dbus_fprint_enroll.clear_subs();
+            self.dbus_fprint_enroll_options = None;
             self.dbus_gamemode.clear_subs();
             self.dbus_fwupd.clear_subs();
             self.dbus_cups.clear_subs();
@@ -986,11 +1001,18 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     self.dbus_accounts.subs.push(map.clone());
                 }
                 #[cfg(feature = "dbus")]
-                SubscriptionSpec::DbusFprintVerify { username, map } => {
-                    if self.dbus_fprint_username.is_none() {
-                        self.dbus_fprint_username = Some(username.clone());
+                SubscriptionSpec::DbusFprintVerify(spec) => {
+                    if self.dbus_fprint_verify_options.is_none() {
+                        self.dbus_fprint_verify_options = Some(spec.options.clone());
                     }
-                    self.dbus_fprint_verify.subs.push(map.clone());
+                    self.dbus_fprint_verify.subs.push(spec.map.clone());
+                }
+                #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusFprintEnroll(spec) => {
+                    if self.dbus_fprint_enroll_options.is_none() {
+                        self.dbus_fprint_enroll_options = Some(spec.options.clone());
+                    }
+                    self.dbus_fprint_enroll.subs.push(spec.map.clone());
                 }
                 #[cfg(feature = "dbus")]
                 SubscriptionSpec::DbusGameMode { map } => {
@@ -1693,19 +1715,35 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             crate::dbus::spawn_accounts_worker
         );
         {
-            if self.dbus_fprint_active_username != self.dbus_fprint_username {
+            if self.dbus_fprint_verify_active != self.dbus_fprint_verify_options {
                 self.dbus_fprint_verify.cleanup(loop_handle);
-                self.dbus_fprint_active_username = self.dbus_fprint_username.clone();
+                self.dbus_fprint_verify_active = self.dbus_fprint_verify_options.clone();
             }
             self.dbus_fprint_verify.sync_shared_worker_lazy(
                 loop_handle,
                 &sys_bus,
                 || |_| {},
                 |tx, bus| {
-                    let username = self.dbus_fprint_username.clone().unwrap_or_default();
-                    crate::dbus::FprintVerifyWorker::spawn(username, tx, bus)
+                    let options = self.dbus_fprint_verify_options.clone().unwrap_or_default();
+                    crate::dbus::FprintVerifyWorker::spawn(options, tx, bus)
                 },
             );
+        }
+        {
+            if self.dbus_fprint_enroll_active != self.dbus_fprint_enroll_options {
+                self.dbus_fprint_enroll.cleanup(loop_handle);
+                self.dbus_fprint_enroll_active = self.dbus_fprint_enroll_options.clone();
+            }
+            if let Some(options) = self.dbus_fprint_enroll_options.clone() {
+                self.dbus_fprint_enroll.sync_shared_worker_lazy(
+                    loop_handle,
+                    &sys_bus,
+                    || |_| {},
+                    |tx, bus| crate::dbus::FprintEnrollWorker::spawn(options, tx, bus),
+                );
+            } else {
+                self.dbus_fprint_enroll.cleanup(loop_handle);
+            }
         }
         sync_cached_shared!(
             self.dbus_gamemode,
@@ -1872,7 +1910,9 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             self.dbus_locale.cleanup(loop_handle);
             self.dbus_accounts.cleanup(loop_handle);
             self.dbus_fprint_verify.cleanup(loop_handle);
-            self.dbus_fprint_active_username = None;
+            self.dbus_fprint_verify_active = None;
+            self.dbus_fprint_enroll.cleanup(loop_handle);
+            self.dbus_fprint_enroll_active = None;
             self.dbus_gamemode.cleanup(loop_handle);
             self.dbus_fwupd.cleanup(loop_handle);
             self.dbus_cups.cleanup(loop_handle);

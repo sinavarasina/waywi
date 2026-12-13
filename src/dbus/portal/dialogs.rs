@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use zbus::zvariant::{Fd, OwnedObjectPath, Value};
+use zbus::zvariant::{Fd, OwnedObjectPath, OwnedValue, Value};
 
 use crate::error::{Result, WaywiError};
 
@@ -11,13 +12,14 @@ use super::super::client::{
     LaneActionSpec, validate_object_path,
 };
 use super::super::types::DbusBus;
-use super::super::zvariant_helpers::{dict_bool, dict_str, dict_str_vec};
+use super::super::zvariant_helpers::{dict_bool, dict_str, dict_str_vec, unwrap_value};
 use super::request::{call_portal_request, next_portal_token};
 use super::settings::value_as_accent_color;
 use super::types::{
-    PortalAccountOptions, PortalBackgroundOptions, PortalBackgroundResult,
-    PortalFileChooserOptions, PortalInhibitFlags, PortalOpenUriOptions, PortalReply,
-    PortalScreenshotOptions, PortalUserInfo, PortalWallpaperOptions,
+    PortalAccountOptions, PortalBackgroundOptions, PortalBackgroundResult, PortalFileChoice,
+    PortalFileChooserOptions, PortalFileChooserResult, PortalFileFilter, PortalInhibitFlags,
+    PortalOpenUriOptions, PortalReply, PortalSaveFilesOptions, PortalScreenshotOptions,
+    PortalUserInfo, PortalWallpaperOptions,
 };
 use super::{
     PORTAL_ACCOUNT_IFACE, PORTAL_BACKGROUND_IFACE, PORTAL_DEST, PORTAL_FILE_CHOOSER_IFACE,
@@ -237,10 +239,64 @@ impl PortalClient<'_> {
     /// asynchronously on [`DbusActionLane::Portal`].
     ///
     /// Subscribe to [`Dbus::action_results`](super::super::Dbus::action_results) to receive
-    /// [`PortalReply::Files`] (empty if cancelled). Concurrent duplicate requests are deduplicated
-    /// silently.
+    /// [`PortalReply::Files`] (`result.is_cancelled()` when cancelled). Concurrent duplicate
+    /// requests are deduplicated silently.
     pub fn save_file(&self, options: &PortalFileChooserOptions) -> Result<()> {
         self.run_file_chooser("SaveFile", options)
+    }
+
+    /// Opens the desktop multi-file save dialog via `org.freedesktop.portal.FileChooser.SaveFiles`
+    /// asynchronously on [`DbusActionLane::Portal`].
+    ///
+    /// Subscribe to [`Dbus::action_results`](super::super::Dbus::action_results) to receive
+    /// [`PortalReply::Files`] (`result.is_cancelled()` when cancelled).
+    pub fn save_files(&self, options: &PortalSaveFilesOptions) -> Result<()> {
+        let opts = options.clone();
+        let target = opts.title.clone();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::Portal,
+                DbusBus::Session,
+                "portal.FileChooser.SaveFiles",
+                target,
+            )
+            .with_dedup("portal.FileChooser.SaveFiles")
+            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            move |conn| async move {
+                let Some(results) =
+                    call_portal_request(&conn, PORTAL_FILE_CHOOSER_IFACE, "SaveFiles", |token| {
+                        let mut m: HashMap<&str, Value<'_>> = HashMap::new();
+                        m.insert("handle_token", Value::from(token));
+                        m.insert("modal", Value::from(opts.modal));
+                        if let Some(ref lbl) = opts.accept_label {
+                            m.insert("accept_label", Value::from(lbl.as_str()));
+                        }
+                        if let Some(ref folder) = opts.current_folder {
+                            m.insert(
+                                "current_folder",
+                                Value::from(encode_nul_path(folder.as_os_str().as_bytes())),
+                            );
+                        }
+                        if !opts.files.is_empty() {
+                            let encoded_files: Vec<Vec<u8>> = opts
+                                .files
+                                .iter()
+                                .map(|p| encode_nul_path(p.as_os_str().as_bytes()))
+                                .collect();
+                            m.insert("files", Value::from(encoded_files));
+                        }
+                        if !opts.choices.is_empty() {
+                            m.insert("choices", Value::from(encode_portal_choices(&opts.choices)));
+                        }
+                        (opts.parent_window.as_str(), opts.title.as_str(), m)
+                    })
+                    .await?
+                else {
+                    return Ok(PortalReply::Files(PortalFileChooserResult::default()));
+                };
+                Ok(PortalReply::Files(parse_file_chooser_result(&results)))
+            },
+        )
     }
 
     fn run_file_chooser(
@@ -272,25 +328,40 @@ impl PortalClient<'_> {
                             m.insert("current_name", Value::from(name.as_str()));
                         }
                         if let Some(ref folder) = opts.current_folder {
-                            let mut bytes = folder.as_bytes().to_vec();
-                            bytes.push(0);
-                            m.insert("current_folder", Value::from(bytes));
+                            m.insert(
+                                "current_folder",
+                                Value::from(encode_nul_path(folder.as_bytes())),
+                            );
+                        }
+                        if method == "SaveFile"
+                            && let Some(ref file) = opts.current_file
+                        {
+                            m.insert(
+                                "current_file",
+                                Value::from(encode_nul_path(file.as_os_str().as_bytes())),
+                            );
                         }
                         if !opts.filters.is_empty() {
-                            let encoded: Vec<(String, Vec<(u32, String)>)> = opts
-                                .filters
-                                .iter()
-                                .map(|f| (f.label.clone(), f.patterns.clone()))
-                                .collect();
+                            let encoded: Vec<(String, Vec<(u32, String)>)> =
+                                opts.filters.iter().map(encode_portal_filter).collect();
                             m.insert("filters", Value::from(encoded));
+                        }
+                        if let Some(ref cur_filter) = opts.current_filter {
+                            m.insert(
+                                "current_filter",
+                                Value::from(encode_portal_filter(cur_filter)),
+                            );
+                        }
+                        if !opts.choices.is_empty() {
+                            m.insert("choices", Value::from(encode_portal_choices(&opts.choices)));
                         }
                         (opts.parent_window.as_str(), opts.title.as_str(), m)
                     })
                     .await?
                 else {
-                    return Ok(PortalReply::Files(Vec::new()));
+                    return Ok(PortalReply::Files(PortalFileChooserResult::default()));
                 };
-                Ok(PortalReply::Files(dict_str_vec(&results, "uris")))
+                Ok(PortalReply::Files(parse_file_chooser_result(&results)))
             },
         )
     }
@@ -576,24 +647,177 @@ impl PortalClient<'_> {
     }
 }
 
+fn encode_nul_path(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 1);
+    out.extend_from_slice(raw);
+    if out.last() != Some(&0) {
+        out.push(0);
+    }
+    out
+}
+
+fn encode_portal_filter(filter: &PortalFileFilter) -> (String, Vec<(u32, String)>) {
+    (filter.label.clone(), filter.patterns.clone())
+}
+
+type WirePortalChoice = (String, String, Vec<(String, String)>, String);
+
+fn encode_portal_choices(choices: &[PortalFileChoice]) -> Vec<WirePortalChoice> {
+    choices
+        .iter()
+        .map(|c| {
+            (
+                c.id.clone(),
+                c.label.clone(),
+                c.options.clone(),
+                c.initial_selection.clone(),
+            )
+        })
+        .collect()
+}
+
+fn parse_file_chooser_result(results: &HashMap<String, OwnedValue>) -> PortalFileChooserResult {
+    let uris = dict_str_vec(results, "uris");
+    let writable = dict_bool(results, "writable");
+    let choices = results
+        .get("choices")
+        .map(|v| parse_portal_choices_reply(v))
+        .unwrap_or_default();
+    let current_filter = results
+        .get("current_filter")
+        .and_then(|v| parse_portal_filter_reply(v));
+    PortalFileChooserResult {
+        uris,
+        choices,
+        current_filter,
+        writable,
+    }
+}
+
+fn parse_portal_choices_reply(val: &Value<'_>) -> Vec<(String, String)> {
+    let Value::Array(arr) = unwrap_value(val) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for elem in arr.iter() {
+        let Value::Structure(st) = unwrap_value(elem) else {
+            continue;
+        };
+        let fields = st.fields();
+        if fields.len() != 2 {
+            continue;
+        }
+        if let (Value::Str(k), Value::Str(v)) = (unwrap_value(&fields[0]), unwrap_value(&fields[1]))
+        {
+            out.push((k.to_string(), v.to_string()));
+        }
+    }
+    out
+}
+
+fn parse_portal_filter_reply(val: &Value<'_>) -> Option<PortalFileFilter> {
+    let Value::Structure(st) = unwrap_value(val) else {
+        return None;
+    };
+    let fields = st.fields();
+    if fields.len() != 2 {
+        return None;
+    }
+    let Value::Str(label) = unwrap_value(&fields[0]) else {
+        return None;
+    };
+    let Value::Array(pats) = unwrap_value(&fields[1]) else {
+        return None;
+    };
+    let mut patterns = Vec::with_capacity(pats.len());
+    for p in pats.iter() {
+        let Value::Structure(pst) = unwrap_value(p) else {
+            continue;
+        };
+        let pfields = pst.fields();
+        if pfields.len() != 2 {
+            continue;
+        }
+        if let (Value::U32(kind), Value::Str(pat)) =
+            (unwrap_value(&pfields[0]), unwrap_value(&pfields[1]))
+        {
+            patterns.push((*kind, pat.to_string()));
+        }
+    }
+    Some(PortalFileFilter {
+        label: label.to_string(),
+        patterns,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::super::types::{
-        PortalAccountOptions, PortalFileChooserOptions, PortalFileFilter, PortalWallpaperOptions,
-        PortalWallpaperTarget,
+        PortalAccountOptions, PortalFileChoice, PortalFileChooserOptions, PortalFileFilter,
+        PortalSaveFilesOptions, PortalWallpaperOptions, PortalWallpaperTarget,
     };
+    use super::*;
 
     #[test]
-    fn filter_and_file_chooser_builders_populate_fields() {
+    fn filter_and_file_chooser_builders_populate_fields_and_decode_replies() {
         let filter = PortalFileFilter::new("Images")
             .glob("*.png")
             .mime("image/webp");
         assert_eq!(filter.patterns.len(), 2);
-        let chooser = PortalFileChooserOptions::new("Pick File")
+        let chooser = PortalFileChooserOptions::new("Save As")
             .multiple(true)
-            .filter(filter);
+            .current_file("/tmp/out.png")
+            .filter(filter.clone())
+            .current_filter(filter.clone())
+            .choice(PortalFileChoice::checkbox("overwrite", "Overwrite", true))
+            .choice(PortalFileChoice::dropdown(
+                "encoding",
+                "Encoding",
+                vec![("utf8".into(), "UTF-8".into())],
+                "utf8",
+            ));
         assert!(chooser.multiple);
+        assert_eq!(chooser.current_file, Some(PathBuf::from("/tmp/out.png")));
         assert_eq!(chooser.filters.len(), 1);
+        assert_eq!(chooser.current_filter.as_ref(), Some(&filter));
+        assert_eq!(chooser.choices.len(), 2);
+        assert_eq!(encode_nul_path(b"/tmp/a"), b"/tmp/a\0");
+        assert_eq!(encode_nul_path(b"/tmp/a\0"), b"/tmp/a\0");
+
+        let save_many = PortalSaveFilesOptions::new("Export All")
+            .current_folder("/tmp")
+            .files(["a.png", "b.png"])
+            .choice(PortalFileChoice::checkbox("compress", "Compress", false));
+        assert_eq!(save_many.files.len(), 2);
+        assert_eq!(save_many.choices.len(), 1);
+
+        let mut raw_results: HashMap<String, OwnedValue> = HashMap::new();
+        raw_results.insert(
+            "uris".to_owned(),
+            OwnedValue::try_from(Value::from(vec!["file:///tmp/my%20doc.png"])).unwrap(),
+        );
+        raw_results.insert("writable".to_owned(), OwnedValue::from(true));
+        raw_results.insert(
+            "choices".to_owned(),
+            OwnedValue::try_from(Value::from(vec![
+                ("overwrite", "true"),
+                ("encoding", "utf8"),
+            ]))
+            .unwrap(),
+        );
+        raw_results.insert(
+            "current_filter".to_owned(),
+            OwnedValue::try_from(Value::from(encode_portal_filter(&filter))).unwrap(),
+        );
+        let decoded = parse_file_chooser_result(&raw_results);
+        assert!(!decoded.is_cancelled());
+        assert_eq!(decoded.writable, Some(true));
+        assert_eq!(decoded.choice("encoding"), Some("utf8"));
+        assert_eq!(decoded.choice_bool("overwrite"), Some(true));
+        assert_eq!(decoded.current_filter, Some(filter));
+        assert_eq!(decoded.file_paths(), vec![PathBuf::from("/tmp/my doc.png")]);
     }
 
     #[test]

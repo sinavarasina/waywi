@@ -12,6 +12,9 @@ use std::path::PathBuf;
 pub mod entry;
 pub mod icons;
 pub mod mime;
+pub mod thumbnails;
+pub mod trash;
+pub mod uri;
 pub mod xdg;
 
 pub use entry::{
@@ -24,6 +27,16 @@ pub use icons::{
     parse_icon_theme_index, resolve_icon_path,
 };
 pub use mime::{MimeApps, MimeGlobs, guess_mime_from_filename};
+pub use thumbnails::{
+    ThumbnailSize, resolve_thumbnail_path, resolve_thumbnail_path_in, thumbnail_cache_path,
+    thumbnail_md5_hex,
+};
+pub use trash::{
+    TrashItem, delete_trash_item, empty_trash, empty_trash_in, format_trashinfo, home_trash_dir,
+    list_trash, list_trash_in, move_to_trash, move_to_trash_in, parse_trashinfo,
+    restore_trash_item,
+};
+pub use uri::{file_uri_to_path, parse_file_uri_list, parse_uri_list, path_to_file_uri};
 pub use xdg::{XdgBaseDirs, XdgUserDirs};
 
 /// Configuration for detached child process spawning via [`spawn_with`] and [`spawn_shell`].

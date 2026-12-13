@@ -1,6 +1,8 @@
 use std::fmt;
+use std::path::PathBuf;
 
 use crate::animation::MotionPreference;
+use crate::desktop::file_uri_to_path;
 use crate::render::Color;
 
 /// Desktop color-scheme preference reported by `org.freedesktop.portal.Settings`
@@ -374,8 +376,53 @@ impl PortalFileFilter {
     }
 }
 
+/// Custom checkbox or dropdown control shown inside an `org.freedesktop.portal.FileChooser`
+/// dialog (`choices` option, D-Bus signature `a(ssa(ss)s)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortalFileChoice {
+    pub id: String,
+    pub label: String,
+    /// `(option_id, option_label)` entries; when empty, rendered by the portal as a checkbox.
+    pub options: Vec<(String, String)>,
+    pub initial_selection: String,
+}
+
+impl PortalFileChoice {
+    /// Creates a boolean checkbox choice (`options = []`, `initial = "true" | "false"`).
+    #[must_use]
+    pub fn checkbox(id: impl Into<String>, label: impl Into<String>, initial: bool) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            options: Vec::new(),
+            initial_selection: if initial {
+                "true".to_owned()
+            } else {
+                "false".to_owned()
+            },
+        }
+    }
+
+    /// Creates a combo-box / dropdown choice with `(option_id, option_label)` pairs.
+    #[must_use]
+    pub fn dropdown(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        options: Vec<(String, String)>,
+        initial_selection: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            options,
+            initial_selection: initial_selection.into(),
+        }
+    }
+}
+
 /// Options for [`PortalClient::open_file`](super::PortalClient::open_file) and
 /// [`PortalClient::save_file`](super::PortalClient::save_file).
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PortalFileChooserOptions {
     pub parent_window: String,
@@ -386,7 +433,13 @@ pub struct PortalFileChooserOptions {
     pub directory: bool,
     pub current_name: Option<String>,
     pub current_folder: Option<String>,
+    /// Pre-selected file path for `SaveFile` (`current_file` option, NUL-terminated `ay`).
+    pub current_file: Option<PathBuf>,
     pub filters: Vec<PortalFileFilter>,
+    /// Default pre-selected filter (`current_filter` option, `(sa(us))`).
+    pub current_filter: Option<PortalFileFilter>,
+    /// Extra checkbox/dropdown choices (`choices` option, `a(ssa(ss)s)`).
+    pub choices: Vec<PortalFileChoice>,
 }
 
 impl PortalFileChooserOptions {
@@ -408,6 +461,12 @@ impl PortalFileChooserOptions {
     #[must_use]
     pub fn accept_label(mut self, label: impl Into<String>) -> Self {
         self.accept_label = Some(label.into());
+        self
+    }
+
+    #[must_use]
+    pub fn modal(mut self, modal: bool) -> Self {
+        self.modal = modal;
         self
     }
 
@@ -436,9 +495,150 @@ impl PortalFileChooserOptions {
     }
 
     #[must_use]
+    pub fn current_file(mut self, file: impl Into<PathBuf>) -> Self {
+        self.current_file = Some(file.into());
+        self
+    }
+
+    #[must_use]
     pub fn filter(mut self, filter: PortalFileFilter) -> Self {
         self.filters.push(filter);
         self
+    }
+
+    #[must_use]
+    pub fn current_filter(mut self, filter: PortalFileFilter) -> Self {
+        self.current_filter = Some(filter);
+        self
+    }
+
+    #[must_use]
+    pub fn choice(mut self, choice: PortalFileChoice) -> Self {
+        self.choices.push(choice);
+        self
+    }
+}
+
+/// Options for [`PortalClient::save_files`](super::PortalClient::save_files)
+/// (`org.freedesktop.portal.FileChooser.SaveFiles`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalSaveFilesOptions {
+    pub parent_window: String,
+    pub title: String,
+    pub accept_label: Option<String>,
+    pub modal: bool,
+    pub current_folder: Option<PathBuf>,
+    /// Suggested file names to save into the destination folder (`files` option, `aay`).
+    pub files: Vec<PathBuf>,
+    pub choices: Vec<PortalFileChoice>,
+}
+
+impl PortalSaveFilesOptions {
+    #[must_use]
+    pub fn new(title: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            modal: true,
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub fn parent_window(mut self, window: impl Into<String>) -> Self {
+        self.parent_window = window.into();
+        self
+    }
+
+    #[must_use]
+    pub fn accept_label(mut self, label: impl Into<String>) -> Self {
+        self.accept_label = Some(label.into());
+        self
+    }
+
+    #[must_use]
+    pub fn modal(mut self, modal: bool) -> Self {
+        self.modal = modal;
+        self
+    }
+
+    #[must_use]
+    pub fn current_folder(mut self, folder: impl Into<PathBuf>) -> Self {
+        self.current_folder = Some(folder.into());
+        self
+    }
+
+    #[must_use]
+    pub fn file(mut self, name: impl Into<PathBuf>) -> Self {
+        self.files.push(name.into());
+        self
+    }
+
+    #[must_use]
+    pub fn files<I, P>(mut self, files: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        self.files.extend(files.into_iter().map(Into::into));
+        self
+    }
+
+    #[must_use]
+    pub fn choice(mut self, choice: PortalFileChoice) -> Self {
+        self.choices.push(choice);
+        self
+    }
+}
+
+/// Complete response from `org.freedesktop.portal.FileChooser.{OpenFile, SaveFile, SaveFiles}`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PortalFileChooserResult {
+    /// Selected URIs (empty when the user cancelled the dialog).
+    pub uris: Vec<String>,
+    /// Selected `(choice_id, selected_value)` pairs for any requested [`PortalFileChoice`]s.
+    pub choices: Vec<(String, String)>,
+    /// Active filter selected by the user, if returned by the portal.
+    pub current_filter: Option<PortalFileFilter>,
+    /// Whether the user requested writable access (`OpenFile` read-only toggle), if reported.
+    pub writable: Option<bool>,
+}
+
+impl PortalFileChooserResult {
+    /// Returns `true` when the dialog was cancelled (no URIs selected).
+    #[inline]
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.uris.is_empty()
+    }
+
+    /// Decodes every local `file://` URI in [`Self::uris`] into a [`PathBuf`].
+    #[must_use]
+    pub fn file_paths(&self) -> Vec<PathBuf> {
+        self.uris
+            .iter()
+            .filter_map(|u| file_uri_to_path(u))
+            .collect()
+    }
+
+    /// Looks up the selected value for a [`PortalFileChoice`] by `id`.
+    #[must_use]
+    pub fn choice(&self, id: &str) -> Option<&str> {
+        self.choices
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Looks up a checkbox [`PortalFileChoice`] value (`"true"` / `"false"`) by `id`.
+    #[must_use]
+    pub fn choice_bool(&self, id: &str) -> Option<bool> {
+        match self.choice(id)? {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
     }
 }
 
@@ -746,8 +946,9 @@ pub enum PortalReply {
     Screenshot(Option<String>),
     /// Outcome of a `Screenshot.PickColor` request (`None` if cancelled).
     Color(Option<PortalAccentColor>),
-    /// Outcome of a `FileChooser.OpenFile` or `FileChooser.SaveFile` request (empty if cancelled).
-    Files(Vec<String>),
+    /// Outcome of a `FileChooser.{OpenFile, SaveFile, SaveFiles}` request
+    /// (`result.is_cancelled()` when cancelled).
+    Files(PortalFileChooserResult),
     /// Outcome of a `Background.RequestBackground` request (`None` if cancelled).
     Background(Option<PortalBackgroundResult>),
     /// Outcome of a `ScreenCast` handshake (`None` if cancelled).
