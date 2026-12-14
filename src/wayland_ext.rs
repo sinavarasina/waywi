@@ -69,12 +69,27 @@ impl SessionLock {
 
 /// Target area requested via [`EffectCtx::capture_screen`](crate::effect::EffectCtx::capture_screen).
 #[cfg(feature = "screencopy")]
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScreencopyTarget {
     /// Capture an entire Wayland output.
     Output(Output),
     /// Capture a logical sub-region of a Wayland output.
     Region { output: Output, bounds: Bounds },
+    /// Capture a single foreign toplevel window tracked by [`ForeignToplevel`].
+    ///
+    /// Requires both `screencopy` and `foreign-toplevel` features and compositor support for
+    /// [`Capability::ToplevelScreencopy`](crate::capabilities::Capability::ToplevelScreencopy).
+    #[cfg(feature = "foreign-toplevel")]
+    Toplevel(ForeignToplevelId),
+    /// Capture a single foreign toplevel window by its compositor-assigned
+    /// `ext_foreign_toplevel_list_v1` unique identifier string (see
+    /// [`ForeignToplevelInfo::identifier`]).
+    ///
+    /// Resolves directly against `ext_foreign_toplevel_list_v1` handles in `O(1)` without relying
+    /// on `(app_id, title)` correlation, even when multiple windows share the same title.
+    #[cfg(feature = "foreign-toplevel")]
+    ToplevelIdentifier(String),
 }
 
 /// Decoded RGBA8 screen capture frame returned asynchronously by

@@ -1638,7 +1638,6 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 crate::dbus::IwdAgentWorker::spawn(
                     tx,
                     std::sync::Arc::clone(&dbus_client.iwd_agent_pending),
-                    sys_bus.clone(),
                 )
             },
         );

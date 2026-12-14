@@ -13,8 +13,8 @@ use crate::error::{Result, WaywiError};
 use crate::subscription::{Subscription, SubscriptionSpec};
 
 use super::client::{
-    DBUS_FAST_TIMEOUT, DBUS_PORTAL_INTERACTIVE_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus,
-    LaneActionSpec, connect_shared_bus, validate_object_path,
+    DBUS_FAST_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus, LaneActionSpec,
+    connect_shared_bus, dbus_interactive_timeout, validate_object_path,
 };
 use super::types::{Dbus, DbusBus};
 use super::worker::DbusWorkerHandle;
@@ -521,11 +521,7 @@ impl LogindClient<'_> {
 }
 
 const fn interactive_timeout(interactive: bool) -> Duration {
-    if interactive {
-        DBUS_PORTAL_INTERACTIVE_TIMEOUT
-    } else {
-        DBUS_FAST_TIMEOUT
-    }
+    dbus_interactive_timeout(interactive, DBUS_FAST_TIMEOUT)
 }
 
 async fn call_manager_reboot(conn: &zbus::Connection, interactive: bool) -> Result<()> {

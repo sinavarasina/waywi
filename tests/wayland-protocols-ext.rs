@@ -35,6 +35,8 @@ use wayland_protocols::ext::background_effect::v1::server::{
 use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
     ext_foreign_toplevel_handle_v1, ext_foreign_toplevel_list_v1,
 };
+#[cfg(all(feature = "screencopy", feature = "foreign-toplevel"))]
+use wayland_protocols::ext::image_capture_source::v1::server::ext_foreign_toplevel_image_capture_source_manager_v1;
 #[cfg(feature = "screencopy")]
 use wayland_protocols::ext::image_capture_source::v1::server::{
     ext_image_capture_source_v1, ext_output_image_capture_source_manager_v1,
@@ -130,6 +132,10 @@ struct ExtServerCfg {
     enable_session_lock: bool,
     #[cfg(feature = "screencopy")]
     enable_ext_screencopy: bool,
+    #[cfg(all(feature = "screencopy", feature = "foreign-toplevel"))]
+    enable_ext_toplevel_screencopy: bool,
+    #[cfg(feature = "screencopy")]
+    ext_fail_first_buffer_constraints: bool,
     #[cfg(feature = "screencopy")]
     ext_screencopy_transform: Option<wl_output::Transform>,
     #[cfg(feature = "screencopy")]
@@ -194,6 +200,8 @@ struct ExtTrace {
     ft_activated: usize,
     ft_maximized: usize,
     ft_closed: usize,
+    ext_toplevel_sources_created: usize,
+    ext_buffer_constraints_failures: usize,
     ws_activated: usize,
     ws_created: Vec<String>,
     ws_commits: usize,
@@ -232,6 +240,10 @@ struct ExtMockCompositor {
     rel_motion_sent: bool,
     #[cfg(feature = "screencopy")]
     ext_attached_buf: Option<wayland_server::backend::ObjectId>,
+    #[cfg(feature = "screencopy")]
+    ext_last_session: Option<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1>,
+    #[cfg(feature = "screencopy")]
+    ext_constraints_failed_once: bool,
 }
 
 // --- Core globals (shared boilerplate via tests/common/mod.rs macros) ---
@@ -777,12 +789,43 @@ impl Dispatch<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureS
         }
     }
 }
+#[cfg(all(feature = "screencopy", feature = "foreign-toplevel"))]
+impl_simple_global!(
+    ExtMockCompositor,
+    ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1
+);
+#[cfg(all(feature = "screencopy", feature = "foreign-toplevel"))]
+impl Dispatch<
+    ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+    (),
+> for ExtMockCompositor
+{
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1,
+        req: ext_foreign_toplevel_image_capture_source_manager_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        di: &mut DataInit<'_, Self>,
+    ) {
+        if let ext_foreign_toplevel_image_capture_source_manager_v1::Request::CreateSource {
+            source,
+            ..
+        } = req
+        {
+            di.init(source, ());
+            state.trace.lock().unwrap().ext_toplevel_sources_created += 1;
+        }
+    }
+}
+
 #[cfg(feature = "screencopy")]
 impl Dispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, ()>
     for ExtMockCompositor
 {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         _: &ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1,
         req: ext_image_copy_capture_manager_v1::Request,
@@ -795,6 +838,7 @@ impl Dispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, (
             s.buffer_size(2, 2);
             s.shm_format(wl_shm::Format::Xrgb8888);
             s.done();
+            state.ext_last_session = Some(s);
         }
     }
 }
@@ -834,6 +878,20 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()>
                 state.ext_attached_buf = Some(buffer.id());
             }
             ext_image_copy_capture_frame_v1::Request::Capture => {
+                if state.cfg.ext_fail_first_buffer_constraints && !state.ext_constraints_failed_once
+                {
+                    state.ext_constraints_failed_once = true;
+                    state.ext_attached_buf = None;
+                    state.trace.lock().unwrap().ext_buffer_constraints_failures += 1;
+                    if let Some(ref s) = state.ext_last_session {
+                        s.buffer_size(3, 2);
+                        s.shm_format(wl_shm::Format::Xrgb8888);
+                        s.done();
+                    }
+                    resource
+                        .failed(ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints);
+                    return;
+                }
                 if let Some(bid) = state.ext_attached_buf.take() {
                     // XRGB8888 little-endian memory bytes: [B, G, R, X]
                     write_shm_buffer(&state.pools, &state.buffers, &bid, |x, y| {
@@ -979,7 +1037,7 @@ impl GlobalDispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()>
     for ExtMockCompositor
 {
     fn bind(
-        _: &mut Self,
+        state: &mut Self,
         dh: &DisplayHandle,
         client: &Client,
         r: New<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1>,
@@ -999,6 +1057,20 @@ impl GlobalDispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()>
             h.title("Browser".into());
             h.app_id("firefox".into());
             h.done();
+        }
+        if state.cfg.enable_wlr_foreign_toplevel
+            && let Ok(h2) = client
+                .create_resource::<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, _, Self>(
+                    dh,
+                    1,
+                    (),
+                )
+        {
+            list.toplevel(&h2);
+            h2.identifier("ext-term-1".into());
+            h2.title("Terminal".into());
+            h2.app_id("foot".into());
+            h2.done();
         }
     }
 }
@@ -1665,6 +1737,10 @@ fn spawn_ext_mock(
             dh.create_global::<ExtMockCompositor, ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1, _>(1, ());
             dh.create_global::<ExtMockCompositor, ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, _>(1, ());
         }
+        #[cfg(all(feature = "screencopy", feature = "foreign-toplevel"))]
+        if cfg.enable_ext_toplevel_screencopy {
+            dh.create_global::<ExtMockCompositor, ext_foreign_toplevel_image_capture_source_manager_v1::ExtForeignToplevelImageCaptureSourceManagerV1, _>(1, ());
+        }
         #[cfg(feature = "screencopy")]
         if cfg.enable_wlr_screencopy {
             dh.create_global::<ExtMockCompositor, zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1, _>(3, ());
@@ -1738,6 +1814,10 @@ fn spawn_ext_mock(
             rel_motion_sent: false,
             #[cfg(feature = "screencopy")]
             ext_attached_buf: None,
+            #[cfg(feature = "screencopy")]
+            ext_last_session: None,
+            #[cfg(feature = "screencopy")]
+            ext_constraints_failed_once: false,
         };
 
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
@@ -2672,4 +2752,162 @@ fn input_method_v2_is_lazy_and_commits_with_exact_done_serial() {
     stop2.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = srv2.join();
     assert_eq!(trace2.lock().unwrap().im_created, 0);
+}
+
+#[cfg(all(feature = "screencopy", feature = "foreign-toplevel"))]
+#[test]
+fn toplevel_screencopy_dual_wlr_ext_and_buffer_constraints_retry() {
+    type CaptureSample = (u32, u32, Option<[u8; 4]>);
+    static BY_ID_RESULT: Mutex<Option<CaptureSample>> = Mutex::new(None);
+    static BY_IDENT_RESULT: Mutex<Option<CaptureSample>> = Mutex::new(None);
+    static PAIRED_IDENT: Mutex<Option<String>> = Mutex::new(None);
+
+    #[derive(Default)]
+    struct State {
+        requested_by_id: bool,
+        got_by_id: bool,
+        got_by_ident: bool,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        Snap(ForeignToplevelSnapshot),
+        CapturedById(std::result::Result<ScreencopyFrame, String>),
+        CapturedByIdent(std::result::Result<ScreencopyFrame, String>),
+    }
+
+    struct ToplevelCapApp;
+    impl Application for ToplevelCapApp {
+        type State = State;
+        type Message = Msg;
+
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            assert!(ctx.capabilities().has(Capability::Screencopy));
+            assert!(ctx.capabilities().has(Capability::ToplevelScreencopy));
+            assert!(ctx.capabilities().has(Capability::ForeignToplevel));
+            assert!(ctx.capabilities().has(Capability::ForeignToplevelControl));
+            Ok(State::default())
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::Snap(snap) => {
+                    if !state.requested_by_id
+                        && let Some(tl) = snap
+                            .toplevels
+                            .iter()
+                            .find(|t| t.app_id == "foot" && t.identifier.is_some())
+                    {
+                        state.requested_by_id = true;
+                        *PAIRED_IDENT.lock().unwrap() = tl.identifier.clone();
+                        ctx.capture_screen(ScreencopyTarget::Toplevel(tl.id), false, |res| {
+                            Msg::CapturedById(res.map_err(|e| e.to_string()))
+                        });
+                    }
+                }
+                Msg::CapturedById(res) => {
+                    let frame = res.expect("toplevel screencopy by ForeignToplevelId ok");
+                    *BY_ID_RESULT.lock().unwrap() =
+                        Some((frame.width, frame.height, frame.pixel_rgba(2, 1)));
+                    state.got_by_id = true;
+                    // Now capture an ext-only identifier directly in O(1) without wlr pairing.
+                    ctx.capture_screen(
+                        ScreencopyTarget::ToplevelIdentifier("ext-win-42".into()),
+                        true,
+                        |res| Msg::CapturedByIdent(res.map_err(|e| e.to_string())),
+                    );
+                }
+                Msg::CapturedByIdent(res) => {
+                    let frame = res.expect("toplevel screencopy by ToplevelIdentifier ok");
+                    *BY_IDENT_RESULT.lock().unwrap() =
+                        Some((frame.width, frame.height, frame.pixel_rgba(0, 0)));
+                    state.got_by_ident = true;
+                    ctx.quit();
+                }
+            }
+            Ok(())
+        }
+
+        fn subscriptions(_: &Self::State) -> Subscriptions<Self::Message> {
+            let mut s = Subscriptions::new();
+            s.push(ForeignToplevel::subscribe(Msg::Snap));
+            s
+        }
+
+        fn view(_: &Self::State) -> Surfaces<Self::Message> {
+            Surfaces::new()
+        }
+    }
+
+    let (conn, trace, stop, srv) = spawn_ext_mock(ExtServerCfg {
+        enable_ext_screencopy: true,
+        enable_ext_toplevel_screencopy: true,
+        ext_fail_first_buffer_constraints: true,
+        enable_wlr_foreign_toplevel: true,
+        enable_ext_foreign_toplevel: true,
+        ..Default::default()
+    });
+    App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<ToplevelCapApp>(conn)
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+
+    assert_eq!(PAIRED_IDENT.lock().unwrap().as_deref(), Some("ext-term-1"));
+    // First capture retried once after BufferConstraints and succeeded at 3x2:
+    // pixel (2, 1) -> buffer [B=32, G=21, R=10, X=0] -> RGBA [10, 21, 32, 255].
+    assert_eq!(
+        *BY_ID_RESULT.lock().unwrap(),
+        Some((3, 2, Some([10, 21, 32, 255])))
+    );
+    // Second capture by exact identifier succeeded directly at 2x2:
+    // pixel (0, 0) -> buffer [B=30, G=20, R=10, X=0] -> RGBA [10, 20, 30, 255].
+    assert_eq!(
+        *BY_IDENT_RESULT.lock().unwrap(),
+        Some((2, 2, Some([10, 20, 30, 255])))
+    );
+    let tr = trace.lock().unwrap();
+    assert_eq!(tr.ext_toplevel_sources_created, 2);
+    assert_eq!(tr.ext_buffer_constraints_failures, 1);
+
+    // Without ext_foreign_toplevel_image_capture_source_manager_v1, ToplevelScreencopy is false.
+    struct NoToplevelCapApp;
+    impl Application for NoToplevelCapApp {
+        type State = ();
+        type Message = ();
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            assert!(ctx.capabilities().has(Capability::Screencopy));
+            assert!(!ctx.capabilities().has(Capability::ToplevelScreencopy));
+            ctx.quit();
+            Ok(())
+        }
+        fn update(
+            _: &mut Self::State,
+            _: Self::Message,
+            _: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn view(_: &Self::State) -> Surfaces<Self::Message> {
+            Surfaces::new()
+        }
+    }
+    let (conn2, _tr2, stop2, srv2) = spawn_ext_mock(ExtServerCfg {
+        enable_ext_screencopy: true,
+        enable_ext_toplevel_screencopy: false,
+        enable_wlr_foreign_toplevel: true,
+        enable_ext_foreign_toplevel: true,
+        ..Default::default()
+    });
+    App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<NoToplevelCapApp>(conn2)
+        .unwrap();
+    stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv2.join();
 }

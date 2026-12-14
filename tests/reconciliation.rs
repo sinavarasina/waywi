@@ -3385,3 +3385,103 @@ fn capabilities_subscribe_and_input_method_headless_flow() {
         assert!(rt.state().im_unavailable);
     }
 }
+
+#[cfg(all(feature = "screencopy", feature = "foreign-toplevel"))]
+#[test]
+fn headless_toplevel_screencopy_honors_toplevel_screencopy_capability() {
+    #[derive(Default)]
+    struct TlScState {
+        last: Option<std::result::Result<[u8; 4], String>>,
+    }
+
+    #[derive(Clone)]
+    enum TlScMsg {
+        CaptureById,
+        CaptureByIdent,
+        Done(std::result::Result<[u8; 4], String>),
+    }
+
+    struct TlScApp;
+    impl Application for TlScApp {
+        type State = TlScState;
+        type Message = TlScMsg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(TlScState::default())
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                TlScMsg::CaptureById => {
+                    ctx.capture_screen(
+                        ScreencopyTarget::Toplevel(ForeignToplevelId(9)),
+                        false,
+                        |res| {
+                            TlScMsg::Done(
+                                res.map(|f| f.pixel_rgba(0, 0).unwrap_or([0; 4]))
+                                    .map_err(|e| format!("{e}")),
+                            )
+                        },
+                    );
+                }
+                TlScMsg::CaptureByIdent => {
+                    ctx.capture_screen(
+                        ScreencopyTarget::ToplevelIdentifier("win-abc".into()),
+                        true,
+                        |res| {
+                            TlScMsg::Done(
+                                res.map(|f| f.pixel_rgba(0, 0).unwrap_or([0; 4]))
+                                    .map_err(|e| format!("{e}")),
+                            )
+                        },
+                    );
+                }
+                TlScMsg::Done(r) => state.last = Some(r),
+            }
+            Ok(())
+        }
+
+        fn view(_state: &Self::State) -> Surfaces<Self::Message> {
+            Surfaces::new()
+        }
+    }
+
+    // With Screencopy enabled but ToplevelScreencopy disabled -> honest UnsupportedCapability.
+    let mut caps = Capabilities::from_compile_features();
+    caps.set(Capability::Screencopy, true);
+    caps.set(Capability::ToplevelScreencopy, false);
+    let mut rt = HeadlessRuntime::<TlScApp>::new(caps, vec![OutputInfo::default()]).unwrap();
+    rt.set_synthetic_screencopy(Some(ScreencopyFrame {
+        width: 1,
+        height: 1,
+        stride: 4,
+        rgba: vec![11, 22, 33, 255],
+    }));
+    rt.enqueue(TlScMsg::CaptureById);
+    rt.step().unwrap();
+    rt.step().unwrap();
+    assert!(
+        rt.state()
+            .last
+            .as_ref()
+            .is_some_and(|r| r.as_ref().is_err_and(|e| e.contains("ToplevelScreencopy")))
+    );
+
+    // Enable ToplevelScreencopy -> both Toplevel(id) and ToplevelIdentifier(ident) succeed.
+    let mut live_caps = rt.capabilities().clone();
+    live_caps.set(Capability::ToplevelScreencopy, true);
+    rt.set_capabilities(live_caps);
+    rt.enqueue(TlScMsg::CaptureById);
+    rt.step().unwrap();
+    rt.step().unwrap();
+    assert_eq!(rt.state().last, Some(Ok([11, 22, 33, 255])));
+
+    rt.enqueue(TlScMsg::CaptureByIdent);
+    rt.step().unwrap();
+    rt.step().unwrap();
+    assert_eq!(rt.state().last, Some(Ok([11, 22, 33, 255])));
+}

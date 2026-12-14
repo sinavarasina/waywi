@@ -1,35 +1,36 @@
 //! BlueZ Bluetooth adapter, device, battery, connection, and pairing agent management (`org.bluez`).
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+mod agent;
 
-use zbus::interface;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, Value};
+use std::collections::HashMap;
+
+use zbus::zvariant::{OwnedObjectPath, Value};
 
 use crate::arena::FrameSharedFn;
 use crate::error::{Result, WaywiError};
 use crate::subscription::{Subscription, SubscriptionSpec};
 
 use super::client::{
-    DBUS_SLOW_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus, LaneActionSpec,
-    validate_object_path,
+    DBUS_INTERACTIVE_TIMEOUT, DBUS_SLOW_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus,
+    LaneActionSpec, validate_object_path,
 };
 use super::types::{Dbus, DbusBus};
-use super::worker::{AsyncReplySlot, AsyncStopSignal, DbusWorkerHandle, ServiceWatchWorker};
+use super::worker::ServiceWatchWorker;
 use super::zvariant_helpers::{
     ManagedObjects, dict_bool, dict_i16, dict_str, dict_str_vec, dict_u8, dict_u32,
     get_managed_objects, unwrap_value,
 };
 
-const BLUEZ_DEST: &str = "org.bluez";
+pub(crate) use agent::{BluetoothAgentWorker, PendingAgentMap};
+
+pub(super) const BLUEZ_DEST: &str = "org.bluez";
 const BLUEZ_ROOT_PATH: &str = "/";
-const BLUEZ_BUS_PATH: &str = "/org/bluez";
+pub(super) const BLUEZ_BUS_PATH: &str = "/org/bluez";
 const BLUEZ_ADAPTER_IFACE: &str = "org.bluez.Adapter1";
 const BLUEZ_DEVICE_IFACE: &str = "org.bluez.Device1";
 const BLUEZ_BATTERY_IFACE: &str = "org.bluez.Battery1";
-const BLUEZ_AGENT_MGR_IFACE: &str = "org.bluez.AgentManager1";
-const BLUEZ_AGENT_OBJECT_PATH: &str = "/org/waywi/BluetoothAgent";
+pub(super) const BLUEZ_AGENT_MGR_IFACE: &str = "org.bluez.AgentManager1";
+pub(super) const BLUEZ_AGENT_OBJECT_PATH: &str = "/org/waywi/BluetoothAgent";
 
 /// Bluetooth controller state (`org.bluez.Adapter1`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -169,17 +170,6 @@ pub enum BluetoothAgentReply {
     Passkey(u32),
     Reject,
     Cancel,
-}
-
-pub(crate) type AgentReplySlot = AsyncReplySlot<BluetoothAgentReply>;
-pub(crate) type PendingAgentMap = Arc<Mutex<HashMap<u64, Arc<AgentReplySlot>>>>;
-
-pub(crate) fn cancel_all_pending_slots(pending: &PendingAgentMap) {
-    if let Ok(mut guard) = pending.lock() {
-        for (_, slot) in guard.drain() {
-            slot.resolve(BluetoothAgentReply::Cancel);
-        }
-    }
 }
 
 impl Dbus {
@@ -369,8 +359,8 @@ impl BluetoothClient<'_> {
     }
 
     /// Pairs a discovered Bluetooth device (`org.bluez.Device1.Pair`) on the Bluetooth device lane
-    /// with deduplication and a 25-second timeout so neither the UI thread nor `org.bluez.Agent1`
-    /// prompts are blocked.
+    /// with deduplication and a 120-second interactive timeout so neither the UI thread nor
+    /// `org.bluez.Agent1` passkey/PIN prompts are cut short.
     pub fn pair(&self, device_path: &str) -> Result<()> {
         let dev = validate_object_path(device_path, "Bluetooth device path")?;
         let target = dev.clone();
@@ -383,7 +373,7 @@ impl BluetoothClient<'_> {
                 target,
             )
             .with_dedup(dedup)
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 conn.call_method(
                     Some(BLUEZ_DEST),
@@ -635,304 +625,6 @@ pub(crate) fn spawn_bluetooth_worker(
     )
 }
 
-pub(crate) struct BluetoothAgentWorker {
-    pending: PendingAgentMap,
-    handle: DbusWorkerHandle,
-}
-
-impl BluetoothAgentWorker {
-    pub(crate) fn spawn(
-        sender: calloop::channel::Sender<BluetoothAgentEvent>,
-        pending: PendingAgentMap,
-    ) -> Self {
-        let pending_for_thread = Arc::clone(&pending);
-        let handle = DbusWorkerHandle::spawn("waywi-dbus-bt-agent", move |stop_sig| {
-            futures_lite::future::block_on(run_bluetooth_agent_worker(
-                sender,
-                pending_for_thread,
-                stop_sig,
-            ));
-        });
-        Self { pending, handle }
-    }
-}
-
-impl Drop for BluetoothAgentWorker {
-    fn drop(&mut self) {
-        self.handle.trigger_stop();
-        cancel_all_pending_slots(&self.pending);
-    }
-}
-
-async fn run_bluetooth_agent_worker(
-    sender: calloop::channel::Sender<BluetoothAgentEvent>,
-    pending: PendingAgentMap,
-    stop_sig: AsyncStopSignal,
-) {
-    let iface = BluezAgentIface {
-        next_id: AtomicU64::new(1),
-        sender: sender.clone(),
-        pending: Arc::clone(&pending),
-        stop: stop_sig.clone(),
-    };
-
-    let conn_res = match zbus::connection::Builder::system() {
-        Ok(b) => match b.serve_at(BLUEZ_AGENT_OBJECT_PATH, iface) {
-            Ok(b2) => b2.build().await,
-            Err(e) => Err(e),
-        },
-        Err(e) => Err(e),
-    };
-
-    let conn = match conn_res {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = sender.send(BluetoothAgentEvent::Error(format!(
-                "failed to initialize BlueZ Agent1 server: {e}"
-            )));
-            return;
-        }
-    };
-
-    let Ok(agent_path) = ObjectPath::try_from(BLUEZ_AGENT_OBJECT_PATH) else {
-        return;
-    };
-
-    if let Err(e) = conn
-        .call_method(
-            Some(BLUEZ_DEST),
-            BLUEZ_BUS_PATH,
-            Some(BLUEZ_AGENT_MGR_IFACE),
-            "RegisterAgent",
-            &(&agent_path, "KeyboardDisplay"),
-        )
-        .await
-    {
-        let _ = sender.send(BluetoothAgentEvent::Error(format!(
-            "AgentManager1.RegisterAgent failed: {e}"
-        )));
-        return;
-    }
-
-    let is_default_agent = match conn
-        .call_method(
-            Some(BLUEZ_DEST),
-            BLUEZ_BUS_PATH,
-            Some(BLUEZ_AGENT_MGR_IFACE),
-            "RequestDefaultAgent",
-            &(&agent_path,),
-        )
-        .await
-    {
-        Ok(_) => true,
-        Err(e) => {
-            let _ = sender.send(BluetoothAgentEvent::Error(format!(
-                "AgentManager1.RequestDefaultAgent failed: {e}"
-            )));
-            false
-        }
-    };
-    let _ = sender.send(BluetoothAgentEvent::Registered { is_default_agent });
-
-    // Intercept incoming org.bluez.Agent1.Cancel / Release method calls directly on the
-    // connection stream so an in-flight `.await` inside `BluezAgentIface` is woken immediately
-    // even while zbus's ObjectServer serializes interface method dispatch.
-    let mut raw_stream = zbus::MessageStream::from(&conn);
-    use futures_lite::StreamExt;
-    while !stop_sig.is_stopped() {
-        let next_msg = futures_lite::future::or(async { Some(raw_stream.next().await) }, async {
-            stop_sig.wait_stopped().await;
-            None
-        })
-        .await;
-        let Some(Some(Ok(msg))) = next_msg else {
-            break;
-        };
-        let header = msg.header();
-        if header.message_type() == zbus::message::Type::MethodCall
-            && header.path().map(|p| p.as_str()) == Some(BLUEZ_AGENT_OBJECT_PATH)
-            && header.interface().map(|i| i.as_str()) == Some("org.bluez.Agent1")
-            && let Some("Cancel" | "Release") = header.member().map(|m| m.as_str())
-        {
-            cancel_all_pending_slots(&pending);
-        }
-    }
-
-    let _ = conn
-        .call_method(
-            Some(BLUEZ_DEST),
-            BLUEZ_BUS_PATH,
-            Some(BLUEZ_AGENT_MGR_IFACE),
-            "UnregisterAgent",
-            &(&agent_path,),
-        )
-        .await;
-    cancel_all_pending_slots(&pending);
-}
-
-struct BluezAgentIface {
-    next_id: AtomicU64,
-    sender: calloop::channel::Sender<BluetoothAgentEvent>,
-    pending: PendingAgentMap,
-    stop: AsyncStopSignal,
-}
-
-impl BluezAgentIface {
-    async fn await_user_reply(
-        &self,
-        make_req: impl FnOnce(u64) -> BluetoothAgentRequest,
-    ) -> std::result::Result<BluetoothAgentReply, zbus::fdo::Error> {
-        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let slot = AgentReplySlot::new();
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.insert(request_id, Arc::clone(&slot));
-        }
-        let _ = self
-            .sender
-            .send(BluetoothAgentEvent::Request(make_req(request_id)));
-
-        let reply = futures_lite::future::or(slot.wait(), async {
-            self.stop.wait_stopped().await;
-            None
-        })
-        .await;
-
-        if let Ok(mut guard) = self.pending.lock() {
-            guard.remove(&request_id);
-        }
-        match reply {
-            Some(BluetoothAgentReply::Reject) => {
-                Err(zbus::fdo::Error::Failed("org.bluez.Error.Rejected".into()))
-            }
-            Some(BluetoothAgentReply::Cancel) | None => {
-                Err(zbus::fdo::Error::Failed("org.bluez.Error.Canceled".into()))
-            }
-            Some(other) => Ok(other),
-        }
-    }
-}
-
-#[interface(name = "org.bluez.Agent1")]
-impl BluezAgentIface {
-    async fn release(&self) {
-        cancel_all_pending_slots(&self.pending);
-        let _ = self.sender.send(BluetoothAgentEvent::Released);
-    }
-
-    async fn request_pin_code(
-        &self,
-        device: OwnedObjectPath,
-    ) -> std::result::Result<String, zbus::fdo::Error> {
-        let dev = device.to_string();
-        match self
-            .await_user_reply(|request_id| BluetoothAgentRequest::RequestPinCode {
-                request_id,
-                device_path: dev,
-            })
-            .await?
-        {
-            BluetoothAgentReply::PinCode(pin) => Ok(pin),
-            _ => Err(zbus::fdo::Error::Failed("org.bluez.Error.Rejected".into())),
-        }
-    }
-
-    async fn display_pin_code(&self, device: OwnedObjectPath, pincode: String) {
-        let _ = self.sender.send(BluetoothAgentEvent::Request(
-            BluetoothAgentRequest::DisplayPinCode {
-                device_path: device.to_string(),
-                pincode,
-            },
-        ));
-    }
-
-    async fn request_passkey(
-        &self,
-        device: OwnedObjectPath,
-    ) -> std::result::Result<u32, zbus::fdo::Error> {
-        let dev = device.to_string();
-        match self
-            .await_user_reply(|request_id| BluetoothAgentRequest::RequestPasskey {
-                request_id,
-                device_path: dev,
-            })
-            .await?
-        {
-            BluetoothAgentReply::Passkey(pk) => Ok(pk),
-            _ => Err(zbus::fdo::Error::Failed("org.bluez.Error.Rejected".into())),
-        }
-    }
-
-    async fn display_passkey(&self, device: OwnedObjectPath, passkey: u32, entered: u16) {
-        let _ = self.sender.send(BluetoothAgentEvent::Request(
-            BluetoothAgentRequest::DisplayPasskey {
-                device_path: device.to_string(),
-                passkey,
-                entered,
-            },
-        ));
-    }
-
-    async fn request_confirmation(
-        &self,
-        device: OwnedObjectPath,
-        passkey: u32,
-    ) -> std::result::Result<(), zbus::fdo::Error> {
-        let dev = device.to_string();
-        match self
-            .await_user_reply(|request_id| BluetoothAgentRequest::RequestConfirmation {
-                request_id,
-                device_path: dev,
-                passkey,
-            })
-            .await?
-        {
-            BluetoothAgentReply::Accept | BluetoothAgentReply::Passkey(_) => Ok(()),
-            _ => Err(zbus::fdo::Error::Failed("org.bluez.Error.Rejected".into())),
-        }
-    }
-
-    async fn request_authorization(
-        &self,
-        device: OwnedObjectPath,
-    ) -> std::result::Result<(), zbus::fdo::Error> {
-        let dev = device.to_string();
-        match self
-            .await_user_reply(|request_id| BluetoothAgentRequest::RequestAuthorization {
-                request_id,
-                device_path: dev,
-            })
-            .await?
-        {
-            BluetoothAgentReply::Accept => Ok(()),
-            _ => Err(zbus::fdo::Error::Failed("org.bluez.Error.Rejected".into())),
-        }
-    }
-
-    async fn authorize_service(
-        &self,
-        device: OwnedObjectPath,
-        uuid: String,
-    ) -> std::result::Result<(), zbus::fdo::Error> {
-        let dev = device.to_string();
-        match self
-            .await_user_reply(|request_id| BluetoothAgentRequest::AuthorizeService {
-                request_id,
-                device_path: dev,
-                uuid,
-            })
-            .await?
-        {
-            BluetoothAgentReply::Accept => Ok(()),
-            _ => Err(zbus::fdo::Error::Failed("org.bluez.Error.Rejected".into())),
-        }
-    }
-
-    async fn cancel(&self) {
-        cancel_all_pending_slots(&self.pending);
-        let _ = self.sender.send(BluetoothAgentEvent::Cancelled);
-    }
-}
-
 pub(crate) fn parse_bluez_objects(objects: &ManagedObjects) -> BluetoothSnapshot {
     let mut adapters = Vec::new();
     let mut devices = Vec::new();
@@ -1000,8 +692,10 @@ pub(crate) fn parse_bluez_objects(objects: &ManagedObjects) -> BluetoothSnapshot
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
     use zbus::zvariant::{OwnedValue, Value};
 
+    use super::agent::{AgentReplySlot, BluezAgentDbusError, cancel_all_pending_slots};
     use super::*;
 
     #[test]
@@ -1109,5 +803,17 @@ mod tests {
             .unwrap();
         let res2 = futures_lite::future::block_on(slot2.wait());
         assert_eq!(res2, Some(BluetoothAgentReply::Passkey(123_456)));
+
+        // Verify exact official BlueZ Agent1 wire error names.
+        let rej = BluezAgentDbusError::Rejected("rejected".into());
+        let can = BluezAgentDbusError::Canceled("canceled".into());
+        assert_eq!(
+            zbus::DBusError::name(&rej).as_str(),
+            "org.bluez.Error.Rejected"
+        );
+        assert_eq!(
+            zbus::DBusError::name(&can).as_str(),
+            "org.bluez.Error.Canceled"
+        );
     }
 }

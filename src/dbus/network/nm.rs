@@ -570,7 +570,7 @@ impl NetworkManagerClient<'_> {
                     "no pending NetworkManager secret agent request with id {request_id}"
                 ))
             })?;
-        slot.resolve(reply);
+        slot.resolve(agent::PendingNmSecretReply::User(reply));
         Ok(())
     }
 }
@@ -971,5 +971,17 @@ mod tests {
         };
         assert_eq!(snap.active_vpns().count(), 2);
         assert_eq!(snap.saved_vpns().count(), 1);
+
+        // Verify exact official libnm NMSecretAgentError wire names.
+        let user_c = agent::NmSecretAgentDbusError::UserCanceled("user".into());
+        let agent_c = agent::NmSecretAgentDbusError::AgentCanceled("daemon".into());
+        assert_eq!(
+            zbus::DBusError::name(&user_c).as_str(),
+            "org.freedesktop.NetworkManager.SecretAgent.UserCanceled"
+        );
+        assert_eq!(
+            zbus::DBusError::name(&agent_c).as_str(),
+            "org.freedesktop.NetworkManager.SecretAgent.AgentCanceled"
+        );
     }
 }

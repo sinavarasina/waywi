@@ -19,7 +19,7 @@ use crate::error::{Result, WaywiError};
 use crate::subscription::{Subscription, SubscriptionSpec};
 
 use super::client::{
-    DBUS_FAST_TIMEOUT, DBUS_PORTAL_INTERACTIVE_TIMEOUT, DbusActionLane, DbusClient, LaneActionSpec,
+    DBUS_FAST_TIMEOUT, DbusActionLane, DbusClient, LaneActionSpec, dbus_interactive_timeout,
 };
 use super::types::{Dbus, DbusBus};
 use super::worker::DbusDropCallGuard;
@@ -216,11 +216,10 @@ impl PolkitClient<'_> {
         let action_owned = action_id.to_owned();
         let details_owned = details.clone();
         let cancel_owned = resolve_polkit_cancellation_id(cancellation_id);
-        let timeout = if flags.contains(PolkitCheckFlags::ALLOW_USER_INTERACTION) {
-            DBUS_PORTAL_INTERACTIVE_TIMEOUT
-        } else {
-            DBUS_FAST_TIMEOUT
-        };
+        let timeout = dbus_interactive_timeout(
+            flags.contains(PolkitCheckFlags::ALLOW_USER_INTERACTION),
+            DBUS_FAST_TIMEOUT,
+        );
         let target = action_owned.clone();
         self.0.submit_lane_action(
             LaneActionSpec::fast(
@@ -345,5 +344,11 @@ mod tests {
         assert!(a.starts_with("waywi-polkit-"));
         assert!(b.starts_with("waywi-polkit-"));
         assert_ne!(a, b);
+
+        let err = agent::PolkitDbusError::Cancelled("cancelled".into());
+        assert_eq!(
+            zbus::DBusError::name(&err).as_str(),
+            "org.freedesktop.PolicyKit1.Error.Cancelled"
+        );
     }
 }

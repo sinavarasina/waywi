@@ -649,6 +649,164 @@ where
     results.into_iter().flatten().collect()
 }
 
+/// Races `fut` against `stop`, returning `None` immediately when the worker stop signal fires.
+pub(crate) async fn race_stop<T, Fut: std::future::Future<Output = T>>(
+    stop: &AsyncStopSignal,
+    fut: Fut,
+) -> Option<T> {
+    if stop.is_stopped() {
+        return None;
+    }
+    futures_lite::future::or(async { Some(fut.await) }, async {
+        stop.wait_stopped().await;
+        None
+    })
+    .await
+}
+
+/// Sends a fire-and-forget D-Bus method call (`Flags::NoReplyExpected`) for worker teardown
+/// (`UnregisterAgent`, `Session.Close`, `VerifyStop`, `EnrollStop`, `Release`) so stopping a
+/// subscription worker never holds the background thread or socket for up to D-Bus's 25-second
+/// reply timeout if a daemon is slow or restarting.
+pub(crate) async fn send_no_reply<B: serde::Serialize + zbus::zvariant::DynamicType>(
+    conn: &zbus::Connection,
+    destination: &str,
+    path: &str,
+    interface: &str,
+    member: &str,
+    body: &B,
+) {
+    if let Ok(builder) = zbus::Message::method_call(path, member)
+        && let Ok(builder) = builder.destination(destination)
+        && let Ok(builder) = builder.interface(interface)
+        && let Ok(msg) = builder
+            .with_flags(zbus::message::Flags::NoReplyExpected)
+            .and_then(|b| b.build(body))
+    {
+        let _ = conn.send(&msg).await;
+    }
+}
+
+/// Installs a server-side `NameOwnerChanged` match rule for `well_known_name` on `conn`.
+pub(crate) async fn subscribe_name_owner_changed(
+    conn: &zbus::Connection,
+    stop: &AsyncStopSignal,
+    well_known_name: &str,
+) -> bool {
+    let rule = format!(
+        "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{well_known_name}'"
+    );
+    race_stop(
+        stop,
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "AddMatch",
+            &(rule.as_str(),),
+        ),
+    )
+    .await
+    .is_some()
+}
+
+/// Queries the current unique bus owner of `well_known_name`, returning `None` if stopped or if
+/// the service is not currently running.
+pub(crate) async fn query_name_owner(
+    conn: &zbus::Connection,
+    stop: &AsyncStopSignal,
+    well_known_name: &str,
+) -> Option<String> {
+    let reply = race_stop(
+        stop,
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetNameOwner",
+            &(well_known_name,),
+        ),
+    )
+    .await?
+    .ok()?;
+    reply
+        .body()
+        .deserialize::<String>()
+        .ok()
+        .filter(|s| !s.is_empty())
+}
+
+/// Parses an incoming `org.freedesktop.DBus.NameOwnerChanged` signal targeting `well_known_name`.
+///
+/// Returns:
+/// - `None` if `msg` is not a matching `NameOwnerChanged` signal,
+/// - `Some(None)` if the daemon disappeared (`new_owner` is empty),
+/// - `Some(Some(new_owner))` if a daemon instance acquired `well_known_name`.
+pub(crate) fn parse_name_owner_changed(
+    msg: &zbus::Message,
+    well_known_name: &str,
+) -> Option<Option<String>> {
+    let header = msg.header();
+    if header.message_type() != zbus::message::Type::Signal
+        || header.interface().map(|i| i.as_str()) != Some("org.freedesktop.DBus")
+        || header.member().map(|m| m.as_str()) != Some("NameOwnerChanged")
+    {
+        return None;
+    }
+    let (name, _old_owner, new_owner) =
+        msg.body().deserialize::<(String, String, String)>().ok()?;
+    if name != well_known_name {
+        return None;
+    }
+    if new_owner.is_empty() {
+        Some(None)
+    } else {
+        Some(Some(new_owner))
+    }
+}
+
+/// Action to take in a D-Bus agent worker when `NameOwnerChanged` reports a daemon transition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DaemonOwnerAction {
+    /// No state change (duplicate signal for the already-registered daemon owner).
+    Ignore,
+    /// The daemon left the bus; clear any pending prompts from the old instance.
+    Lost,
+    /// A new daemon instance claimed the well-known name; clear stale prompts and re-register.
+    Reacquire(String),
+}
+
+/// Tracks the currently registered daemon unique bus name so agent workers avoid duplicate
+/// `RegisterAgent` (`AlreadyExists`) races at startup while reliably re-registering after any
+/// daemon restart or late boot.
+#[derive(Debug, Default)]
+pub(crate) struct DaemonOwnerTracker {
+    registered_owner: Option<String>,
+}
+
+impl DaemonOwnerTracker {
+    pub(crate) fn mark_registered(&mut self, owner: Option<String>) {
+        self.registered_owner = owner.filter(|s| !s.is_empty());
+    }
+
+    pub(crate) fn on_owner_changed(&mut self, new_owner: Option<String>) -> DaemonOwnerAction {
+        match new_owner.filter(|s| !s.is_empty()) {
+            None => {
+                self.registered_owner = None;
+                DaemonOwnerAction::Lost
+            }
+            Some(owner) => {
+                if self.registered_owner.as_deref() == Some(owner.as_str()) {
+                    DaemonOwnerAction::Ignore
+                } else {
+                    self.registered_owner = None;
+                    DaemonOwnerAction::Reacquire(owner)
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -722,5 +880,57 @@ mod tests {
             new_owner: Some(":1.9".to_owned()),
         };
         assert!(present.is_present());
+    }
+
+    #[test]
+    fn daemon_owner_tracker_handles_startup_restart_and_dedup() {
+        let mut tracker = DaemonOwnerTracker::default();
+        tracker.mark_registered(Some(":1.10".into()));
+        // Duplicate NameOwnerChanged for the already-registered owner is ignored.
+        assert_eq!(
+            tracker.on_owner_changed(Some(":1.10".into())),
+            DaemonOwnerAction::Ignore
+        );
+        // Daemon exits -> Lost.
+        assert_eq!(tracker.on_owner_changed(None), DaemonOwnerAction::Lost);
+        assert_eq!(
+            tracker.on_owner_changed(Some(String::new())),
+            DaemonOwnerAction::Lost
+        );
+        // New daemon claims well-known name -> Reacquire.
+        assert_eq!(
+            tracker.on_owner_changed(Some(":1.25".into())),
+            DaemonOwnerAction::Reacquire(":1.25".into())
+        );
+        tracker.mark_registered(Some(":1.25".into()));
+        assert_eq!(
+            tracker.on_owner_changed(Some(":1.25".into())),
+            DaemonOwnerAction::Ignore
+        );
+        // Direct handoff to another owner without empty gap -> Reacquire.
+        assert_eq!(
+            tracker.on_owner_changed(Some(":1.30".into())),
+            DaemonOwnerAction::Reacquire(":1.30".into())
+        );
+    }
+
+    #[test]
+    fn interactive_timeout_helper_selects_120s_when_interactive() {
+        use super::super::client::{
+            DBUS_FAST_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT, DBUS_SLOW_TIMEOUT,
+            dbus_interactive_timeout,
+        };
+        assert_eq!(
+            dbus_interactive_timeout(true, DBUS_SLOW_TIMEOUT),
+            DBUS_INTERACTIVE_TIMEOUT
+        );
+        assert_eq!(
+            dbus_interactive_timeout(false, DBUS_SLOW_TIMEOUT),
+            DBUS_SLOW_TIMEOUT
+        );
+        assert_eq!(
+            dbus_interactive_timeout(false, DBUS_FAST_TIMEOUT),
+            DBUS_FAST_TIMEOUT
+        );
     }
 }

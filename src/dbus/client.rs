@@ -93,7 +93,21 @@ pub(crate) fn validate_object_path(path: &str, label: &str) -> Result<String> {
 const LANE_CAPACITY: usize = 64;
 pub(crate) const DBUS_FAST_TIMEOUT: Duration = Duration::from_secs(4);
 pub(crate) const DBUS_SLOW_TIMEOUT: Duration = Duration::from_secs(25);
-pub(crate) const DBUS_PORTAL_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
+pub(crate) const DBUS_INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Selects [`DBUS_INTERACTIVE_TIMEOUT`] when user/Polkit interaction is allowed, otherwise
+/// `non_interactive_fallback` (typically [`DBUS_FAST_TIMEOUT`] or [`DBUS_SLOW_TIMEOUT`]).
+#[inline]
+pub(crate) const fn dbus_interactive_timeout(
+    interactive: bool,
+    non_interactive_fallback: Duration,
+) -> Duration {
+    if interactive {
+        DBUS_INTERACTIVE_TIMEOUT
+    } else {
+        non_interactive_fallback
+    }
+}
 
 /// Isolated execution lanes preventing slow radio paging, interactive portal dialogs, privileged
 /// system-bus transactions, or a hung service from blocking unrelated desktop subsystems while

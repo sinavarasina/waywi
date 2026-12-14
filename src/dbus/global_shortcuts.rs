@@ -416,15 +416,15 @@ async fn run_portal_worker(
         }
     }
 
-    let _ = conn
-        .call_method(
-            Some(PORTAL_DEST),
-            session_handle.as_str(),
-            Some(PORTAL_SESSION_IFACE),
-            "Close",
-            &(),
-        )
-        .await;
+    super::worker::send_no_reply(
+        &conn,
+        PORTAL_DEST,
+        session_handle.as_str(),
+        PORTAL_SESSION_IFACE,
+        "Close",
+        &(),
+    )
+    .await;
 }
 
 pub(crate) fn parse_bound_shortcuts_value(val: &OwnedValue) -> Vec<BoundGlobalShortcut> {

@@ -4,11 +4,24 @@ use std::sync::{Arc, Mutex};
 
 use zbus::zvariant::ObjectPath;
 
-use super::super::super::client::{DbusSharedBus, connect_shared_bus};
-use super::super::super::types::DbusBus;
-use super::super::super::worker::{AsyncReplySlot, AsyncStopSignal, DbusWorkerHandle};
+use super::super::super::worker::{
+    AsyncReplySlot, AsyncStopSignal, DaemonOwnerAction, DaemonOwnerTracker, DbusWorkerHandle,
+    parse_name_owner_changed, query_name_owner, race_stop, send_no_reply,
+    subscribe_name_owner_changed,
+};
 use super::types::{IwdAgentEvent, IwdAgentReply, IwdAgentRequest};
 use super::{IWD_AGENT_MGR_IFACE, IWD_AGENT_MGR_PATH, IWD_AGENT_PATH, IWD_DEST};
+
+const IWD_AGENT_IFACE: &str = "net.connman.iwd.Agent";
+
+/// Official `net.connman.iwd.Agent.Error.*` D-Bus error responses returned by `net.connman.iwd.Agent`.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "net.connman.iwd.Agent.Error")]
+pub(super) enum IwdAgentDbusError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    Canceled(String),
+}
 
 pub(crate) type IwdAgentReplySlot = AsyncReplySlot<IwdAgentReply>;
 pub(crate) type PendingIwdAgentMap = Arc<Mutex<HashMap<u64, Arc<IwdAgentReplySlot>>>>;
@@ -59,7 +72,10 @@ impl IwdAgentIface {
         let _ = self.sender.send(IwdAgentEvent::Released);
     }
 
-    async fn request_passphrase(&self, network: ObjectPath<'_>) -> zbus::fdo::Result<String> {
+    async fn request_passphrase(
+        &self,
+        network: ObjectPath<'_>,
+    ) -> std::result::Result<String, IwdAgentDbusError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         match self
             .await_reply(
@@ -72,16 +88,14 @@ impl IwdAgentIface {
             .await
         {
             IwdAgentReply::Passphrase(secret) => Ok(secret),
-            _ => Err(zbus::fdo::Error::Failed(
-                "net.connman.iwd.Error.Canceled".into(),
-            )),
+            _ => Err(IwdAgentDbusError::Canceled("Canceled by user".into())),
         }
     }
 
     async fn request_private_key_passphrase(
         &self,
         network: ObjectPath<'_>,
-    ) -> zbus::fdo::Result<String> {
+    ) -> std::result::Result<String, IwdAgentDbusError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         match self
             .await_reply(
@@ -94,16 +108,14 @@ impl IwdAgentIface {
             .await
         {
             IwdAgentReply::Passphrase(secret) => Ok(secret),
-            _ => Err(zbus::fdo::Error::Failed(
-                "net.connman.iwd.Error.Canceled".into(),
-            )),
+            _ => Err(IwdAgentDbusError::Canceled("Canceled by user".into())),
         }
     }
 
     async fn request_user_name_and_password(
         &self,
         network: ObjectPath<'_>,
-    ) -> zbus::fdo::Result<(String, String)> {
+    ) -> std::result::Result<(String, String), IwdAgentDbusError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         match self
             .await_reply(
@@ -116,9 +128,7 @@ impl IwdAgentIface {
             .await
         {
             IwdAgentReply::UserNameAndPassword { username, password } => Ok((username, password)),
-            _ => Err(zbus::fdo::Error::Failed(
-                "net.connman.iwd.Error.Canceled".into(),
-            )),
+            _ => Err(IwdAgentDbusError::Canceled("Canceled by user".into())),
         }
     }
 
@@ -126,7 +136,7 @@ impl IwdAgentIface {
         &self,
         network: ObjectPath<'_>,
         user_name: &str,
-    ) -> zbus::fdo::Result<String> {
+    ) -> std::result::Result<String, IwdAgentDbusError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         match self
             .await_reply(
@@ -140,9 +150,7 @@ impl IwdAgentIface {
             .await
         {
             IwdAgentReply::Passphrase(secret) => Ok(secret),
-            _ => Err(zbus::fdo::Error::Failed(
-                "net.connman.iwd.Error.Canceled".into(),
-            )),
+            _ => Err(IwdAgentDbusError::Canceled("Canceled by user".into())),
         }
     }
 
@@ -154,7 +162,24 @@ impl IwdAgentIface {
     }
 }
 
-/// Dedicated background worker registering `net.connman.iwd.Agent` with `AgentManager`.
+async fn register_iwd_agent(
+    conn: &zbus::Connection,
+    agent_obj: &ObjectPath<'_>,
+) -> std::result::Result<(), zbus::Error> {
+    conn.call_method(
+        Some(IWD_DEST),
+        IWD_AGENT_MGR_PATH,
+        Some(IWD_AGENT_MGR_IFACE),
+        "RegisterAgent",
+        &(agent_obj,),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Dedicated background worker registering `net.connman.iwd.Agent` with `AgentManager`,
+/// automatically re-registering across `iwd.service` restarts and intercepting `Cancel`/`Release`
+/// directly on the connection stream so in-flight prompts wake immediately.
 pub(crate) struct IwdAgentWorker {
     pending: PendingIwdAgentMap,
     handle: DbusWorkerHandle,
@@ -164,69 +189,121 @@ impl IwdAgentWorker {
     pub(crate) fn spawn(
         sender: calloop::channel::Sender<IwdAgentEvent>,
         pending: PendingIwdAgentMap,
-        shared: DbusSharedBus,
     ) -> Self {
         let pending_cl = Arc::clone(&pending);
         let handle = DbusWorkerHandle::spawn("waywi-dbus-iwd-agent", move |stop_sig| {
-            let Ok(conn) = connect_shared_bus(DbusBus::System, &shared) else {
-                let _ = sender.send(IwdAgentEvent::Error(
-                    "failed to connect to system D-Bus for iwd agent".into(),
-                ));
-                return;
-            };
-            let iface = IwdAgentIface {
-                next_id: AtomicU64::new(1),
-                sender: sender.clone(),
-                pending: Arc::clone(&pending_cl),
-                stop: stop_sig.clone(),
-            };
             futures_lite::future::block_on(async move {
-                if let Err(e) = conn.object_server().at(IWD_AGENT_PATH, iface).await {
-                    let _ = sender.send(IwdAgentEvent::Error(format!(
-                        "iwd agent serve_at failed: {e}"
-                    )));
+                let iface = IwdAgentIface {
+                    next_id: AtomicU64::new(1),
+                    sender: sender.clone(),
+                    pending: Arc::clone(&pending_cl),
+                    stop: stop_sig.clone(),
+                };
+                let Some(conn_res) = race_stop(&stop_sig, async {
+                    match zbus::connection::Builder::system() {
+                        Ok(b) => match b.serve_at(IWD_AGENT_PATH, iface) {
+                            Ok(b2) => b2.build().await,
+                            Err(e) => Err(e),
+                        },
+                        Err(e) => Err(e),
+                    }
+                })
+                .await
+                else {
                     return;
-                }
+                };
+                let conn = match conn_res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = sender.send(IwdAgentEvent::Error(format!(
+                            "failed to initialize iwd Agent server: {e}"
+                        )));
+                        return;
+                    }
+                };
                 let Ok(agent_obj) = ObjectPath::try_from(IWD_AGENT_PATH) else {
                     return;
                 };
-                if let Err(e) = conn
-                    .call_method(
-                        Some(IWD_DEST),
-                        IWD_AGENT_MGR_PATH,
-                        Some(IWD_AGENT_MGR_IFACE),
-                        "RegisterAgent",
-                        &(agent_obj.clone(),),
-                    )
-                    .await
-                {
-                    let _ = sender.send(IwdAgentEvent::Error(format!(
-                        "iwd AgentManager.RegisterAgent failed: {e}"
-                    )));
-                    let _ = conn
-                        .object_server()
-                        .remove::<IwdAgentIface, _>(IWD_AGENT_PATH)
-                        .await;
+
+                if !subscribe_name_owner_changed(&conn, &stop_sig, IWD_DEST).await {
                     return;
                 }
-                let _ = sender.send(IwdAgentEvent::Registered);
+                let mut tracker = DaemonOwnerTracker::default();
+                let initial_owner = query_name_owner(&conn, &stop_sig, IWD_DEST).await;
+                if stop_sig.is_stopped() {
+                    return;
+                }
+                if let Some(reg_res) =
+                    race_stop(&stop_sig, register_iwd_agent(&conn, &agent_obj)).await
+                {
+                    match reg_res {
+                        Ok(()) => {
+                            tracker.mark_registered(initial_owner);
+                            let _ = sender.send(IwdAgentEvent::Registered);
+                        }
+                        Err(e) => {
+                            let _ = sender.send(IwdAgentEvent::Error(format!(
+                                "iwd AgentManager.RegisterAgent failed: {e}"
+                            )));
+                        }
+                    }
+                } else {
+                    return;
+                }
 
-                stop_sig.wait_stopped().await;
+                // Intercept incoming `Cancel`/`Release` calls directly on the raw stream so an
+                // in-flight `Request*` `.await` wakes immediately even while `zbus` serializes
+                // `ObjectServer` method dispatch, and watch `NameOwnerChanged` for `iwd` restarts.
+                let mut raw_stream = zbus::MessageStream::from(&conn);
+                use futures_lite::StreamExt;
+                while !stop_sig.is_stopped() {
+                    let Some(Some(Ok(msg))) = race_stop(&stop_sig, raw_stream.next()).await else {
+                        break;
+                    };
+                    let header = msg.header();
+                    if header.message_type() == zbus::message::Type::MethodCall
+                        && header.path().map(|p| p.as_str()) == Some(IWD_AGENT_PATH)
+                        && header.interface().map(|i| i.as_str()) == Some(IWD_AGENT_IFACE)
+                        && let Some("Cancel" | "Release") = header.member().map(|m| m.as_str())
+                    {
+                        cancel_all_iwd_agent_slots(&pending_cl);
+                    } else if let Some(new_owner) = parse_name_owner_changed(&msg, IWD_DEST) {
+                        match tracker.on_owner_changed(new_owner) {
+                            DaemonOwnerAction::Ignore => {}
+                            DaemonOwnerAction::Lost => {
+                                cancel_all_iwd_agent_slots(&pending_cl);
+                            }
+                            DaemonOwnerAction::Reacquire(owner) => {
+                                cancel_all_iwd_agent_slots(&pending_cl);
+                                match race_stop(&stop_sig, register_iwd_agent(&conn, &agent_obj))
+                                    .await
+                                {
+                                    Some(Ok(())) => {
+                                        tracker.mark_registered(Some(owner));
+                                        let _ = sender.send(IwdAgentEvent::Registered);
+                                    }
+                                    Some(Err(e)) => {
+                                        let _ = sender.send(IwdAgentEvent::Error(format!(
+                                            "iwd AgentManager.RegisterAgent re-register failed: {e}"
+                                        )));
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
+                    }
+                }
 
                 cancel_all_iwd_agent_slots(&pending_cl);
-                let _ = conn
-                    .call_method(
-                        Some(IWD_DEST),
-                        IWD_AGENT_MGR_PATH,
-                        Some(IWD_AGENT_MGR_IFACE),
-                        "UnregisterAgent",
-                        &(agent_obj,),
-                    )
-                    .await;
-                let _ = conn
-                    .object_server()
-                    .remove::<IwdAgentIface, _>(IWD_AGENT_PATH)
-                    .await;
+                send_no_reply(
+                    &conn,
+                    IWD_DEST,
+                    IWD_AGENT_MGR_PATH,
+                    IWD_AGENT_MGR_IFACE,
+                    "UnregisterAgent",
+                    &(agent_obj,),
+                )
+                .await;
             });
         });
         Self { pending, handle }

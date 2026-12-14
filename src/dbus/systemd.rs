@@ -15,7 +15,7 @@ use crate::subscription::{Subscription, SubscriptionSpec};
 
 use super::client::{
     DBUS_SLOW_TIMEOUT, DbusActionLane, DbusActionReply, DbusClient, DbusSharedBus, LaneActionSpec,
-    connect_shared_bus,
+    connect_shared_bus, dbus_interactive_timeout,
 };
 use super::types::{Dbus, DbusBus};
 use super::worker::{DbusWorkerHandle, ServiceWatchWorker};
@@ -419,7 +419,7 @@ impl TimedateClient<'_> {
                 "timedate1.SetTimezone",
                 target,
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 conn.call_method(
                     Some(TIMEDATE_DEST),
@@ -443,7 +443,7 @@ impl TimedateClient<'_> {
                 "timedate1.SetNTP",
                 enabled.to_string(),
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 conn.call_method(
                     Some(TIMEDATE_DEST),
@@ -472,7 +472,7 @@ impl TimedateClient<'_> {
                 "timedate1.SetLocalRTC",
                 local_rtc.to_string(),
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 conn.call_method(
                     Some(TIMEDATE_DEST),
@@ -496,7 +496,7 @@ impl TimedateClient<'_> {
                 "timedate1.SetTime",
                 usec_utc.to_string(),
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 conn.call_method(
                     Some(TIMEDATE_DEST),
@@ -543,7 +543,7 @@ impl HostnameClient<'_> {
                 "hostname1.SetPrettyHostname",
                 target,
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 conn.call_method(
                     Some(HOSTNAME_DEST),
@@ -571,7 +571,7 @@ impl HostnameClient<'_> {
                 "hostname1.SetStaticHostname",
                 target,
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 conn.call_method(
                     Some(HOSTNAME_DEST),
@@ -631,7 +631,7 @@ impl LocaleClient<'_> {
                 "locale1.SetX11Keyboard",
                 target,
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 conn.call_method(
                     Some(LOCALE_DEST),
@@ -666,7 +666,7 @@ impl LocaleClient<'_> {
                 "locale1.SetLocale",
                 target,
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
                 conn.call_method(

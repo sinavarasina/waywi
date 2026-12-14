@@ -209,10 +209,17 @@ impl<A: Application> HeadlessRuntime<A> {
 
         #[cfg(feature = "screencopy")]
         {
-            let sc_supported = self.core.capabilities.has(Capability::Screencopy);
-            for (_target, _overlay_cursor, callback) in post.screencopy_requests {
-                let result = if !sc_supported {
-                    Err(WaywiError::UnsupportedCapability(Capability::Screencopy))
+            for (target, _overlay_cursor, callback) in post.screencopy_requests {
+                let required_cap = match target {
+                    #[cfg(feature = "foreign-toplevel")]
+                    crate::wayland_ext::ScreencopyTarget::Toplevel(_)
+                    | crate::wayland_ext::ScreencopyTarget::ToplevelIdentifier(_) => {
+                        Capability::ToplevelScreencopy
+                    }
+                    _ => Capability::Screencopy,
+                };
+                let result = if !self.core.capabilities.has(required_cap) {
+                    Err(WaywiError::UnsupportedCapability(required_cap))
                 } else if let Some(frame) = self.synthetic_screencopy.clone() {
                     Ok(frame)
                 } else {

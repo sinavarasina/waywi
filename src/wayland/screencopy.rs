@@ -1,6 +1,7 @@
-//! Wayland screen/output pixel capture backend supporting:
-//! 1. `ext_image_copy_capture_v1` + `ext_output_image_capture_source_manager_v1` (preferred)
-//! 2. `zwlr_screencopy_manager_v1` (fallback & native sub-region capture)
+//! Wayland screen/output and per-window pixel capture backend supporting:
+//! 1. `ext_image_copy_capture_v1` + `ext_output_image_capture_source_manager_v1` (preferred for outputs)
+//! 2. `ext_image_copy_capture_v1` + `ext_foreign_toplevel_image_capture_source_manager_v1` (per-window toplevel capture)
+//! 3. `zwlr_screencopy_manager_v1` (fallback & native sub-region capture)
 
 use std::collections::HashMap;
 use std::ffi::CString;
@@ -11,12 +12,18 @@ use rustix::fs::{MemfdFlags, ftruncate, memfd_create};
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::{wl_buffer, wl_output, wl_shm, wl_shm_pool};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+#[cfg(feature = "foreign-toplevel")]
+use wayland_protocols::ext::foreign_toplevel_list::v1::client::ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1;
+#[cfg(feature = "foreign-toplevel")]
+use wayland_protocols::ext::image_capture_source::v1::client::ext_foreign_toplevel_image_capture_source_manager_v1::{
+    self, ExtForeignToplevelImageCaptureSourceManagerV1,
+};
 use wayland_protocols::ext::image_capture_source::v1::client::{
     ext_image_capture_source_v1::{self, ExtImageCaptureSourceV1},
     ext_output_image_capture_source_manager_v1::{self, ExtOutputImageCaptureSourceManagerV1},
 };
 use wayland_protocols::ext::image_copy_capture::v1::client::{
-    ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1},
+    ext_image_copy_capture_frame_v1::{self, ExtImageCopyCaptureFrameV1, FailureReason},
     ext_image_copy_capture_manager_v1::{self, ExtImageCopyCaptureManagerV1, Options},
     ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
 };
@@ -132,6 +139,8 @@ struct ExtPending {
     transform: wl_output::Transform,
     crop: Option<Bounds>,
     output_logical_size: LogicalSize,
+    constraints_dirty: bool,
+    retried_constraints: bool,
 }
 
 impl Drop for ExtPending {
@@ -148,6 +157,8 @@ impl Drop for ExtPending {
 pub(crate) struct WaylandScreencopyState {
     ext_mgr: Option<ExtImageCopyCaptureManagerV1>,
     ext_output_src_mgr: Option<ExtOutputImageCaptureSourceManagerV1>,
+    #[cfg(feature = "foreign-toplevel")]
+    ext_toplevel_src_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
     wlr_mgr: Option<ZwlrScreencopyManagerV1>,
     wlr_pending: HashMap<u64, WlrPending>,
     ext_pending: HashMap<u64, ExtPending>,
@@ -161,6 +172,10 @@ impl Drop for WaylandScreencopyState {
             m.destroy();
         }
         if let Some(m) = self.ext_output_src_mgr.take() {
+            m.destroy();
+        }
+        #[cfg(feature = "foreign-toplevel")]
+        if let Some(m) = self.ext_toplevel_src_mgr.take() {
             m.destroy();
         }
         if let Some(m) = self.wlr_mgr.take() {
@@ -177,12 +192,18 @@ impl WaylandScreencopyState {
         let ext_output_src_mgr = globals
             .bind::<ExtOutputImageCaptureSourceManagerV1, _, _>(qh, 1..=1, ())
             .ok();
+        #[cfg(feature = "foreign-toplevel")]
+        let ext_toplevel_src_mgr = globals
+            .bind::<ExtForeignToplevelImageCaptureSourceManagerV1, _, _>(qh, 1..=1, ())
+            .ok();
         let wlr_mgr = globals
             .bind::<ZwlrScreencopyManagerV1, _, _>(qh, 1..=3, ())
             .ok();
         Self {
             ext_mgr,
             ext_output_src_mgr,
+            #[cfg(feature = "foreign-toplevel")]
+            ext_toplevel_src_mgr,
             wlr_mgr,
             wlr_pending: HashMap::new(),
             ext_pending: HashMap::new(),
@@ -192,6 +213,50 @@ impl WaylandScreencopyState {
     #[must_use]
     pub(crate) fn is_supported(&self) -> bool {
         (self.ext_mgr.is_some() && self.ext_output_src_mgr.is_some()) || self.wlr_mgr.is_some()
+    }
+
+    #[cfg(feature = "foreign-toplevel")]
+    #[must_use]
+    pub(crate) fn supports_toplevel_capture(&self) -> bool {
+        self.ext_mgr.is_some() && self.ext_toplevel_src_mgr.is_some()
+    }
+
+    fn begin_ext_session(
+        &mut self,
+        request_id: u64,
+        ext_mgr: &ExtImageCopyCaptureManagerV1,
+        source: ExtImageCaptureSourceV1,
+        crop: Option<(Bounds, LogicalSize)>,
+        overlay_cursor: bool,
+        qh: &QueueHandle<WaylandState>,
+    ) {
+        let opts = if overlay_cursor {
+            Options::PaintCursors
+        } else {
+            Options::empty()
+        };
+        let session = ext_mgr.create_session(&source, opts, qh, request_id);
+        let (crop_bounds, output_logical_size) = match crop {
+            Some((b, sz)) => (Some(b), sz),
+            None => (None, LogicalSize::ZERO),
+        };
+        self.ext_pending.insert(
+            request_id,
+            ExtPending {
+                source,
+                session,
+                frame: None,
+                width: 0,
+                height: 0,
+                chosen_format: None,
+                shm: None,
+                transform: wl_output::Transform::Normal,
+                crop: crop_bounds,
+                output_logical_size,
+                constraints_dirty: false,
+                retried_constraints: false,
+            },
+        );
     }
 
     /// Starts a non-blocking capture for `request_id` on `output` (optional logical `region`).
@@ -205,30 +270,17 @@ impl WaylandScreencopyState {
         qh: &QueueHandle<WaylandState>,
     ) -> Result<()> {
         // Prefer `ext_image_copy_capture_v1` for full-output capture (or when `wlr` is absent).
-        if let (Some(ext_mgr), Some(src_mgr)) = (&self.ext_mgr, &self.ext_output_src_mgr)
+        if let (Some(ext_mgr), Some(src_mgr)) = (self.ext_mgr.clone(), &self.ext_output_src_mgr)
             && (region.is_none() || self.wlr_mgr.is_none())
         {
             let source = src_mgr.create_source(output, qh, ());
-            let opts = if overlay_cursor {
-                Options::PaintCursors
-            } else {
-                Options::empty()
-            };
-            let session = ext_mgr.create_session(&source, opts, qh, request_id);
-            self.ext_pending.insert(
+            self.begin_ext_session(
                 request_id,
-                ExtPending {
-                    source,
-                    session,
-                    frame: None,
-                    width: 0,
-                    height: 0,
-                    chosen_format: None,
-                    shm: None,
-                    transform: wl_output::Transform::Normal,
-                    crop: region,
-                    output_logical_size,
-                },
+                &ext_mgr,
+                source,
+                region.map(|b| (b, output_logical_size)),
+                overlay_cursor,
+                qh,
             );
             return Ok(());
         }
@@ -262,6 +314,27 @@ impl WaylandScreencopyState {
         }
 
         Err(WaywiError::UnsupportedCapability(Capability::Screencopy))
+    }
+
+    /// Starts a non-blocking per-window capture for `request_id` targeting an
+    /// `ext_foreign_toplevel_handle_v1` via `ext_foreign_toplevel_image_capture_source_manager_v1`.
+    #[cfg(feature = "foreign-toplevel")]
+    pub(crate) fn start_toplevel_capture(
+        &mut self,
+        request_id: u64,
+        toplevel: &ExtForeignToplevelHandleV1,
+        overlay_cursor: bool,
+        qh: &QueueHandle<WaylandState>,
+    ) -> Result<()> {
+        let (Some(ext_mgr), Some(src_mgr)) = (self.ext_mgr.clone(), &self.ext_toplevel_src_mgr)
+        else {
+            return Err(WaywiError::UnsupportedCapability(
+                Capability::ToplevelScreencopy,
+            ));
+        };
+        let source = src_mgr.create_source(toplevel, qh, ());
+        self.begin_ext_session(request_id, &ext_mgr, source, None, overlay_cursor, qh);
+        Ok(())
     }
 }
 
@@ -598,6 +671,71 @@ impl Dispatch<ExtOutputImageCaptureSourceManagerV1, ()> for WaylandState {
     }
 }
 
+#[cfg(feature = "foreign-toplevel")]
+impl Dispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for WaylandState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &ExtForeignToplevelImageCaptureSourceManagerV1,
+        _event: ext_foreign_toplevel_image_capture_source_manager_v1::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+fn submit_ext_capture_frame(
+    state: &mut WaylandState,
+    session: &ExtImageCopyCaptureSessionV1,
+    request_id: u64,
+    qh: &QueueHandle<WaylandState>,
+) {
+    let Ok(wl_shm) = smithay_client_toolkit::globals::ProvidesBoundGlobal::bound_global(&state.shm)
+    else {
+        state.screencopy.ext_pending.remove(&request_id);
+        state.events.push_back(WaylandEvent::ScreencopyDone {
+            request_id,
+            result: Err(WaywiError::WaylandConnection("wl_shm not bound".into())),
+        });
+        return;
+    };
+    let Some(entry) = state.screencopy.ext_pending.get_mut(&request_id) else {
+        return;
+    };
+    if entry.frame.is_some() {
+        return;
+    }
+    let (Some(fmt), w, h) = (entry.chosen_format, entry.width, entry.height) else {
+        state.screencopy.ext_pending.remove(&request_id);
+        state.events.push_back(WaylandEvent::ScreencopyDone {
+            request_id,
+            result: Err(WaywiError::SurfaceError(
+                "ext_image_copy_capture_v1 offered no supported SHM format".into(),
+            )),
+        });
+        return;
+    };
+    let stride = w.saturating_mul(4);
+    match allocate_capture_shm(&wl_shm, qh, fmt, w, h, stride) {
+        Ok(shm_buf) => {
+            let frame = session.create_frame(qh, request_id);
+            frame.attach_buffer(&shm_buf.buffer);
+            frame.damage_buffer(0, 0, w as i32, h as i32);
+            frame.capture();
+            entry.frame = Some(frame);
+            entry.shm = Some(shm_buf);
+            entry.constraints_dirty = false;
+        }
+        Err(err) => {
+            state.screencopy.ext_pending.remove(&request_id);
+            state.events.push_back(WaylandEvent::ScreencopyDone {
+                request_id,
+                result: Err(err),
+            });
+        }
+    }
+}
+
 impl Dispatch<ExtImageCaptureSourceV1, ()> for WaylandState {
     fn event(
         _state: &mut Self,
@@ -641,49 +779,20 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, u64> for WaylandState {
                 }
             }
             ext_image_copy_capture_session_v1::Event::Done => {
-                let Ok(wl_shm) =
-                    smithay_client_toolkit::globals::ProvidesBoundGlobal::bound_global(&state.shm)
-                else {
-                    state.screencopy.ext_pending.remove(&request_id);
-                    state.events.push_back(WaylandEvent::ScreencopyDone {
-                        request_id,
-                        result: Err(WaywiError::WaylandConnection("wl_shm not bound".into())),
+                let has_frame = state
+                    .screencopy
+                    .ext_pending
+                    .get_mut(&request_id)
+                    .map(|entry| {
+                        if entry.frame.is_some() {
+                            entry.constraints_dirty = true;
+                            true
+                        } else {
+                            false
+                        }
                     });
-                    return;
-                };
-                let Some(entry) = state.screencopy.ext_pending.get_mut(&request_id) else {
-                    return;
-                };
-                if entry.frame.is_some() {
-                    return;
-                }
-                let (Some(fmt), w, h) = (entry.chosen_format, entry.width, entry.height) else {
-                    state.screencopy.ext_pending.remove(&request_id);
-                    state.events.push_back(WaylandEvent::ScreencopyDone {
-                        request_id,
-                        result: Err(WaywiError::SurfaceError(
-                            "ext_image_copy_capture_v1 offered no supported SHM format".into(),
-                        )),
-                    });
-                    return;
-                };
-                let stride = w.saturating_mul(4);
-                match allocate_capture_shm(&wl_shm, qh, fmt, w, h, stride) {
-                    Ok(shm_buf) => {
-                        let frame = proxy.create_frame(qh, request_id);
-                        frame.attach_buffer(&shm_buf.buffer);
-                        frame.damage_buffer(0, 0, w as i32, h as i32);
-                        frame.capture();
-                        entry.frame = Some(frame);
-                        entry.shm = Some(shm_buf);
-                    }
-                    Err(err) => {
-                        state.screencopy.ext_pending.remove(&request_id);
-                        state.events.push_back(WaylandEvent::ScreencopyDone {
-                            request_id,
-                            result: Err(err),
-                        });
-                    }
+                if has_frame == Some(false) {
+                    submit_ext_capture_frame(state, proxy, request_id, qh);
                 }
             }
             ext_image_copy_capture_session_v1::Event::Stopped
@@ -708,7 +817,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for WaylandState {
         event: ext_image_copy_capture_frame_v1::Event,
         &request_id: &u64,
         _conn: &Connection,
-        _qh: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         match event {
             ext_image_copy_capture_frame_v1::Event::Transform { transform } => {
@@ -762,6 +871,38 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, u64> for WaylandState {
                 }
             }
             ext_image_copy_capture_frame_v1::Event::Failed { reason } => {
+                if matches!(reason, WEnum::Value(FailureReason::BufferConstraints)) {
+                    let retry_session =
+                        state
+                            .screencopy
+                            .ext_pending
+                            .get_mut(&request_id)
+                            .and_then(|entry| {
+                                if entry.retried_constraints {
+                                    return None;
+                                }
+                                entry.retried_constraints = true;
+                                if let Some(old_frame) = entry.frame.take() {
+                                    old_frame.destroy();
+                                }
+                                entry.shm = None;
+                                entry.transform = wl_output::Transform::Normal;
+                                if entry.constraints_dirty {
+                                    Some(Some(entry.session.clone()))
+                                } else {
+                                    // Wait for the compositor's upcoming `session.done` batch.
+                                    Some(None)
+                                }
+                            });
+                    match retry_session {
+                        Some(Some(session)) => {
+                            submit_ext_capture_frame(state, &session, request_id, qh);
+                            return;
+                        }
+                        Some(None) => return,
+                        None => {}
+                    }
+                }
                 state.screencopy.ext_pending.remove(&request_id);
                 state.events.push_back(WaylandEvent::ScreencopyDone {
                     request_id,

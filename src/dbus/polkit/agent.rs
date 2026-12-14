@@ -6,7 +6,11 @@ use std::sync::{Arc, Mutex};
 
 use zbus::zvariant::Value;
 
-use crate::dbus::worker::{AsyncReplySlot, AsyncStopSignal, DbusWorkerHandle};
+use crate::dbus::worker::{
+    AsyncReplySlot, AsyncStopSignal, DaemonOwnerAction, DaemonOwnerTracker, DbusWorkerHandle,
+    parse_name_owner_changed, query_name_owner, race_stop, send_no_reply,
+    subscribe_name_owner_changed,
+};
 use crate::error::{Result, WaywiError};
 
 use super::helper::{
@@ -26,7 +30,7 @@ type HelperJoins = Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>;
 /// `AuthenticationAgent.BeginAuthentication`.
 #[derive(Debug, zbus::DBusError)]
 #[zbus(prefix = "org.freedesktop.PolicyKit1.Error")]
-enum PolkitDbusError {
+pub(super) enum PolkitDbusError {
     #[zbus(error)]
     ZBus(zbus::Error),
     Cancelled(String),
@@ -415,20 +419,6 @@ async fn register_agent(
     Ok(())
 }
 
-async fn race_stop<T, Fut: std::future::Future<Output = T>>(
-    stop: &AsyncStopSignal,
-    fut: Fut,
-) -> Option<T> {
-    if stop.is_stopped() {
-        return None;
-    }
-    futures_lite::future::or(async { Some(fut.await) }, async {
-        stop.wait_stopped().await;
-        None
-    })
-    .await
-}
-
 pub(crate) struct PolkitAgentWorker {
     shared: Arc<PolkitAgentSharedState>,
     helper_joins: HelperJoins,
@@ -496,6 +486,17 @@ impl PolkitAgentWorker {
                     .filter(|l| !l.trim().is_empty())
                     .unwrap_or_else(|| "en_US.UTF-8".to_owned());
 
+                // Subscribe to `NameOwnerChanged` for `org.freedesktop.PolicyKit1` before initial
+                // registration so if `polkitd` starts late or restarts mid-session we re-register
+                // automatically without duplicate-registration races.
+                if !subscribe_name_owner_changed(&conn, &stop, POLKIT_DEST).await {
+                    return;
+                }
+                let mut tracker = DaemonOwnerTracker::default();
+                let initial_owner = query_name_owner(&conn, &stop, POLKIT_DEST).await;
+                if stop.is_stopped() {
+                    return;
+                }
                 let Some(reg_res) = race_stop(
                     &stop,
                     register_agent(&conn, &subject, &locale, &object_path, options.fallback),
@@ -504,33 +505,17 @@ impl PolkitAgentWorker {
                 else {
                     return;
                 };
-                if let Err(e) = reg_res {
-                    let _ = sender.send(PolkitAgentEvent::Error(format!(
-                        "Polkit RegisterAuthenticationAgent failed: {e}"
-                    )));
-                    return;
+                match reg_res {
+                    Ok(()) => {
+                        tracker.mark_registered(initial_owner);
+                        let _ = sender.send(PolkitAgentEvent::Ready);
+                    }
+                    Err(e) => {
+                        let _ = sender.send(PolkitAgentEvent::Error(format!(
+                            "Polkit RegisterAuthenticationAgent failed: {e}"
+                        )));
+                    }
                 }
-
-                // Subscribe to `NameOwnerChanged` for `org.freedesktop.PolicyKit1` on the same
-                // connection so if `polkitd` restarts mid-session we re-register automatically.
-                let _ = race_stop(
-                    &stop,
-                    conn.call_method(
-                        Some("org.freedesktop.DBus"),
-                        "/org/freedesktop/DBus",
-                        Some("org.freedesktop.DBus"),
-                        "AddMatch",
-                        &(format!(
-                            "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{POLKIT_DEST}'"
-                        ),),
-                    ),
-                )
-                .await;
-                if stop.is_stopped() {
-                    return;
-                }
-
-                let _ = sender.send(PolkitAgentEvent::Ready);
 
                 // Intercept incoming CancelAuthentication calls directly on the raw stream so
                 // an in-flight BeginAuthentication `.await` wakes immediately even while zbus
@@ -549,47 +534,54 @@ impl PolkitAgentWorker {
                         && let Ok(cookie) = msg.body().deserialize::<String>()
                     {
                         shared_thread.cancel_cookie_from_daemon(&cookie);
-                    } else if header.message_type() == zbus::message::Type::Signal
-                        && header.interface().map(|i| i.as_str()) == Some("org.freedesktop.DBus")
-                        && header.member().map(|m| m.as_str()) == Some("NameOwnerChanged")
-                        && let Ok((name, _old_owner, new_owner)) =
-                            msg.body().deserialize::<(String, String, String)>()
-                        && name == POLKIT_DEST
-                        && !new_owner.is_empty()
-                        && let Some(Ok(())) = race_stop(
-                            &stop,
-                            register_agent(
-                                &conn,
-                                &subject,
-                                &locale,
-                                &object_path,
-                                options.fallback,
-                            ),
-                        )
-                        .await
-                    {
-                        let _ = sender.send(PolkitAgentEvent::Ready);
+                    } else if let Some(new_owner) = parse_name_owner_changed(&msg, POLKIT_DEST) {
+                        match tracker.on_owner_changed(new_owner) {
+                            DaemonOwnerAction::Ignore => {}
+                            DaemonOwnerAction::Lost => {
+                                shared_thread.cancel_all();
+                            }
+                            DaemonOwnerAction::Reacquire(owner) => {
+                                shared_thread.cancel_all();
+                                match race_stop(
+                                    &stop,
+                                    register_agent(
+                                        &conn,
+                                        &subject,
+                                        &locale,
+                                        &object_path,
+                                        options.fallback,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Some(Ok(())) => {
+                                        tracker.mark_registered(Some(owner));
+                                        let _ = sender.send(PolkitAgentEvent::Ready);
+                                    }
+                                    Some(Err(e)) => {
+                                        let _ = sender.send(PolkitAgentEvent::Error(format!(
+                                            "Polkit RegisterAuthenticationAgent re-register failed: {e}"
+                                        )));
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
                     }
                 }
 
                 shared_thread.cancel_all();
 
-                // Fire-and-forget `UnregisterAuthenticationAgent` (`NoReplyExpected`) so teardown
-                // never stalls up to D-Bus's 25s reply timeout if `polkitd` is slow or restarting
-                // while `Drop` joins the worker thread; dropping `conn` also closes the bus socket
-                // which `polkitd` treats as automatic agent cleanup.
                 let wire_subject = subject.to_wire();
-                if let Ok(builder) = zbus::Message::method_call(
+                send_no_reply(
+                    &conn,
+                    POLKIT_DEST,
                     POLKIT_AUTHORITY_PATH,
+                    POLKIT_AUTHORITY_IFACE,
                     "UnregisterAuthenticationAgent",
-                ) && let Ok(builder) = builder.destination(POLKIT_DEST)
-                    && let Ok(builder) = builder.interface(POLKIT_AUTHORITY_IFACE)
-                    && let Ok(msg) = builder
-                        .with_flags(zbus::message::Flags::NoReplyExpected)
-                        .and_then(|b| b.build(&(wire_subject, object_path.as_str())))
-                {
-                    let _ = conn.send(&msg).await;
-                }
+                    &(wire_subject, object_path.as_str()),
+                )
+                .await;
                 join_polkit_helpers(&helper_joins_thread);
             });
         });

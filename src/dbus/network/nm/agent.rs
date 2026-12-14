@@ -4,12 +4,37 @@ use std::sync::{Arc, Mutex};
 
 use zbus::zvariant::{ObjectPath, OwnedValue, Value};
 
-use super::super::super::worker::{AsyncReplySlot, AsyncStopSignal, DbusWorkerHandle};
+use super::super::super::worker::{
+    AsyncReplySlot, AsyncStopSignal, DaemonOwnerAction, DaemonOwnerTracker, DbusWorkerHandle,
+    parse_name_owner_changed, query_name_owner, race_stop, send_no_reply,
+    subscribe_name_owner_changed,
+};
 use super::super::super::zvariant_helpers::dict_str;
 use super::types::{NmSecretAgentEvent, NmSecretAgentReply, NmSecretAgentRequest};
 use super::{NM_AGENT_MGR_IFACE, NM_AGENT_MGR_PATH, NM_DEST, NM_SECRET_AGENT_PATH};
 
-pub(crate) type NmSecretReplySlot = AsyncReplySlot<NmSecretAgentReply>;
+const NM_SECRET_AGENT_IFACE: &str = "org.freedesktop.NetworkManager.SecretAgent";
+
+/// Official `org.freedesktop.NetworkManager.SecretAgent.*` D-Bus error responses verified against
+/// `libnm`'s `NMSecretAgentError` domain.
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.NetworkManager.SecretAgent")]
+pub(super) enum NmSecretAgentDbusError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    UserCanceled(String),
+    AgentCanceled(String),
+}
+
+/// Internal pending reply distinguishing explicit user cancellation (`UserCanceled`) from
+/// daemon-initiated `CancelGetSecrets` / service loss (`AgentCanceled`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PendingNmSecretReply {
+    User(NmSecretAgentReply),
+    DaemonCancelled,
+}
+
+pub(crate) type NmSecretReplySlot = AsyncReplySlot<PendingNmSecretReply>;
 pub(crate) type PendingNmSecretMap = Arc<Mutex<HashMap<u64, Arc<NmSecretReplySlot>>>>;
 
 fn cancel_all_nm_secrets(pending: &PendingNmSecretMap) {
@@ -18,7 +43,7 @@ fn cancel_all_nm_secrets(pending: &PendingNmSecretMap) {
         Err(poisoned) => poisoned.into_inner().drain().map(|(_, s)| s).collect(),
     };
     for slot in slots {
-        slot.resolve(NmSecretAgentReply::Cancelled);
+        slot.resolve(PendingNmSecretReply::DaemonCancelled);
     }
 }
 
@@ -38,7 +63,8 @@ impl NmSecretAgentIface {
         setting_name: &str,
         hints: Vec<String>,
         flags: u32,
-    ) -> zbus::fdo::Result<HashMap<String, HashMap<String, OwnedValue>>> {
+    ) -> std::result::Result<HashMap<String, HashMap<String, OwnedValue>>, NmSecretAgentDbusError>
+    {
         let conn_sec = connection.get("connection");
         let connection_id = conn_sec.and_then(|c| dict_str(c, "id")).unwrap_or_default();
         let connection_type = conn_sec
@@ -66,14 +92,14 @@ impl NmSecretAgentIface {
             None
         })
         .await
-        .unwrap_or(NmSecretAgentReply::Cancelled);
+        .unwrap_or(PendingNmSecretReply::DaemonCancelled);
 
         if let Ok(mut map) = self.pending.lock() {
             map.remove(&id);
         }
 
         match reply {
-            NmSecretAgentReply::Secrets(kv) => {
+            PendingNmSecretReply::User(NmSecretAgentReply::Secrets(kv)) => {
                 let mut inner: HashMap<String, OwnedValue> = HashMap::with_capacity(kv.len());
                 for (k, v) in kv {
                     if let Ok(ov) = OwnedValue::try_from(Value::from(v)) {
@@ -84,8 +110,11 @@ impl NmSecretAgentIface {
                 out.insert(setting_name.to_owned(), inner);
                 Ok(out)
             }
-            NmSecretAgentReply::Cancelled => Err(zbus::fdo::Error::Failed(
-                "org.freedesktop.NetworkManager.SecretAgent.UserCanceled".into(),
+            PendingNmSecretReply::User(NmSecretAgentReply::Cancelled) => Err(
+                NmSecretAgentDbusError::UserCanceled("User canceled secret request".into()),
+            ),
+            PendingNmSecretReply::DaemonCancelled => Err(NmSecretAgentDbusError::AgentCanceled(
+                "Secret request canceled by NetworkManager".into(),
             )),
         }
     }
@@ -119,6 +148,18 @@ impl NmSecretAgentIface {
     }
 }
 
+async fn register_nm_secret_agent(conn: &zbus::Connection) -> std::result::Result<(), zbus::Error> {
+    conn.call_method(
+        Some(NM_DEST),
+        NM_AGENT_MGR_PATH,
+        Some(NM_AGENT_MGR_IFACE),
+        "Register",
+        &("waywi",),
+    )
+    .await?;
+    Ok(())
+}
+
 pub(crate) struct NmSecretAgentWorker {
     pending: PendingNmSecretMap,
     handle: DbusWorkerHandle,
@@ -138,12 +179,18 @@ impl NmSecretAgentWorker {
                     pending: Arc::clone(&pending_thread),
                     stop: stop_sig.clone(),
                 };
-                let conn_res = match zbus::connection::Builder::system() {
-                    Ok(b) => match b.serve_at(NM_SECRET_AGENT_PATH, iface) {
-                        Ok(b2) => b2.build().await,
+                let Some(conn_res) = race_stop(&stop_sig, async {
+                    match zbus::connection::Builder::system() {
+                        Ok(b) => match b.serve_at(NM_SECRET_AGENT_PATH, iface) {
+                            Ok(b2) => b2.build().await,
+                            Err(e) => Err(e),
+                        },
                         Err(e) => Err(e),
-                    },
-                    Err(e) => Err(e),
+                    }
+                })
+                .await
+                else {
+                    return;
                 };
                 let conn = match conn_res {
                     Ok(c) => c,
@@ -154,58 +201,81 @@ impl NmSecretAgentWorker {
                         return;
                     }
                 };
-                if let Err(e) = conn
-                    .call_method(
-                        Some(NM_DEST),
-                        NM_AGENT_MGR_PATH,
-                        Some(NM_AGENT_MGR_IFACE),
-                        "Register",
-                        &("waywi",),
-                    )
-                    .await
-                {
-                    let _ = sender.send(NmSecretAgentEvent::Error(format!(
-                        "AgentManager.Register failed: {e}"
-                    )));
+
+                if !subscribe_name_owner_changed(&conn, &stop_sig, NM_DEST).await {
                     return;
                 }
-                let _ = sender.send(NmSecretAgentEvent::Ready);
+                let mut tracker = DaemonOwnerTracker::default();
+                let initial_owner = query_name_owner(&conn, &stop_sig, NM_DEST).await;
+                if stop_sig.is_stopped() {
+                    return;
+                }
+                if let Some(reg_res) = race_stop(&stop_sig, register_nm_secret_agent(&conn)).await {
+                    match reg_res {
+                        Ok(()) => {
+                            tracker.mark_registered(initial_owner);
+                            let _ = sender.send(NmSecretAgentEvent::Ready);
+                        }
+                        Err(e) => {
+                            let _ = sender.send(NmSecretAgentEvent::Error(format!(
+                                "AgentManager.Register failed: {e}"
+                            )));
+                        }
+                    }
+                } else {
+                    return;
+                }
 
                 // Intercept incoming CancelGetSecrets calls directly on the raw stream so an
                 // in-flight GetSecrets `.await` wakes immediately even while zbus serializes
-                // ObjectServer method dispatch.
+                // ObjectServer method dispatch, and watch NameOwnerChanged for NM restarts.
                 let mut raw_stream = zbus::MessageStream::from(&conn);
                 use futures_lite::StreamExt;
                 while !stop_sig.is_stopped() {
-                    let next =
-                        futures_lite::future::or(async { Some(raw_stream.next().await) }, async {
-                            stop_sig.wait_stopped().await;
-                            None
-                        })
-                        .await;
-                    let Some(Some(Ok(msg))) = next else {
+                    let Some(Some(Ok(msg))) = race_stop(&stop_sig, raw_stream.next()).await else {
                         break;
                     };
                     let header = msg.header();
                     if header.message_type() == zbus::message::Type::MethodCall
                         && header.path().map(|p| p.as_str()) == Some(NM_SECRET_AGENT_PATH)
-                        && header.interface().map(|i| i.as_str())
-                            == Some("org.freedesktop.NetworkManager.SecretAgent")
+                        && header.interface().map(|i| i.as_str()) == Some(NM_SECRET_AGENT_IFACE)
                         && header.member().map(|m| m.as_str()) == Some("CancelGetSecrets")
                     {
                         cancel_all_nm_secrets(&pending_thread);
+                    } else if let Some(new_owner) = parse_name_owner_changed(&msg, NM_DEST) {
+                        match tracker.on_owner_changed(new_owner) {
+                            DaemonOwnerAction::Ignore => {}
+                            DaemonOwnerAction::Lost => {
+                                cancel_all_nm_secrets(&pending_thread);
+                            }
+                            DaemonOwnerAction::Reacquire(owner) => {
+                                cancel_all_nm_secrets(&pending_thread);
+                                match race_stop(&stop_sig, register_nm_secret_agent(&conn)).await {
+                                    Some(Ok(())) => {
+                                        tracker.mark_registered(Some(owner));
+                                        let _ = sender.send(NmSecretAgentEvent::Ready);
+                                    }
+                                    Some(Err(e)) => {
+                                        let _ = sender.send(NmSecretAgentEvent::Error(format!(
+                                            "AgentManager.Register re-register failed: {e}"
+                                        )));
+                                    }
+                                    None => break,
+                                }
+                            }
+                        }
                     }
                 }
                 cancel_all_nm_secrets(&pending_thread);
-                let _ = conn
-                    .call_method(
-                        Some(NM_DEST),
-                        NM_AGENT_MGR_PATH,
-                        Some(NM_AGENT_MGR_IFACE),
-                        "Unregister",
-                        &(),
-                    )
-                    .await;
+                send_no_reply(
+                    &conn,
+                    NM_DEST,
+                    NM_AGENT_MGR_PATH,
+                    NM_AGENT_MGR_IFACE,
+                    "Unregister",
+                    &(),
+                )
+                .await;
             });
         });
         Self { pending, handle }

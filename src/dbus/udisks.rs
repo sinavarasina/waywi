@@ -20,7 +20,7 @@ use crate::subscription::{Subscription, SubscriptionSpec};
 
 use super::client::{
     DBUS_SLOW_TIMEOUT, DbusActionLane, DbusActionReply, DbusClient, DbusSharedBus, LaneActionSpec,
-    validate_object_path,
+    dbus_interactive_timeout, validate_object_path,
 };
 use super::types::{Dbus, DbusBus};
 use super::worker::ServiceWatchWorker;
@@ -397,7 +397,7 @@ impl UDisksClient<'_> {
                 target,
             )
             .with_dedup(format!("udisks:mount:{path}"))
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 let mut map = build_auth_options(interactive);
                 if let Some(ref ft) = fstype_owned {
@@ -437,7 +437,7 @@ impl UDisksClient<'_> {
                 target,
             )
             .with_dedup(format!("udisks:unmount:{path}"))
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 let mut options = build_auth_options(interactive);
                 if force {
@@ -469,7 +469,7 @@ impl UDisksClient<'_> {
                 target,
             )
             .with_dedup(format!("udisks:eject:{path}"))
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 let options = build_auth_options(interactive);
                 conn.call_method(
@@ -499,7 +499,7 @@ impl UDisksClient<'_> {
                 target,
             )
             .with_dedup(format!("udisks:poweroff:{path}"))
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 let options = build_auth_options(interactive);
                 conn.call_method(
@@ -533,7 +533,7 @@ impl UDisksClient<'_> {
                 target,
             )
             .with_dedup(format!("udisks:unlock:{path}"))
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 let options = build_auth_options(interactive);
                 let reply = conn
@@ -568,7 +568,7 @@ impl UDisksClient<'_> {
                 target,
             )
             .with_dedup(format!("udisks:lock:{path}"))
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 let options = build_auth_options(interactive);
                 conn.call_method(
@@ -606,7 +606,7 @@ impl UDisksClient<'_> {
                 target,
             )
             .with_dedup(format!("udisks:format:{path}"))
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(dbus_interactive_timeout(interactive, DBUS_SLOW_TIMEOUT)),
             move |conn| async move {
                 let mut opts = build_auth_options(interactive);
                 if let Some(ref lbl) = label {

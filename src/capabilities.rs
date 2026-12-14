@@ -80,6 +80,10 @@ pub enum Capability {
     SessionLock,
     /// Wayland screen/output pixel capture (`ext_image_copy_capture_v1` or `zwlr_screencopy_manager_v1`, `screencopy` feature).
     Screencopy,
+    /// Wayland per-window pixel capture (`ext_image_copy_capture_v1` +
+    /// `ext_foreign_toplevel_image_capture_source_manager_v1` + `ext_foreign_toplevel_list_v1`,
+    /// requiring both `screencopy` and `foreign-toplevel` features).
+    ToplevelScreencopy,
     /// Wayland foreign toplevel window listing (`zwlr_foreign_toplevel_management_v1` or `ext_foreign_toplevel_list_v1`, `foreign-toplevel` feature).
     ForeignToplevel,
     /// Wayland foreign toplevel window control actions (`zwlr_foreign_toplevel_management_v1`, `foreign-toplevel` feature).
@@ -195,7 +199,7 @@ impl Capabilities {
     /// Updates Wayland protocol and seat capabilities from a live [`Capabilities`] snapshot
     /// without clobbering runtime-probed IPC, GPU, audio, or accessibility flags.
     pub(crate) fn refresh_wayland_from(&mut self, wl_caps: &Self) {
-        const WAYLAND_CAPS: [Capability; 32] = [
+        const WAYLAND_CAPS: [Capability; 33] = [
             Capability::Wayland,
             Capability::LayerShell,
             Capability::XdgShell,
@@ -214,6 +218,7 @@ impl Capabilities {
             Capability::CursorShape,
             Capability::SessionLock,
             Capability::Screencopy,
+            Capability::ToplevelScreencopy,
             Capability::ForeignToplevel,
             Capability::ForeignToplevelControl,
             Capability::ExtWorkspace,

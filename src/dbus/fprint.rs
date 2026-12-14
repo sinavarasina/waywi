@@ -19,7 +19,7 @@ use crate::error::{Result, WaywiError};
 use crate::subscription::{Subscription, SubscriptionSpec};
 
 use super::client::{
-    DBUS_SLOW_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus, LaneActionSpec,
+    DBUS_INTERACTIVE_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus, LaneActionSpec,
     connect_shared_bus, validate_object_path,
 };
 use super::types::{Dbus, DbusBus};
@@ -177,7 +177,7 @@ impl FprintClient<'_> {
                 "Fprint.DeleteEnrolledFinger",
                 target,
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let dev_path = resolve_device_path(&conn, explicit.as_deref()).await?;
                 call_device_interactive(&conn, &dev_path, "Claim", &(user.as_str(),)).await?;
@@ -221,7 +221,7 @@ impl FprintClient<'_> {
                 "Fprint.DeleteEnrolledFingers2",
                 target,
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let dev_path = resolve_device_path(&conn, explicit.as_deref()).await?;
                 call_device_interactive(&conn, &dev_path, "Claim", &(user.as_str(),)).await?;
@@ -462,24 +462,24 @@ impl FprintVerifyWorker {
                     }
                 }
 
-                let _ = conn
-                    .call_method(
-                        Some(FPRINT_DEST),
-                        dev_path.as_str(),
-                        Some(FPRINT_DEV_IFACE),
-                        "VerifyStop",
-                        &(),
-                    )
-                    .await;
-                let _ = conn
-                    .call_method(
-                        Some(FPRINT_DEST),
-                        dev_path.as_str(),
-                        Some(FPRINT_DEV_IFACE),
-                        "Release",
-                        &(),
-                    )
-                    .await;
+                super::worker::send_no_reply(
+                    &conn,
+                    FPRINT_DEST,
+                    dev_path.as_str(),
+                    FPRINT_DEV_IFACE,
+                    "VerifyStop",
+                    &(),
+                )
+                .await;
+                super::worker::send_no_reply(
+                    &conn,
+                    FPRINT_DEST,
+                    dev_path.as_str(),
+                    FPRINT_DEV_IFACE,
+                    "Release",
+                    &(),
+                )
+                .await;
             });
         }))
     }
@@ -638,25 +638,25 @@ impl FprintEnrollWorker {
                     }
 
                     if !enroll_finished {
-                        let _ = conn
-                            .call_method(
-                                Some(FPRINT_DEST),
-                                dev_path.as_str(),
-                                Some(FPRINT_DEV_IFACE),
-                                "EnrollStop",
-                                &(),
-                            )
-                            .await;
-                    }
-                    let _ = conn
-                        .call_method(
-                            Some(FPRINT_DEST),
+                        super::worker::send_no_reply(
+                            &conn,
+                            FPRINT_DEST,
                             dev_path.as_str(),
-                            Some(FPRINT_DEV_IFACE),
-                            "Release",
+                            FPRINT_DEV_IFACE,
+                            "EnrollStop",
                             &(),
                         )
                         .await;
+                    }
+                    super::worker::send_no_reply(
+                        &conn,
+                        FPRINT_DEST,
+                        dev_path.as_str(),
+                        FPRINT_DEV_IFACE,
+                        "Release",
+                        &(),
+                    )
+                    .await;
                 });
             },
         ))

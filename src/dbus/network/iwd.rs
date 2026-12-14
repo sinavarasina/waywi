@@ -13,8 +13,8 @@ use crate::error::{Result, WaywiError};
 use crate::subscription::{Subscription, SubscriptionSpec};
 
 use super::super::client::{
-    DBUS_SLOW_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus, LaneActionSpec,
-    connect_shared_bus, validate_object_path,
+    DBUS_INTERACTIVE_TIMEOUT, DBUS_SLOW_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus,
+    LaneActionSpec, connect_shared_bus, validate_object_path,
 };
 use super::super::types::{Dbus, DbusBus};
 use super::super::worker::{DbusWorkerHandle, drain_ready_signals, map_bounded_concurrent};
@@ -150,7 +150,7 @@ impl IwdClient<'_> {
                 path.clone(),
             )
             .with_dedup(dedup)
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 conn.call_method(
                     Some(IWD_DEST),
@@ -183,7 +183,7 @@ impl IwdClient<'_> {
                 "iwd.Station.ConnectHiddenNetwork",
                 target,
             )
-            .with_timeout(DBUS_SLOW_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 conn.call_method(
                     Some(IWD_DEST),
@@ -681,6 +681,13 @@ mod tests {
         assert_eq!(
             futures_lite::future::block_on(slot.wait()),
             Some(IwdAgentReply::Cancelled)
+        );
+
+        // Verify exact official iwd wire error name (`net.connman.iwd.Agent.Error.Canceled`).
+        let cancel_err = agent::IwdAgentDbusError::Canceled("Canceled by user".into());
+        assert_eq!(
+            zbus::DBusError::name(&cancel_err).as_str(),
+            "net.connman.iwd.Agent.Error.Canceled"
         );
     }
 }

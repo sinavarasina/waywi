@@ -6,7 +6,7 @@ use zbus::zvariant::{OwnedFd as ZbusOwnedFd, OwnedObjectPath, OwnedValue, Value}
 use crate::error::{Result, WaywiError};
 
 use super::super::client::{
-    DBUS_FAST_TIMEOUT, DBUS_PORTAL_INTERACTIVE_TIMEOUT, DbusActionLane, LaneActionSpec,
+    DBUS_FAST_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT, DbusActionLane, LaneActionSpec,
     validate_object_path,
 };
 use super::super::types::DbusBus;
@@ -67,7 +67,7 @@ impl PortalClient<'_> {
                 target,
             )
             .with_dedup("portal.ScreenCast.Start")
-            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let caps = read_screencast_capabilities(&conn)
                     .await

@@ -67,6 +67,9 @@ pub(crate) struct WaylandState {
     pub(crate) cursor_shape: crate::wayland::cursor_shape::WaylandCursorShapeState,
     #[cfg(feature = "session-lock")]
     pub(crate) session_lock: crate::wayland::session_lock::WaylandSessionLockState,
+    // Drop order invariant: `screencopy` MUST remain declared before `foreign_toplevel` so
+    // `ExtImageCaptureSourceV1` and `ExtImageCopyCaptureSessionV1` are destroyed before
+    // `ExtForeignToplevelHandleV1` on disconnect.
     #[cfg(feature = "screencopy")]
     pub(crate) screencopy: crate::wayland::screencopy::WaylandScreencopyState,
     #[cfg(feature = "foreign-toplevel")]
@@ -462,6 +465,13 @@ impl WaylandState {
         caps.set(Capability::Screencopy, self.screencopy.is_supported());
         #[cfg(not(feature = "screencopy"))]
         caps.set(Capability::Screencopy, false);
+        #[cfg(all(feature = "screencopy", feature = "foreign-toplevel"))]
+        caps.set(
+            Capability::ToplevelScreencopy,
+            self.screencopy.supports_toplevel_capture() && self.foreign_toplevel.has_ext_list(),
+        );
+        #[cfg(not(all(feature = "screencopy", feature = "foreign-toplevel")))]
+        caps.set(Capability::ToplevelScreencopy, false);
         #[cfg(feature = "foreign-toplevel")]
         {
             caps.set(
@@ -1053,7 +1063,8 @@ impl WaylandState {
         applied
     }
 
-    /// Starts an async screencopy request targeting an output or output sub-region.
+    /// Starts an async screencopy request targeting an output, output sub-region, or foreign
+    /// toplevel window.
     #[cfg(feature = "screencopy")]
     pub(crate) fn start_screencopy(
         &mut self,
@@ -1066,6 +1077,56 @@ impl WaylandState {
             crate::wayland_ext::ScreencopyTarget::Output(o) => (o, None),
             crate::wayland_ext::ScreencopyTarget::Region { output, bounds } => {
                 (output, Some(*bounds))
+            }
+            #[cfg(feature = "foreign-toplevel")]
+            crate::wayland_ext::ScreencopyTarget::Toplevel(id) => {
+                if !(self.screencopy.supports_toplevel_capture()
+                    && self.foreign_toplevel.has_ext_list())
+                {
+                    return Err(WaywiError::UnsupportedCapability(
+                        Capability::ToplevelScreencopy,
+                    ));
+                }
+                let handle = self
+                    .foreign_toplevel
+                    .ext_handle_for_id(*id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        WaywiError::InvalidState(format!(
+                            "screencopy: no ext_foreign_toplevel_handle_v1 matched for toplevel {id:?}"
+                        ))
+                    })?;
+                return self.screencopy.start_toplevel_capture(
+                    request_id,
+                    &handle,
+                    overlay_cursor,
+                    qh,
+                );
+            }
+            #[cfg(feature = "foreign-toplevel")]
+            crate::wayland_ext::ScreencopyTarget::ToplevelIdentifier(ident) => {
+                if !(self.screencopy.supports_toplevel_capture()
+                    && self.foreign_toplevel.has_ext_list())
+                {
+                    return Err(WaywiError::UnsupportedCapability(
+                        Capability::ToplevelScreencopy,
+                    ));
+                }
+                let handle = self
+                    .foreign_toplevel
+                    .ext_handle_for_identifier(ident)
+                    .cloned()
+                    .ok_or_else(|| {
+                        WaywiError::InvalidState(format!(
+                            "screencopy: no ext_foreign_toplevel_handle_v1 found for identifier `{ident}`"
+                        ))
+                    })?;
+                return self.screencopy.start_toplevel_capture(
+                    request_id,
+                    &handle,
+                    overlay_cursor,
+                    qh,
+                );
             }
         };
         let resolved = crate::display::resolve_outputs(out_sel, &self.outputs);

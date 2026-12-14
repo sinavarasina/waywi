@@ -2,6 +2,26 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Breaking Changes
+- **Per-window `ScreencopyTarget` variants (`screencopy`, `foreign-toplevel`)**:
+  - Marked `ScreencopyTarget` `#[non_exhaustive]` and added `#[cfg(feature = "foreign-toplevel")] ScreencopyTarget::Toplevel(ForeignToplevelId)` and `ScreencopyTarget::ToplevelIdentifier(String)`.
+
+### Added
+- **Standard per-window Wayland screencopy (`screencopy`, `foreign-toplevel`)**:
+  - Added `ext_foreign_toplevel_image_capture_source_manager_v1` support inside `WaylandScreencopyState` (0 new dependencies; reuses `wayland-protocols 0.32` and the existing off-thread `RawScreencopyBuffer` decode pipeline) with `Capability::ToplevelScreencopy` advertisement and `HeadlessRuntime` capability enforcement.
+  - Updated `WaylandForeignToplevelState` to bind `ext_foreign_toplevel_list_v1` alongside `zwlr_foreign_toplevel_management_v1` whenever both are advertised, populating `ForeignToplevelInfo::identifier` via sticky pairing and providing exact `O(1)` identifier lookup for `ScreencopyTarget::ToplevelIdentifier`.
+  - Added bounded 1-shot retry on `ext_image_copy_capture_frame_v1::Failed { reason: BufferConstraints }` so captures recover cleanly when a window or output resizes mid-capture.
+
+### Fixed
+- **Uniform D-Bus agent hardening & interactive timeouts (`dbus`)**:
+  - Fixed official D-Bus wire error names via `#[derive(zbus::DBusError)]` across `IwdAgentWorker` (`net.connman.iwd.Agent.Error.Canceled`), `BluetoothAgentWorker` (`org.bluez.Error.Rejected` / `org.bluez.Error.Canceled`, extracted to `src/dbus/bluetooth/agent.rs`), and `NmSecretAgentWorker` (`org.freedesktop.NetworkManager.SecretAgent.UserCanceled` / `AgentCanceled`).
+  - Migrated `IwdAgentWorker` to a dedicated system D-Bus connection with raw `MessageStream` `Cancel`/`Release` interception (fixing `ObjectServer` serialization deadlocks while awaiting user input).
+  - Added shared `NameOwnerChanged` auto re-registration (`DaemonOwnerTracker`) across `IwdAgentWorker`, `BluetoothAgentWorker`, `NmSecretAgentWorker`, and `PolkitAgentWorker` so agents survive daemon restarts and boot-order races while clearing stale pending prompts when a daemon leaves the bus.
+  - Switched worker shutdown cleanup (`UnregisterAgent`, `Unregister`, `Session.Close`, `VerifyStop`, `EnrollStop`, `Release`) in `Iwd`, `BlueZ`, `NetworkManager`, `Polkit`, `GlobalShortcuts`, and `Fprint` workers to fire-and-forget `Flags::NoReplyExpected` (`send_no_reply`) so stopping workers never holds background threads/sockets for D-Bus's 25-second reply timeout.
+  - Unified interactive user/Polkit action timeouts to 120 seconds (`DBUS_INTERACTIVE_TIMEOUT` / `dbus_interactive_timeout`) across `IwdClient::{connect_network, connect_hidden_network}`, `BluetoothClient::pair`, `UDisksClient`, `TimedateClient`/`HostnameClient`/`LocaleClient`, and `FprintClient::{delete_enrolled_finger, delete_all_enrolled_fingers}`.
+
 ## [0.4.0] - 2026-12-13
 
 ### Breaking Changes

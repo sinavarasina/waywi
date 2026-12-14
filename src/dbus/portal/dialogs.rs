@@ -8,8 +8,8 @@ use zbus::zvariant::{Fd, OwnedObjectPath, OwnedValue, Value};
 use crate::error::{Result, WaywiError};
 
 use super::super::client::{
-    DBUS_FAST_TIMEOUT, DBUS_PORTAL_INTERACTIVE_TIMEOUT, DBUS_SLOW_TIMEOUT, DbusActionLane,
-    LaneActionSpec, validate_object_path,
+    DBUS_FAST_TIMEOUT, DBUS_INTERACTIVE_TIMEOUT, DBUS_SLOW_TIMEOUT, DbusActionLane, LaneActionSpec,
+    validate_object_path,
 };
 use super::super::types::DbusBus;
 use super::super::zvariant_helpers::{dict_bool, dict_str, dict_str_vec, unwrap_value};
@@ -167,7 +167,7 @@ impl PortalClient<'_> {
                 target,
             )
             .with_dedup("portal.Screenshot.Screenshot")
-            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let Some(results) =
                     call_portal_request(&conn, PORTAL_SCREENSHOT_IFACE, "Screenshot", |token| {
@@ -203,7 +203,7 @@ impl PortalClient<'_> {
                 target,
             )
             .with_dedup("portal.Screenshot.PickColor")
-            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let Some(results) =
                     call_portal_request(&conn, PORTAL_SCREENSHOT_IFACE, "PickColor", |token| {
@@ -261,7 +261,7 @@ impl PortalClient<'_> {
                 target,
             )
             .with_dedup("portal.FileChooser.SaveFiles")
-            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let Some(results) =
                     call_portal_request(&conn, PORTAL_FILE_CHOOSER_IFACE, "SaveFiles", |token| {
@@ -310,7 +310,7 @@ impl PortalClient<'_> {
         self.0.submit_lane_action(
             LaneActionSpec::fast(DbusActionLane::Portal, DbusBus::Session, op.clone(), target)
                 .with_dedup(op)
-                .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+                .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let Some(results) =
                     call_portal_request(&conn, PORTAL_FILE_CHOOSER_IFACE, method, |token| {
@@ -483,7 +483,7 @@ impl PortalClient<'_> {
                 target,
             )
             .with_dedup("portal.Background.RequestBackground")
-            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let Some(results) = call_portal_request(
                     &conn,
@@ -537,7 +537,7 @@ impl PortalClient<'_> {
                 uri_owned.clone(),
             )
             .with_dedup("portal.Wallpaper")
-            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let confirmed = call_portal_request(
                     &conn,
@@ -573,7 +573,7 @@ impl PortalClient<'_> {
                 target,
             )
             .with_dedup("portal.Wallpaper")
-            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let file = File::open(&path_owned).map_err(|e| {
                     WaywiError::DbusError(format!(
@@ -618,7 +618,7 @@ impl PortalClient<'_> {
                 target,
             )
             .with_dedup("portal.Account.GetUserInformation")
-            .with_timeout(DBUS_PORTAL_INTERACTIVE_TIMEOUT),
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
             move |conn| async move {
                 let Some(results) = call_portal_request(
                     &conn,

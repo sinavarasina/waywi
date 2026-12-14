@@ -351,12 +351,14 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
         Ok(())
     }
 
-    /// Captures pixels from a Wayland output or output sub-region asynchronously (non-blocking).
+    /// Captures pixels from a Wayland output, output sub-region, or foreign toplevel window
+    /// asynchronously (non-blocking).
     ///
-    /// Prefers `ext_image_copy_capture_v1` + `ext_output_image_capture_source_manager_v1` and
-    /// falls back to `zwlr_screencopy_manager_v1`. Delivers `map(Ok(ScreencopyFrame))` normalized
-    /// to top-to-bottom RGBA8, or `map(Err(WaywiError::UnsupportedCapability(Capability::Screencopy)))`
-    /// when unsupported.
+    /// Prefers `ext_image_copy_capture_v1` (with `ext_output_image_capture_source_manager_v1` for
+    /// outputs and `ext_foreign_toplevel_image_capture_source_manager_v1` for toplevels) and
+    /// falls back to `zwlr_screencopy_manager_v1` for output/region captures. Delivers
+    /// `map(Ok(ScreencopyFrame))` normalized to top-to-bottom RGBA8, or
+    /// `map(Err(WaywiError::UnsupportedCapability(...)))` when unsupported.
     #[cfg(feature = "screencopy")]
     pub fn capture_screen(
         &mut self,
