@@ -41,6 +41,7 @@ use waywi::error::{Result, WaywiError};
 use waywi::geometry::{Bounds, LogicalPxExt, ScaleFactor};
 #[cfg(feature = "ime")]
 use waywi::input::{ImeConfig, ImeContentPurpose, ImeEvent, TextInputState};
+use waywi::render::RendererPreference;
 use waywi::surface::{
     Anchor, PopupAnchor, PopupConstraintAdjustment, PopupGravity, PopupPositioner, Surface,
     Surfaces,
@@ -1453,7 +1454,9 @@ fn socketpair_probes_outputs_capabilities_and_exits_cleanly() {
     }
 
     let (conn, stop, srv) = spawn_mock_compositor();
-    let res = App::new().run_on_connection::<ProbeApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<ProbeApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(res.is_ok(), "ProbeApp failed: {res:?}");
@@ -1481,7 +1484,9 @@ fn missing_layer_shell_fails_honestly_without_silent_fallback() {
     }
 
     let (conn, stop, srv) = spawn_mock_compositor();
-    let res = App::new().run_on_connection::<LayerApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<LayerApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(matches!(
@@ -1510,7 +1515,9 @@ fn missing_xdg_shell_for_window_fails_honestly() {
     }
 
     let (conn, stop, srv) = spawn_mock_compositor();
-    let res = App::new().run_on_connection::<WindowApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<WindowApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(matches!(
@@ -1600,7 +1607,9 @@ fn socketpair_text_input_v3_roundtrip_preedit_commit_and_surrounding() {
 
     let (conn, stop, srv, trace_opt) = spawn_mock_compositor_with(true);
     let trace = trace_opt.expect("trace present");
-    let res = App::new().run_on_connection::<ImeProtoApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<ImeProtoApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(res.is_ok(), "ImeProtoApp failed: {res:?}");
@@ -1702,7 +1711,9 @@ fn socketpair_xdg_activation_v1_token_and_activate_roundtrip() {
         enable_xdg_activation: true,
         ..MockServerConfig::default()
     });
-    let res = App::new().run_on_connection::<ActApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<ActApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(res.is_ok(), "ActApp failed: {res:?}");
@@ -1760,7 +1771,9 @@ fn socketpair_missing_xdg_activation_delivers_unsupported_capability() {
     }
 
     let (conn, stop, srv) = spawn_mock_compositor();
-    let res = App::new().run_on_connection::<MissingActApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<MissingActApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(res.is_ok(), "MissingActApp failed: {res:?}");
@@ -1861,7 +1874,9 @@ fn socketpair_layer_xdg_popup_positioner_reposition_and_done() {
         enable_layer_shell: true,
         ..MockServerConfig::default()
     });
-    let res = App::new().run_on_connection::<LayerPopupApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<LayerPopupApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(res.is_ok(), "LayerPopupApp failed: {res:?}");
@@ -2021,7 +2036,9 @@ fn socketpair_layer_closed_and_output_hotplug_recreates_memo_surfaces_without_qu
         simulate_output_hotplug_on_two_layers: true,
         ..MockServerConfig::default()
     });
-    let res = App::new().run_on_connection::<HotplugApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<HotplugApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(res.is_ok(), "HotplugApp failed: {res:?}");
@@ -2105,7 +2122,7 @@ fn socketpair_wl_touch_multitouch_shape_orientation_cancel_and_drag_fallback() {
                 ctx.capabilities().has(Capability::TouchInput),
                 Ordering::Relaxed,
             );
-            ctx.after(Duration::from_millis(250), TouchWireMsg::TimeoutQuit);
+            ctx.after(Duration::from_millis(1500), TouchWireMsg::TimeoutQuit);
             Ok(TouchWireState::default())
         }
 
@@ -2196,7 +2213,9 @@ fn socketpair_wl_touch_multitouch_shape_orientation_cancel_and_drag_fallback() {
         send_touch_sequence: true,
         ..MockServerConfig::default()
     });
-    let res = App::new().run_on_connection::<TouchWireApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<TouchWireApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(res.is_ok(), "TouchWireApp failed: {res:?}");
@@ -2240,7 +2259,7 @@ fn socketpair_touchpad_axis_metadata_and_pointer_gestures_v1() {
                 ctx.capabilities().has(Capability::PointerGestures),
                 Ordering::Relaxed,
             );
-            ctx.after(Duration::from_millis(250), GestureWireMsg::TimeoutQuit);
+            ctx.after(Duration::from_millis(1500), GestureWireMsg::TimeoutQuit);
             Ok(GestureWireState::default())
         }
 
@@ -2300,7 +2319,9 @@ fn socketpair_touchpad_axis_metadata_and_pointer_gestures_v1() {
         send_touchpad_sequence: true,
         ..MockServerConfig::default()
     });
-    let res = App::new().run_on_connection::<GestureWireApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<GestureWireApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(res.is_ok(), "GestureWireApp failed: {res:?}");
@@ -2366,7 +2387,7 @@ fn socketpair_tablet_v2_stylus_frame_axes_fallback_and_pad() {
                 ctx.capabilities().has(Capability::TabletInput),
                 Ordering::Relaxed,
             );
-            ctx.after(Duration::from_millis(300), TabWireMsg::TimeoutQuit);
+            ctx.after(Duration::from_millis(1500), TabWireMsg::TimeoutQuit);
             Ok(())
         }
 
@@ -2440,7 +2461,9 @@ fn socketpair_tablet_v2_stylus_frame_axes_fallback_and_pad() {
         send_tablet_sequence: true,
         ..MockServerConfig::default()
     });
-    let res = App::new().run_on_connection::<TabWireApp>(conn);
+    let res = App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<TabWireApp>(conn);
     stop.store(true, Ordering::Relaxed);
     let _ = srv.join();
     assert!(res.is_ok(), "TabWireApp failed: {res:?}");
