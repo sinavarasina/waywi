@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.1] - 2026-12-14
 
 ### Breaking Changes
 - **Per-window `ScreencopyTarget` variants (`screencopy`, `foreign-toplevel`)**:
@@ -15,6 +15,10 @@ All notable changes to this project will be documented in this file.
   - Added bounded 1-shot retry on `ext_image_copy_capture_frame_v1::Failed { reason: BufferConstraints }` so captures recover cleanly when a window or output resizes mid-capture.
 
 ### Fixed
+- **Reconciler hover lifecycle & stationary pointer re-evaluation (`reconcile`, `app`)**:
+  - Preserved `on_leave` across hit-node rebuilds in `Reconciler::reconcile` and required `has_pointer_handlers()` so unmounted, hidden (`visible(false)`), input-disabled (`input_enabled(false)`), exit-ghost, and handler-stripped hovered nodes reliably emit `on_leave` once via `ReconcileReport::hover_events`.
+  - Unified surface removal and compositor teardown paths (`visible(false)`, view omission, and `Reconciler::remove_surface`) to emit active `on_leave` and `on_blur` messages before surface disposal, removing the silent `hovered_node` reset in `present.rs`.
+  - Added per-surface `hit_layout_seq` and single-pass `RetainedSurface::reconcile_hover_and_cursor_at` wired through `CoreEngine::reconcile_stationary_hover` (suppressing `on_hover_sound` on passive layout shifts), bounded once-per-turn in `sync_view_until_settled` (anti-oscillation, zero-cost skip on memo-unchanged surfaces), rechecked on `SurfaceFrame` retained-transition ticks, and mirrored in `HeadlessRuntime` via `pointer_focus` tracking.
 - **Uniform D-Bus agent hardening & interactive timeouts (`dbus`)**:
   - Fixed official D-Bus wire error names via `#[derive(zbus::DBusError)]` across `IwdAgentWorker` (`net.connman.iwd.Agent.Error.Canceled`), `BluetoothAgentWorker` (`org.bluez.Error.Rejected` / `org.bluez.Error.Canceled`, extracted to `src/dbus/bluetooth/agent.rs`), and `NmSecretAgentWorker` (`org.freedesktop.NetworkManager.SecretAgent.UserCanceled` / `AgentCanceled`).
   - Migrated `IwdAgentWorker` to a dedicated system D-Bus connection with raw `MessageStream` `Cancel`/`Release` interception (fixing `ObjectServer` serialization deadlocks while awaiting user input).
