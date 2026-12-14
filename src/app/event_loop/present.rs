@@ -107,19 +107,28 @@ pub(crate) fn teardown_surface_with_popups<M: Clone + 'static>(
         rt.core
             .memo_store
             .invalidate_surface(target_rk.surface_key.0);
-        if let Some((on_close, retired)) = rt.core.reconciler.remove_surface(target_rk) {
-            rt.core.renderer.drop_canvas_cache_for(&retired);
+        if let Some(removed) = rt.core.reconciler.remove_surface(target_rk) {
+            rt.core
+                .renderer
+                .drop_canvas_cache_for(&removed.retired_node_ids);
+            let mut inbox = rt.inbox.borrow_mut();
+            if let Some(msg) = removed.on_leave {
+                inbox.messages.push_back(msg);
+            }
+            if let Some(msg) = removed.on_blur {
+                inbox.messages.push_back(msg);
+            }
             if target_rk == rk {
-                root_on_close = on_close;
-            } else if let Some(msg) = on_close {
-                rt.inbox.borrow_mut().messages.push_back(msg);
+                root_on_close = removed.on_close;
+            } else if let Some(msg) = removed.on_close {
+                inbox.messages.push_back(msg);
             }
         }
     }
     root_on_close
 }
 /// Phase 4: synchronize the view tree, retained Wayland surfaces, and subscriptions.
-pub(crate) fn sync_view_and_subscriptions<A: Application>(
+fn sync_view_and_subscriptions<A: Application>(
     rt: &mut LoopRuntime<A::Message>,
     wl: &mut WaylandState,
     state: &A::State,
@@ -264,10 +273,19 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
                     // Parent surface is currently unmapped (e.g. monitor hotplug / DPMS deep sleep
                     // closed the parent layer surface). Dismiss cleanly instead of terminating the
                     // event loop with an unhandled SurfaceError.
-                    if let Some((on_close, retired)) = rt.core.reconciler.remove_surface(rk) {
-                        rt.core.renderer.drop_canvas_cache_for(&retired);
-                        if let Some(msg) = on_close {
-                            rt.inbox.borrow_mut().messages.push_back(msg);
+                    if let Some(removed) = rt.core.reconciler.remove_surface(rk) {
+                        rt.core
+                            .renderer
+                            .drop_canvas_cache_for(&removed.retired_node_ids);
+                        let mut inbox = rt.inbox.borrow_mut();
+                        if let Some(msg) = removed.on_leave {
+                            inbox.messages.push_back(msg);
+                        }
+                        if let Some(msg) = removed.on_blur {
+                            inbox.messages.push_back(msg);
+                        }
+                        if let Some(msg) = removed.on_close {
+                            inbox.messages.push_back(msg);
                         }
                     }
                     continue;
@@ -289,19 +307,7 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
             wl.sync_toplevel_icon(&rt.qh, *rk, &rt.core.assets);
         }
     }
-    if let Some(focus_rk) = wl.pointer_focus_surface
-        && let Some(&pos) = wl.last_pointer_pos.get(&focus_rk)
-        && let Some(surf) = rt.core.reconciler.surfaces.get(&focus_rk)
-    {
-        let shape = surf.cursor_at(pos);
-        wl.apply_cursor_shape(shape);
-    }
     for (rk, surf) in &mut rt.core.reconciler.surfaces {
-        if let Some(hv) = surf.hovered_node
-            && report.retired_node_ids.contains(&hv)
-        {
-            surf.hovered_node = None;
-        }
         if surf.input_region_dirty {
             wl.apply_input_region(*rk, surf.spec.input_mode, &surf.selective_input_rects);
             surf.input_region_dirty = false;
@@ -324,7 +330,82 @@ pub(crate) fn sync_view_and_subscriptions<A: Application>(
 
     let mut feedback = report.layout_events;
     feedback.extend(report.focus_events);
+    feedback.extend(report.hover_events);
     Ok(feedback)
+}
+
+/// Runs bounded Phase 4 view/subscription reconciliation until layout, focus, unmount-leave, and
+/// at most one stationary-pointer hover re-evaluation pass settle.
+pub(crate) fn sync_view_until_settled<A: Application>(
+    rt: &mut LoopRuntime<A::Message>,
+    wl: &mut WaylandState,
+    state: &mut A::State,
+) -> Result<()> {
+    const MAX_LAYOUT_FEEDBACK_PASSES: usize = 4;
+    let pointer_hit_seq_before = wl.pointer_focus_surface.and_then(|fk| {
+        rt.core
+            .reconciler
+            .surfaces
+            .get(&fk)
+            .map(|s| (fk, s.hit_layout_seq))
+    });
+    let mut stationary_hover_rechecked = false;
+    let mut post_hover_hit_seq = None;
+
+    for iter in 0..=MAX_LAYOUT_FEEDBACK_PASSES {
+        let mut feedback = sync_view_and_subscriptions::<A>(rt, wl, state, iter == 0)?;
+
+        if feedback.is_empty() {
+            if !stationary_hover_rechecked {
+                stationary_hover_rechecked = true;
+                if let Some(focus_rk) = wl.pointer_focus_surface
+                    && let Some(&pos) = wl.last_pointer_pos.get(&focus_rk)
+                    && rt.core.reconciler.surfaces.get(&focus_rk).is_some_and(|s| {
+                        pointer_hit_seq_before != Some((focus_rk, s.hit_layout_seq))
+                    })
+                {
+                    let inbox = &rt.inbox;
+                    if let Some(shape) = rt.core.reconcile_stationary_hover(focus_rk, pos, |msg| {
+                        if iter < MAX_LAYOUT_FEEDBACK_PASSES {
+                            feedback.push(msg);
+                        } else {
+                            inbox.borrow_mut().messages.push_back(msg);
+                        }
+                    }) {
+                        wl.apply_cursor_shape(shape);
+                    }
+                    post_hover_hit_seq = rt
+                        .core
+                        .reconciler
+                        .surfaces
+                        .get(&focus_rk)
+                        .map(|s| (focus_rk, s.hit_layout_seq));
+                }
+            } else if let Some(focus_rk) = wl.pointer_focus_surface
+                && let Some(&pos) = wl.last_pointer_pos.get(&focus_rk)
+                && let Some(surf) = rt.core.reconciler.surfaces.get(&focus_rk)
+                && post_hover_hit_seq != Some((focus_rk, surf.hit_layout_seq))
+            {
+                // Refresh cursor shape if the hover-feedback reconcile altered `.cursor(...)`,
+                // without re-evaluating hover a second time in the same turn.
+                wl.apply_cursor_shape(surf.cursor_at(pos));
+            }
+        }
+
+        if feedback.is_empty() || iter == MAX_LAYOUT_FEEDBACK_PASSES {
+            break;
+        }
+        for msg in feedback {
+            rt.run_effect(wl, |ctx| A::update(state, msg, ctx))?;
+            if rt.core.quit_requested {
+                break;
+            }
+        }
+        if rt.core.quit_requested {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Phase 5: render and commit all configured dirty Wayland surfaces.

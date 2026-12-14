@@ -36,6 +36,14 @@ pub(crate) enum AnimationTickScope {
     SurfaceVSync(RetainedSurfaceKey),
 }
 
+/// Teardown metadata returned by [`Reconciler::remove_surface`].
+pub(crate) struct RemovedSurface<M> {
+    pub(crate) on_close: Option<M>,
+    pub(crate) on_leave: Option<M>,
+    pub(crate) on_blur: Option<M>,
+    pub(crate) retired_node_ids: Vec<NodeId>,
+}
+
 /// Borrowed Wayland output and surface target state passed into [`Reconciler::reconcile`].
 pub(crate) struct ReconcileTargets<'a> {
     pub(crate) outputs: &'a [OutputInfo],
@@ -149,8 +157,7 @@ impl<M: Clone + 'static> Reconciler<M> {
                         output_id: opt_out.map(|o| o.id),
                     };
                     if let Some(removed) = self.surfaces.remove(&rk) {
-                        self.retire_tree(&removed.roots, &mut pass.report.retired_node_ids);
-                        pass.report.removed_surfaces.push(rk);
+                        self.retire_removed_surface(rk, removed, &mut pass.report);
                     }
                 } else {
                     self.reconcile_surface_instance(opt_out, surface, &mut pass);
@@ -179,8 +186,7 @@ impl<M: Clone + 'static> Reconciler<M> {
                         output_id: opt_out.map(|o| o.id),
                     };
                     if let Some(removed) = self.surfaces.remove(&rk) {
-                        self.retire_tree(&removed.roots, &mut pass.report.retired_node_ids);
-                        pass.report.removed_surfaces.push(rk);
+                        self.retire_removed_surface(rk, removed, &mut pass.report);
                     }
                 }
                 continue;
@@ -211,8 +217,7 @@ impl<M: Clone + 'static> Reconciler<M> {
                 .collect();
             for rk in stale_keys {
                 if let Some(removed) = self.surfaces.remove(&rk) {
-                    self.retire_tree(&removed.roots, &mut pass.report.retired_node_ids);
-                    pass.report.removed_surfaces.push(rk);
+                    self.retire_removed_surface(rk, removed, &mut pass.report);
                 }
             }
         }
@@ -255,6 +260,8 @@ impl<M: Clone + 'static> Reconciler<M> {
         let mut commands = Vec::new();
         let mut hit_nodes = Vec::new();
         let mut prev_hovered = None;
+        let mut prev_hovered_leave = None;
+        let mut prev_hit_layout_seq = 0_u64;
         let mut prev_focused_node = None;
         let mut prev_focused_key = None;
         let mut prev_focused_blur = None;
@@ -269,6 +276,9 @@ impl<M: Clone + 'static> Reconciler<M> {
         let mut prev_selective_rects = Vec::new();
 
         if let Some(prev) = prev_opt {
+            prev_focused_blur = prev.focused_blur_message();
+            prev_hovered_leave = prev.hovered_leave_message();
+            prev_hit_layout_seq = prev.hit_layout_seq;
             prev_spec = Some(prev.spec);
             prev_scale = prev.scale;
             prev_full_redraw = prev.full_redraw;
@@ -278,17 +288,12 @@ impl<M: Clone + 'static> Reconciler<M> {
             prev_focused_node = prev.focused_node;
             prev_focused_key = prev.focused_key;
             prev_ime_sync_count = prev.ime_sync_count;
-            prev_focused_blur = prev.focused_node.and_then(|fid| {
-                super::focus::find_node_by_id(&prev.roots, fid)
-                    .and_then(|n| n.cold.as_deref())
-                    .and_then(|c| c.on_blur.clone())
-            });
+            prev_hovered = prev.hovered_node;
             roots = prev.roots;
             commands = prev.commands;
             commands.clear();
             hit_nodes = prev.hit_nodes;
             hit_nodes.clear();
-            prev_hovered = prev.hovered_node;
             prev_touch_captures = prev.touch_captures;
             prev_tablet_captures = prev.tablet_captures;
         }
@@ -476,7 +481,17 @@ impl<M: Clone + 'static> Reconciler<M> {
             || prev_selective_rects != selective_input_rects;
         let needs_redraw = prev_needs_redraw || full_redraw || !dirty_rects.is_empty();
 
-        let hovered_node = prev_hovered.filter(|id| hit_nodes.iter().any(|n| n.node_id == *id));
+        let hovered_node = prev_hovered.filter(|id| {
+            hit_nodes
+                .iter()
+                .any(|n| n.node_id == *id && n.handlers.has_pointer_handlers())
+        });
+        if prev_hovered.is_some()
+            && hovered_node.is_none()
+            && let Some(leave_msg) = prev_hovered_leave
+        {
+            pass.report.hover_events.push(leave_msg);
+        }
         prev_touch_captures.retain(|(_, id)| hit_nodes.iter().any(|n| n.node_id == *id));
         prev_tablet_captures.retain(|(_, id)| hit_nodes.iter().any(|n| n.node_id == *id));
 
@@ -486,6 +501,7 @@ impl<M: Clone + 'static> Reconciler<M> {
             roots,
             commands,
             hit_nodes,
+            hit_layout_seq: prev_hit_layout_seq.wrapping_add(1),
             has_custom_cursors,
             hovered_node,
             focused_node,
@@ -668,6 +684,7 @@ impl<M: Clone + 'static> Reconciler<M> {
                     &mut surface.commands,
                     &mut surface.hit_nodes,
                 );
+                surface.hit_layout_seq = surface.hit_layout_seq.wrapping_add(1);
                 if surface.spec.input_mode == InputMode::Selective {
                     let next_rects = compute_selective_input_rects(&surface.hit_nodes);
                     if next_rects != surface.selective_input_rects {
@@ -739,23 +756,44 @@ impl<M: Clone + 'static> Reconciler<M> {
                     &mut surface.commands,
                     &mut surface.hit_nodes,
                 );
+                surface.hit_layout_seq = surface.hit_layout_seq.wrapping_add(1);
                 surface.full_redraw = true;
                 surface.needs_redraw = true;
             }
         }
     }
 
-    /// Removes a retained surface directly (e.g. compositor-initiated layer close or popup
-    /// dismiss), retiring its node IDs and returning its `on_close` message (if any) plus retired
-    /// node IDs for renderer canvas cache cleanup.
-    pub(crate) fn remove_surface(
+    fn retire_removed_surface(
         &mut self,
         rk: RetainedSurfaceKey,
-    ) -> Option<(Option<M>, Vec<NodeId>)> {
+        removed: RetainedSurface<M>,
+        report: &mut ReconcileReport<M>,
+    ) {
+        if let Some(leave_msg) = removed.hovered_leave_message() {
+            report.hover_events.push(leave_msg);
+        }
+        if let Some(blur_msg) = removed.focused_blur_message() {
+            report.focus_events.push(blur_msg);
+        }
+        self.retire_tree(&removed.roots, &mut report.retired_node_ids);
+        report.removed_surfaces.push(rk);
+    }
+
+    /// Removes a retained surface directly (e.g. compositor-initiated layer close or popup
+    /// dismiss), retiring its node IDs and returning its teardown messages (`on_leave`, `on_blur`,
+    /// `on_close`) plus retired node IDs for renderer canvas cache cleanup.
+    pub(crate) fn remove_surface(&mut self, rk: RetainedSurfaceKey) -> Option<RemovedSurface<M>> {
         let removed = self.surfaces.remove(&rk)?;
-        let mut retired = Vec::new();
-        self.retire_tree(&removed.roots, &mut retired);
-        Some((removed.on_close, retired))
+        let on_leave = removed.hovered_leave_message();
+        let on_blur = removed.focused_blur_message();
+        let mut retired_node_ids = Vec::new();
+        self.retire_tree(&removed.roots, &mut retired_node_ids);
+        Some(RemovedSurface {
+            on_close: removed.on_close,
+            on_leave,
+            on_blur,
+            retired_node_ids,
+        })
     }
 
     pub(super) fn retire_tree(&mut self, nodes: &[RetainedNode<M>], out: &mut Vec<NodeId>) {

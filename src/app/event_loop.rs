@@ -310,23 +310,7 @@ pub(crate) fn run_event_loop<A: Application>(app_cfg: App, conn: Connection) -> 
     // Establish initial surfaces and subscriptions from `init()`'s returned state before
     // collecting timers or dispatching `update()` messages so slow `init()` effects cannot cause
     // short `ctx.after(...)` timers to skip the initial view state.
-    const MAX_INIT_LAYOUT_PASSES: usize = 4;
-    for iter in 0..=MAX_INIT_LAYOUT_PASSES {
-        let layout_msgs =
-            present::sync_view_and_subscriptions::<A>(&mut rt, &mut wl, &state, iter == 0)?;
-        if layout_msgs.is_empty() || iter == MAX_INIT_LAYOUT_PASSES {
-            break;
-        }
-        for msg in layout_msgs {
-            rt.run_effect(&mut wl, |ctx| A::update(&mut state, msg, ctx))?;
-            if rt.core.quit_requested {
-                break;
-            }
-        }
-        if rt.core.quit_requested {
-            break;
-        }
-    }
+    present::sync_view_until_settled::<A>(&mut rt, &mut wl, &mut state)?;
     present::present_dirty_surfaces(&mut rt, &mut wl)?;
     let _ = conn.flush();
 
@@ -351,22 +335,9 @@ pub(crate) fn run_event_loop<A: Application>(app_cfg: App, conn: Connection) -> 
         }
 
         if rt.needs_view_sync {
-            const MAX_LAYOUT_FEEDBACK_PASSES: usize = 4;
-            for iter in 0..=MAX_LAYOUT_FEEDBACK_PASSES {
-                let layout_msgs =
-                    present::sync_view_and_subscriptions::<A>(&mut rt, &mut wl, &state, iter == 0)?;
-                if layout_msgs.is_empty() || iter == MAX_LAYOUT_FEEDBACK_PASSES {
-                    break;
-                }
-                for msg in layout_msgs {
-                    rt.run_effect(&mut wl, |ctx| A::update(&mut state, msg, ctx))?;
-                    if rt.core.quit_requested {
-                        break;
-                    }
-                }
-                if rt.core.quit_requested {
-                    break;
-                }
+            present::sync_view_until_settled::<A>(&mut rt, &mut wl, &mut state)?;
+            if rt.core.quit_requested {
+                break;
             }
         } else {
             #[cfg(feature = "accessibility")]

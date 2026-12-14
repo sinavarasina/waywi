@@ -79,6 +79,7 @@ pub struct HeadlessRuntime<A: Application> {
     inbox: VecDeque<A::Message>,
     frame_buffers: HashMap<RetainedSurfaceKey, Vec<u8>>,
     last_dirty_rects: HashMap<RetainedSurfaceKey, Vec<Bounds>>,
+    pointer_focus: Option<(RetainedSurfaceKey, Point)>,
     activation_seq: u64,
     activated_surfaces: Vec<(SurfaceKey, String)>,
     #[cfg(feature = "screencopy")]
@@ -165,6 +166,7 @@ impl<A: Application> HeadlessRuntime<A> {
             inbox: VecDeque::new(),
             frame_buffers: HashMap::new(),
             last_dirty_rects: HashMap::new(),
+            pointer_focus: None,
             activation_seq: 0,
             activated_surfaces: Vec::new(),
             #[cfg(feature = "screencopy")]
@@ -336,6 +338,15 @@ impl<A: Application> HeadlessRuntime<A> {
         }
 
         const MAX_LAYOUT_FEEDBACK_PASSES: usize = 4;
+        let pointer_hit_seq_before = self.pointer_focus.and_then(|(fk, _)| {
+            self.core
+                .reconciler
+                .surfaces
+                .get(&fk)
+                .map(|s| (fk, s.hit_layout_seq))
+        });
+        let mut stationary_hover_rechecked = false;
+
         for layout_iter in 0..=MAX_LAYOUT_FEEDBACK_PASSES {
             let report = {
                 let _arena_guard = self.core.arena.enter_scope();
@@ -383,6 +394,9 @@ impl<A: Application> HeadlessRuntime<A> {
             for rk in &report.removed_surfaces {
                 self.frame_buffers.remove(rk);
                 self.last_dirty_rects.remove(rk);
+                if self.pointer_focus.is_some_and(|(fk, _)| fk == *rk) {
+                    self.pointer_focus = None;
+                }
                 self.core.renderer.drop_surface_target(*rk);
                 self.core.configured_sizes.remove(rk);
                 self.core.surface_scales.remove(rk);
@@ -390,6 +404,29 @@ impl<A: Application> HeadlessRuntime<A> {
 
             let mut feedback_msgs = report.layout_events;
             feedback_msgs.extend(report.focus_events);
+            feedback_msgs.extend(report.hover_events);
+            if feedback_msgs.is_empty() && !stationary_hover_rechecked {
+                stationary_hover_rechecked = true;
+                if let Some((focus_rk, pos)) = self.pointer_focus
+                    && self
+                        .core
+                        .reconciler
+                        .surfaces
+                        .get(&focus_rk)
+                        .is_some_and(|s| {
+                            pointer_hit_seq_before != Some((focus_rk, s.hit_layout_seq))
+                        })
+                {
+                    let inbox = &mut self.inbox;
+                    let _ = self.core.reconcile_stationary_hover(focus_rk, pos, |msg| {
+                        if layout_iter < MAX_LAYOUT_FEEDBACK_PASSES {
+                            feedback_msgs.push(msg);
+                        } else {
+                            inbox.push_back(msg);
+                        }
+                    });
+                }
+            }
             if feedback_msgs.is_empty() || layout_iter == MAX_LAYOUT_FEEDBACK_PASSES {
                 break;
             }
@@ -420,11 +457,31 @@ impl<A: Application> HeadlessRuntime<A> {
         if now > self.clock {
             self.clock = now;
         }
+        let pointer_before = self.pointer_focus.and_then(|(fk, pos)| {
+            self.core
+                .reconciler
+                .surfaces
+                .get(&fk)
+                .map(|s| (fk, pos, s.hit_layout_seq))
+        });
         let (dirty, _, msgs) =
             self.core
                 .reconciler
                 .tick_animations(now, &mut self.core.renderer, &self.core.assets);
         self.inbox.extend(msgs);
+        if let Some((fk, pos, prev_seq)) = pointer_before
+            && self
+                .core
+                .reconciler
+                .surfaces
+                .get(&fk)
+                .is_some_and(|s| s.hit_layout_seq != prev_seq)
+        {
+            let inbox = &mut self.inbox;
+            let _ = self
+                .core
+                .reconcile_stationary_hover(fk, pos, |msg| inbox.push_back(msg));
+        }
         let had_dirty = !dirty.is_empty();
         self.render_dirty_surfaces()?;
         let still_active = self
@@ -508,14 +565,6 @@ impl<A: Application> HeadlessRuntime<A> {
         self.core.reconciler.surfaces.get(&rk)
     }
 
-    fn surface_by_key_mut(
-        &mut self,
-        surface_key: impl crate::surface::IntoSurfaceKey,
-    ) -> Option<&mut crate::reconcile::surface::RetainedSurface<A::Message>> {
-        let rk = self.surface_key_match(surface_key)?;
-        self.core.reconciler.surfaces.get_mut(&rk)
-    }
-
     pub fn click_surface_point(
         &mut self,
         surface_key: impl crate::surface::IntoSurfaceKey,
@@ -563,6 +612,7 @@ impl<A: Application> HeadlessRuntime<A> {
             return false;
         };
         let pos = Point::new(LogicalPx(x), LogicalPx(y));
+        self.pointer_focus = Some((rk, pos));
         self.core
             .dispatch_pointer_move(rk, pos, Modifiers::empty(), true, &mut self.inbox)
             .0
@@ -573,7 +623,13 @@ impl<A: Application> HeadlessRuntime<A> {
         &mut self,
         surface_key: impl crate::surface::IntoSurfaceKey,
     ) -> bool {
-        let Some(surf) = self.surface_by_key_mut(surface_key) else {
+        let Some(rk) = self.surface_key_match(surface_key) else {
+            return false;
+        };
+        if self.pointer_focus.is_some_and(|(fk, _)| fk == rk) {
+            self.pointer_focus = None;
+        }
+        let Some(surf) = self.core.reconciler.surfaces.get_mut(&rk) else {
             return false;
         };
         if let Some(tr) = surf.update_hover(None)

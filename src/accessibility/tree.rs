@@ -539,6 +539,7 @@ mod tests {
             roots: vec![btn_node],
             commands: Vec::new(),
             hit_nodes: Vec::new(),
+            hit_layout_seq: 0,
             has_custom_cursors: false,
             hovered_node: None,
             focused_node: None,

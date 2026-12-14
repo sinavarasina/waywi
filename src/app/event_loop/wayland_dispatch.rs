@@ -200,6 +200,16 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
             }
             WaylandEvent::SurfaceFrame { key } => {
                 let now = Instant::now();
+                let pointer_hit_seq_before = wl
+                    .pointer_focus_surface
+                    .filter(|&fk| fk == key)
+                    .and_then(|fk| {
+                        rt.core
+                            .reconciler
+                            .surfaces
+                            .get(&fk)
+                            .map(|s| s.hit_layout_seq)
+                    });
                 let (dirty_surfs, _, anim_msgs) = rt.core.reconciler.tick_animations_scoped(
                     crate::reconcile::AnimationTickScope::SurfaceVSync(key),
                     now,
@@ -208,6 +218,22 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
                 );
                 if !anim_msgs.is_empty() {
                     rt.inbox.borrow_mut().messages.extend(anim_msgs);
+                }
+                if let Some(prev_seq) = pointer_hit_seq_before
+                    && let Some(&pos) = wl.last_pointer_pos.get(&key)
+                    && rt
+                        .core
+                        .reconciler
+                        .surfaces
+                        .get(&key)
+                        .is_some_and(|s| s.hit_layout_seq != prev_seq)
+                {
+                    let inbox = &rt.inbox;
+                    if let Some(shape) = rt.core.reconcile_stationary_hover(key, pos, |msg| {
+                        inbox.borrow_mut().messages.push_back(msg);
+                    }) {
+                        wl.apply_cursor_shape(shape);
+                    }
                 }
                 let mut key_notified = false;
                 for skey in dirty_surfs {

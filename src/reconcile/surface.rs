@@ -21,6 +21,9 @@ pub(crate) struct RetainedSurface<M> {
     pub(crate) roots: Vec<RetainedNode<M>>,
     pub(crate) commands: Vec<DrawCommand>,
     pub(crate) hit_nodes: Vec<HitTestNode<M>>,
+    /// Monotonic per-surface revision bumped whenever `hit_nodes` or layout geometry is rebuilt
+    /// (unchanged on memo-skipped surfaces and pure sprite-frame ticks).
+    pub(crate) hit_layout_seq: u64,
     pub(crate) has_custom_cursors: bool,
     pub(crate) hovered_node: Option<NodeId>,
     pub(crate) focused_node: Option<NodeId>,
@@ -521,6 +524,49 @@ impl<M: 'static> RetainedSurface<M> {
         }
     }
 
+    /// Extracts the `on_leave` message for the currently hovered node, if any (`O(1)` when none).
+    pub(crate) fn hovered_leave_message(&self) -> Option<M>
+    where
+        M: Clone,
+    {
+        let nid = self.hovered_node?;
+        self.hit_nodes
+            .iter()
+            .find(|n| n.node_id == nid)
+            .and_then(|n| n.handlers.on_leave.clone())
+    }
+
+    /// Extracts the `on_blur` message for the currently focused node, if any (`O(1)` when none).
+    pub(crate) fn focused_blur_message(&self) -> Option<M>
+    where
+        M: Clone,
+    {
+        let fid = self.focused_node?;
+        focus::find_node_by_id(&self.roots, fid)
+            .and_then(|n| n.cold.as_deref())
+            .and_then(|c| c.on_blur.clone())
+    }
+
+    /// Re-evaluates pointer hover and resolves [`CursorShape`] at stationary `pos` in a single
+    /// hit-test pass without firing `on_pointer_move`.
+    pub(crate) fn reconcile_hover_and_cursor_at(
+        &mut self,
+        pos: Point,
+    ) -> (Option<HoverTransition<M>>, CursorShape)
+    where
+        M: Clone,
+    {
+        let (hit, cursor_override) = if self.has_custom_cursors {
+            hit_test_pointer_and_cursor(&self.hit_nodes, pos)
+        } else {
+            (hit_test(&self.hit_nodes, pos), None)
+        };
+        let cursor = cursor_override.unwrap_or(self.spec.cursor);
+        let hovered_id = hit.map(|(n, _)| n.node_id);
+        let hover = self.update_hover(hovered_id);
+        (hover, cursor)
+    }
+
     /// Updates `hovered_node` to `new_id` and returns any leave/hover messages and sound to emit.
     pub(crate) fn update_hover(&mut self, new_id: Option<NodeId>) -> Option<HoverTransition<M>>
     where
@@ -677,6 +723,7 @@ pub(crate) struct ReconcileReport<M> {
     pub(crate) next_animation_deadline: Option<Instant>,
     pub(crate) layout_events: Vec<M>,
     pub(crate) focus_events: Vec<M>,
+    pub(crate) hover_events: Vec<M>,
 }
 
 impl<M> ReconcileReport<M> {
@@ -709,6 +756,7 @@ impl<M> Default for ReconcileReport<M> {
             next_animation_deadline: None,
             layout_events: Vec::new(),
             focus_events: Vec::new(),
+            hover_events: Vec::new(),
         }
     }
 }

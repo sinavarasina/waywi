@@ -3485,3 +3485,761 @@ fn headless_toplevel_screencopy_honors_toplevel_screencopy_capability() {
     rt.step().unwrap();
     assert_eq!(rt.state().last, Some(Ok([11, 22, 33, 255])));
 }
+
+#[test]
+fn hovered_node_unmount_emits_on_leave_once_without_double_leave() {
+    #[derive(Default)]
+    struct State {
+        mounted: bool,
+        events: Vec<&'static str>,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        Unmount,
+        Hover,
+        Leave,
+    }
+
+    struct App;
+
+    impl Application for App {
+        type State = State;
+        type Message = Msg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(State {
+                mounted: true,
+                events: Vec::new(),
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::Unmount => state.mounted = false,
+                Msg::Hover => state.events.push("hover"),
+                Msg::Leave => state.events.push("leave"),
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut surf =
+                Surface::overlay("bar", Output::Primary).size((200.logical_px(), 60.logical_px()));
+            if state.mounted {
+                surf = surf.child(
+                    Container::new()
+                        .key("item")
+                        .size((100.logical_px(), 40.logical_px()))
+                        .fill(Color::BLUE)
+                        .on_hover(Msg::Hover)
+                        .on_leave(Msg::Leave),
+                );
+            }
+            let mut surfaces = Surfaces::new();
+            surfaces.push(surf);
+            surfaces
+        }
+    }
+
+    let mut rt = HeadlessRuntime::<App>::new(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+    )
+    .unwrap();
+    rt.step().unwrap();
+
+    assert!(rt.pointer_move_surface_point("bar", 20.0, 20.0));
+    rt.step().unwrap();
+    assert_eq!(rt.state().events, vec!["hover"]);
+
+    // Unmounting the hovered node emits `on_leave` once in the exact same `step()`.
+    rt.enqueue(Msg::Unmount);
+    rt.step().unwrap();
+    assert_eq!(rt.state().events, vec!["hover", "leave"]);
+
+    // Subsequent pointer leave must NOT emit a duplicate `on_leave`.
+    assert!(!rt.pointer_leave_surface("bar"));
+    rt.step().unwrap();
+    assert_eq!(rt.state().events, vec!["hover", "leave"]);
+}
+
+#[test]
+fn hovered_node_hidden_disabled_ghost_or_handler_stripped_emits_on_leave() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Live,
+        Hidden,
+        InputDisabled,
+        ExitGhost,
+        StrippedHandlersFocusableOnly,
+    }
+
+    struct State {
+        mode: Mode,
+        hovers: usize,
+        leaves: usize,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        SetMode(Mode),
+        Hover,
+        Leave,
+    }
+
+    struct App;
+
+    impl Application for App {
+        type State = State;
+        type Message = Msg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(State {
+                mode: Mode::Live,
+                hovers: 0,
+                leaves: 0,
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::SetMode(m) => state.mode = m,
+                Msg::Hover => state.hovers += 1,
+                Msg::Leave => state.leaves += 1,
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut surf =
+                Surface::overlay("bar", Output::Primary).size((200.logical_px(), 60.logical_px()));
+            if state.mode != Mode::ExitGhost {
+                let mut el = Container::new()
+                    .key("target")
+                    .size((100.logical_px(), 40.logical_px()))
+                    .fill(Color::BLUE)
+                    .focusable(true)
+                    .cursor(CursorShape::Pointer)
+                    .exit(PresenceTransition::fade(TransitionSpec::tween(
+                        Duration::from_millis(200),
+                        Easing::Linear,
+                    )));
+                match state.mode {
+                    Mode::Live => {
+                        el = el.on_hover(Msg::Hover).on_leave(Msg::Leave);
+                    }
+                    Mode::Hidden => {
+                        el = el.visible(false).on_hover(Msg::Hover).on_leave(Msg::Leave);
+                    }
+                    Mode::InputDisabled => {
+                        el = el
+                            .input_enabled(false)
+                            .on_hover(Msg::Hover)
+                            .on_leave(Msg::Leave);
+                    }
+                    Mode::StrippedHandlersFocusableOnly => {
+                        // Still present in `hit_nodes` due to `.focusable(true)` + `.cursor(...)`,
+                        // but has no pointer handlers anymore.
+                    }
+                    Mode::ExitGhost => unreachable!(),
+                }
+                surf = surf.child(el);
+            }
+            let mut surfaces = Surfaces::new();
+            surfaces.push(surf);
+            surfaces
+        }
+    }
+
+    for (idx, retire_mode) in [
+        Mode::Hidden,
+        Mode::InputDisabled,
+        Mode::ExitGhost,
+        Mode::StrippedHandlersFocusableOnly,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut rt = HeadlessRuntime::<App>::new(
+            Capabilities::from_compile_features(),
+            vec![OutputInfo::default()],
+        )
+        .unwrap();
+        rt.step().unwrap();
+        assert!(rt.pointer_move_surface_point("bar", 20.0, 20.0));
+        rt.step().unwrap();
+        assert_eq!(rt.state().hovers, 1, "case {idx}");
+        assert_eq!(rt.state().leaves, 0, "case {idx}");
+
+        rt.enqueue(Msg::SetMode(retire_mode));
+        rt.step().unwrap();
+        assert_eq!(rt.state().leaves, 1, "case {idx} must emit on_leave once");
+    }
+}
+
+#[test]
+fn surface_removed_or_hidden_emits_active_on_leave_and_on_blur() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Visibility {
+        Shown,
+        HiddenFlag,
+        Omitted,
+    }
+
+    struct State {
+        vis: Visibility,
+        events: Vec<&'static str>,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        SetVis(Visibility),
+        Hover,
+        Leave,
+        Focus,
+        Blur,
+    }
+
+    struct App;
+
+    impl Application for App {
+        type State = State;
+        type Message = Msg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(State {
+                vis: Visibility::Shown,
+                events: Vec::new(),
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::SetVis(v) => state.vis = v,
+                Msg::Hover => state.events.push("hover"),
+                Msg::Leave => state.events.push("leave"),
+                Msg::Focus => state.events.push("focus"),
+                Msg::Blur => state.events.push("blur"),
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut surfaces = Surfaces::new();
+            if state.vis != Visibility::Omitted {
+                surfaces.push(
+                    Surface::overlay("drawer", Output::Primary)
+                        .size((200.logical_px(), 60.logical_px()))
+                        .visible(state.vis == Visibility::Shown)
+                        .child(
+                            Container::new()
+                                .key("btn")
+                                .size((100.logical_px(), 40.logical_px()))
+                                .fill(Color::BLUE)
+                                .focusable(true)
+                                .on_hover(Msg::Hover)
+                                .on_leave(Msg::Leave)
+                                .on_focus(Msg::Focus)
+                                .on_blur(Msg::Blur),
+                        ),
+                );
+            }
+            surfaces
+        }
+    }
+
+    for mode in [Visibility::HiddenFlag, Visibility::Omitted] {
+        let mut rt = HeadlessRuntime::<App>::new(
+            Capabilities::from_compile_features(),
+            vec![OutputInfo::default()],
+        )
+        .unwrap();
+        rt.step().unwrap();
+        assert!(rt.pointer_move_surface_point("drawer", 20.0, 20.0));
+        assert!(rt.pointer_down_surface_point("drawer", 20.0, 20.0, MouseButton::Left));
+        rt.step().unwrap();
+        assert_eq!(rt.state().events, vec!["hover", "focus"]);
+
+        rt.enqueue(Msg::SetVis(mode));
+        rt.step().unwrap();
+        assert!(
+            rt.state().events.contains(&"leave"),
+            "surface removal must emit on_leave"
+        );
+        assert!(
+            rt.state().events.contains(&"blur"),
+            "surface removal must emit on_blur"
+        );
+        assert_eq!(rt.state().events.len(), 4);
+    }
+}
+
+#[test]
+fn unmount_exposing_sibling_under_stationary_pointer_emits_leave_and_hover_same_step() {
+    struct State {
+        show_first: bool,
+        events: Vec<&'static str>,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        RemoveFirst,
+        HoverA,
+        LeaveA,
+        HoverB,
+        LeaveB,
+    }
+
+    struct App;
+
+    impl Application for App {
+        type State = State;
+        type Message = Msg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(State {
+                show_first: true,
+                events: Vec::new(),
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::RemoveFirst => state.show_first = false,
+                Msg::HoverA => state.events.push("hover_a"),
+                Msg::LeaveA => state.events.push("leave_a"),
+                Msg::HoverB => state.events.push("hover_b"),
+                Msg::LeaveB => state.events.push("leave_b"),
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut list = column();
+            if state.show_first {
+                list = list.child(
+                    Container::new()
+                        .key("a")
+                        .size((100.logical_px(), 40.logical_px()))
+                        .fill(Color::BLUE)
+                        .on_hover(Msg::HoverA)
+                        .on_leave(Msg::LeaveA),
+                );
+            }
+            list = list.child(
+                Container::new()
+                    .key("b")
+                    .size((100.logical_px(), 40.logical_px()))
+                    .fill(Color::GREEN)
+                    .on_hover(Msg::HoverB)
+                    .on_leave(Msg::LeaveB),
+            );
+            let mut surfaces = Surfaces::new();
+            surfaces.push(
+                Surface::overlay("list", Output::Primary)
+                    .size((200.logical_px(), 120.logical_px()))
+                    .child(list),
+            );
+            surfaces
+        }
+    }
+
+    let mut rt = HeadlessRuntime::<App>::new(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+    )
+    .unwrap();
+    rt.step().unwrap();
+
+    // Hover item A at (20, 20).
+    assert!(rt.pointer_move_surface_point("list", 20.0, 20.0));
+    rt.step().unwrap();
+    assert_eq!(rt.state().events, vec!["hover_a"]);
+
+    // Unmount item A; item B slides up into (20, 20) under the stationary pointer.
+    rt.enqueue(Msg::RemoveFirst);
+    rt.step().unwrap();
+    assert_eq!(rt.state().events, vec!["hover_a", "leave_a", "hover_b"]);
+}
+
+#[test]
+fn layout_shift_under_stationary_pointer_updates_hover_and_cursor_without_motion() {
+    struct State {
+        swapped: bool,
+        events: Vec<&'static str>,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        Swap,
+        HoverA,
+        LeaveA,
+        HoverB,
+        LeaveB,
+    }
+
+    struct App;
+
+    impl Application for App {
+        type State = State;
+        type Message = Msg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(State {
+                swapped: false,
+                events: Vec::new(),
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::Swap => state.swapped = !state.swapped,
+                Msg::HoverA => state.events.push("hover_a"),
+                Msg::LeaveA => state.events.push("leave_a"),
+                Msg::HoverB => state.events.push("hover_b"),
+                Msg::LeaveB => state.events.push("leave_b"),
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let item_a = Container::new()
+                .key("a")
+                .size((100.logical_px(), 40.logical_px()))
+                .fill(Color::BLUE)
+                .cursor(CursorShape::Pointer)
+                .on_hover(Msg::HoverA)
+                .on_leave(Msg::LeaveA);
+            let item_b = Container::new()
+                .key("b")
+                .size((100.logical_px(), 40.logical_px()))
+                .fill(Color::GREEN)
+                .cursor(CursorShape::Text)
+                .on_hover(Msg::HoverB)
+                .on_leave(Msg::LeaveB);
+            let list = if state.swapped {
+                column().child(item_b).child(item_a)
+            } else {
+                column().child(item_a).child(item_b)
+            };
+            let mut surfaces = Surfaces::new();
+            surfaces.push(
+                Surface::overlay("bar", Output::Primary)
+                    .size((200.logical_px(), 120.logical_px()))
+                    .child(list),
+            );
+            surfaces
+        }
+    }
+
+    let mut rt = HeadlessRuntime::<App>::new(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+    )
+    .unwrap();
+    rt.step().unwrap();
+
+    assert!(rt.pointer_move_surface_point("bar", 20.0, 20.0));
+    rt.step().unwrap();
+    assert_eq!(rt.state().events, vec!["hover_a"]);
+    assert_eq!(
+        rt.surface_cursor_at("bar", 20.0, 20.0),
+        Some(CursorShape::Pointer)
+    );
+
+    // Swap order under a stationary pointer (both nodes stay mounted).
+    rt.enqueue(Msg::Swap);
+    rt.step().unwrap();
+    assert_eq!(rt.state().events, vec!["hover_a", "leave_a", "hover_b"]);
+    assert_eq!(
+        rt.surface_cursor_at("bar", 20.0, 20.0),
+        Some(CursorShape::Text)
+    );
+}
+
+#[test]
+fn hover_toggle_overlay_under_stationary_pointer_does_not_oscillate() {
+    #[derive(Default)]
+    struct State {
+        show_overlay: bool,
+        hover_a: usize,
+        leave_a: usize,
+        hover_overlay: usize,
+        leave_overlay: usize,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        HoverA,
+        LeaveA,
+        HoverOverlay,
+        LeaveOverlay,
+    }
+
+    struct App;
+
+    impl Application for App {
+        type State = State;
+        type Message = Msg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(State::default())
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::HoverA => {
+                    state.hover_a += 1;
+                    state.show_overlay = true;
+                }
+                Msg::LeaveA => {
+                    state.leave_a += 1;
+                    state.show_overlay = false;
+                }
+                Msg::HoverOverlay => state.hover_overlay += 1,
+                Msg::LeaveOverlay => state.leave_overlay += 1,
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut root = stack().child(
+                Container::new()
+                    .key("btn-a")
+                    .size((100.logical_px(), 40.logical_px()))
+                    .fill(Color::BLUE)
+                    .on_hover(Msg::HoverA)
+                    .on_leave(Msg::LeaveA),
+            );
+            if state.show_overlay {
+                root = root.child(
+                    Container::new()
+                        .key("blocking-overlay")
+                        .size((100.logical_px(), 40.logical_px()))
+                        .fill(Color::RED)
+                        .on_hover(Msg::HoverOverlay)
+                        .on_leave(Msg::LeaveOverlay),
+                );
+            }
+            let mut surfaces = Surfaces::new();
+            surfaces.push(
+                Surface::overlay("bar", Output::Primary)
+                    .size((200.logical_px(), 60.logical_px()))
+                    .child(root),
+            );
+            surfaces
+        }
+    }
+
+    let mut rt = HeadlessRuntime::<App>::new(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+    )
+    .unwrap();
+    rt.step().unwrap();
+
+    // Pointer hovers A -> mounts interactive overlay over A -> stationary check runs at most once
+    // in this turn, so `hover_a` must NOT oscillate back and forth within the same `step()`.
+    assert!(rt.pointer_move_surface_point("bar", 20.0, 20.0));
+    rt.step().unwrap();
+    assert_eq!(rt.state().hover_a, 1);
+    assert_eq!(rt.state().leave_a, 1);
+    assert_eq!(rt.state().hover_overlay, 1);
+    assert_eq!(rt.state().leave_overlay, 1);
+}
+
+#[test]
+fn retained_transition_shifting_node_under_stationary_pointer_updates_hover() {
+    #[derive(Default)]
+    struct State {
+        shifted: bool,
+        events: Vec<&'static str>,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        ShiftAway,
+        Hover,
+        Leave,
+    }
+
+    struct App;
+
+    impl Application for App {
+        type State = State;
+        type Message = Msg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(State::default())
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::ShiftAway => state.shifted = true,
+                Msg::Hover => state.events.push("hover"),
+                Msg::Leave => state.events.push("leave"),
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let tx = if state.shifted { 200.0 } else { 0.0 };
+            let mut surfaces = Surfaces::new();
+            surfaces.push(
+                Surface::overlay("bar", Output::Primary)
+                    .size((400.logical_px(), 60.logical_px()))
+                    .child(
+                        Container::new()
+                            .key("slider")
+                            .size((80.logical_px(), 40.logical_px()))
+                            .fill(Color::BLUE)
+                            .transform(
+                                Transform::default().translate(tx.logical_px(), 0.logical_px()),
+                            )
+                            .transition_transform(TransitionSpec::tween(
+                                Duration::from_millis(200),
+                                Easing::Linear,
+                            ))
+                            .on_hover(Msg::Hover)
+                            .on_leave(Msg::Leave),
+                    ),
+            );
+            surfaces
+        }
+    }
+
+    let mut rt = HeadlessRuntime::<App>::new(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+    )
+    .unwrap();
+    rt.step().unwrap();
+
+    assert!(rt.pointer_move_surface_point("bar", 20.0, 20.0));
+    rt.step().unwrap();
+    assert_eq!(rt.state().events, vec!["hover"]);
+
+    // Trigger transform transition; at t = 0 the node is still at x = 0 so still hovered.
+    rt.enqueue(Msg::ShiftAway);
+    rt.step().unwrap();
+    assert_eq!(rt.state().events, vec!["hover"]);
+
+    // Advance the retained transition past halfway (x = 120 > 20) without moving the pointer.
+    assert!(rt.advance_animations(Duration::from_millis(120)).unwrap());
+    rt.advance(Duration::ZERO).unwrap();
+    assert_eq!(rt.state().events, vec!["hover", "leave"]);
+}
+
+#[test]
+fn memo_skipped_surface_preserves_hover_without_spurious_events() {
+    #[derive(Default)]
+    struct State {
+        unrelated_tick: usize,
+        memo_ver: u32,
+        hovers: usize,
+        leaves: usize,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        Tick,
+        Hover,
+        Leave,
+    }
+
+    struct App;
+
+    impl Application for App {
+        type State = State;
+        type Message = Msg;
+
+        fn init(_ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(State::default())
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::Tick => state.unrelated_tick += 1,
+                Msg::Hover => state.hovers += 1,
+                Msg::Leave => state.leaves += 1,
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut surfaces = Surfaces::new();
+            surfaces.push(Surface::memo("memo-bar", &state.memo_ver, |_| {
+                Surface::overlay("memo-bar", Output::Primary)
+                    .size((200.logical_px(), 60.logical_px()))
+                    .child(
+                        Container::new()
+                            .key("btn")
+                            .size((100.logical_px(), 40.logical_px()))
+                            .fill(Color::BLUE)
+                            .on_hover(Msg::Hover)
+                            .on_leave(Msg::Leave),
+                    )
+            }));
+            surfaces
+        }
+    }
+
+    let mut rt = HeadlessRuntime::<App>::new(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+    )
+    .unwrap();
+    rt.step().unwrap();
+
+    assert!(rt.pointer_move_surface_point("memo-bar", 20.0, 20.0));
+    rt.step().unwrap();
+    assert_eq!(rt.state().hovers, 1);
+    assert_eq!(rt.state().leaves, 0);
+
+    // Unrelated ticks skip the memo surface cleanly with zero spurious hover/leave transitions.
+    for _ in 0..3 {
+        rt.enqueue(Msg::Tick);
+        rt.step().unwrap();
+    }
+    assert_eq!(rt.state().unrelated_tick, 3);
+    assert_eq!(rt.state().hovers, 1);
+    assert_eq!(rt.state().leaves, 0);
+
+    // Leaving afterward still fires `on_leave` cleanly once.
+    assert!(rt.pointer_leave_surface("memo-bar"));
+    rt.step().unwrap();
+    assert_eq!(rt.state().leaves, 1);
+}

@@ -667,6 +667,30 @@ impl<M: Clone + 'static> CoreEngine<M> {
         (dispatched, Some(cursor))
     }
 
+    /// Re-evaluates pointer hover and resolves [`CursorShape`](crate::input::CursorShape) on
+    /// `key` at stationary `pos` after a layout or retained-transition change.
+    ///
+    /// Intentionally suppresses `on_hover_sound` on passive layout shifts so scrolling and reflow
+    /// do not spam audio triggers; real pointer motion continues to play `on_hover_sound`.
+    pub(crate) fn reconcile_stationary_hover(
+        &mut self,
+        key: RetainedSurfaceKey,
+        pos: Point,
+        mut push_msg: impl FnMut(M),
+    ) -> Option<crate::input::CursorShape> {
+        let surf = self.reconciler.surfaces.get_mut(&key)?;
+        let (hover, cursor) = surf.reconcile_hover_and_cursor_at(pos);
+        if let Some(tr) = hover {
+            if let Some(msg) = tr.on_leave {
+                push_msg(msg);
+            }
+            if let Some(msg) = tr.on_hover {
+                push_msg(msg);
+            }
+        }
+        Some(cursor)
+    }
+
     /// Dispatches a multi-touch contact event to matching `on_touch` handlers, falling back
     /// the unclaimed primary contact to pointer down/move/up so buttons and sliders work on
     /// touchscreens without double-firing.
