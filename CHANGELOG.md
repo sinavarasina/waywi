@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Breaking Changes
+- **Native graph sample-rate default for `AudioCaptureConfig` (`audio`)**:
+  - Marked `AudioCaptureConfig` `#[non_exhaustive]`, changed `AudioCaptureConfig::sample_rate` from `u32` to `Option<u32>` defaulting to `None` (follow native audio graph / device sample rate with zero unnecessary resampling on PipeWire and PulseAudio), added `AudioCaptureConfig::new()` and `AudioCaptureConfig::native_sample_rate()`, and extended explicit `.sample_rate(hz)` clamping to `8_000..=384_000` Hz.
+
+### Fixed
+- **PipeWire, PulseAudio, ALSA, & `rodio` audio graph safety, passive monitors, & dynamic quantums (`audio`)**:
+  - Marked PipeWire sink-monitor capture streams (`DefaultOutputMonitor` / `SinkMonitor`) with `node.passive = true` (and PulseAudio monitor streams with `DONT_INHIBIT_AUTO_SUSPEND` + `media.role = "monitor"`) so hardware sinks can suspend cleanly when idle and switch sample rates dynamically (44.1 / 48 / 88.2 / 96 / 192 / 384 kHz) without being pinned by desktop meters, while resetting `CaptureAnalyzer` to a single `silent: true` frame on `Streaming -> Paused` / suspend so VU meters never freeze.
+  - Removed `StreamFlags::RT_PROCESS` from both `waywi-capture` and `waywi-audio` so PipeWire automatically enables `PW_STREAM_FLAG_ASYNC` and dispatches `.process()` on each stream's dedicated non-RT mainloop thread, eliminating RT heap allocations, `eventfd` channel sends, and mutex priority inversion risks on the real-time audio graph without adding extra threads.
+  - Replaced the fixed 1024-frame `[0.0f32; 2048]` PipeWire playback buffer in `waywi-audio` with a dynamically sized `Vec<f32>` (16 KiB initial, growing lazily once for large quantums) honoring `pw_buffer::requested` across 256–8192+ frame quantums, and updated `CaptureAnalyzer` via PipeWire `.param_changed(ParamType::Format)`, PulseAudio `FIX_RATE` + `get_sample_spec()`, and ALSA `hwp.get_rate()` readback.
+  - Aligned `RodioDriver` (`audio-playback`) with the native playback backends by calling `sink.log_on_drop(false)` and releasing the output `DeviceSink` after 2 seconds of idle silence (`RODIO_IDLE_CLOSE_TIMEOUT`) so `rodio`-only builds never hold hardware sinks awake or pin DAC sample rates.
+
 ## [0.4.1] - 2026-12-14
 
 ### Breaking Changes

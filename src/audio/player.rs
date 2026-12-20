@@ -564,6 +564,11 @@ impl rodio::Source for ArcSliceSource {
     }
 }
 
+/// Idle timeout after which an open `rodio` output sink is released so hardware sinks can suspend
+/// and dynamically switch sample rates when no UI SFX are playing.
+#[cfg(feature = "audio-playback")]
+const RODIO_IDLE_CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[cfg(feature = "audio-playback")]
 struct RodioDriver {
     tx: std::sync::mpsc::Sender<PlayerCommand>,
@@ -573,6 +578,12 @@ struct RodioDriver {
 
 #[cfg(feature = "audio-playback")]
 impl RodioDriver {
+    fn open_sink() -> Option<rodio::MixerDeviceSink> {
+        let mut sink = rodio::DeviceSinkBuilder::open_default_sink().ok()?;
+        sink.log_on_drop(false);
+        Some(sink)
+    }
+
     fn spawn() -> Option<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<PlayerCommand>();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<bool>(1);
@@ -582,28 +593,53 @@ impl RodioDriver {
             .name("waywi-audio-rodio".to_owned())
             .spawn(move || {
                 let _alive_guard = AliveGuard(alive_worker);
-                let Ok(sink) = rodio::DeviceSinkBuilder::open_default_sink() else {
+                let Some(initial_sink) = Self::open_sink() else {
                     let _ = init_tx.send(false);
                     return;
                 };
                 let _ = init_tx.send(true);
                 let channels = std::num::NonZero::new(2).unwrap();
                 let rate = std::num::NonZero::new(MIXER_SAMPLE_RATE).unwrap();
+                let mut sink = Some(initial_sink);
                 let mut active_players: Vec<rodio::Player> = Vec::new();
-                while let Ok(cmd) = rx.recv() {
+                loop {
+                    let cmd = if sink.is_some() {
+                        match rx.recv_timeout(RODIO_IDLE_CLOSE_TIMEOUT) {
+                            Ok(cmd) => cmd,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                active_players.retain(|p| !p.empty());
+                                if active_players.is_empty() {
+                                    sink = None;
+                                }
+                                continue;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    } else {
+                        match rx.recv() {
+                            Ok(cmd) => cmd,
+                            Err(_) => break,
+                        }
+                    };
                     match cmd {
                         PlayerCommand::Play { stereo_48k, volume } => {
                             active_players.retain(|p| !p.empty());
-                            let src = ArcSliceSource::new(channels, rate, stereo_48k);
-                            let player = rodio::Player::connect_new(sink.mixer());
-                            player.set_volume(volume);
-                            player.append(src);
-                            active_players.push(player);
+                            if sink.is_none() {
+                                sink = Self::open_sink();
+                            }
+                            if let Some(ref active_sink) = sink {
+                                let src = ArcSliceSource::new(channels, rate, stereo_48k);
+                                let player = rodio::Player::connect_new(active_sink.mixer());
+                                player.set_volume(volume);
+                                player.append(src);
+                                active_players.push(player);
+                            }
                         }
                         PlayerCommand::StopAll => {
                             for p in active_players.drain(..) {
                                 p.stop();
                             }
+                            sink = None;
                         }
                         PlayerCommand::Shutdown => break,
                     }
@@ -875,6 +911,26 @@ fn mix_next_chunk(mixer: &SharedMixer, stop: &AtomicBool, out: &mut [f32]) -> bo
     g.mix_f32(out)
 }
 
+/// Resolves how many audio frames to render into a dequeued PipeWire playback buffer, honoring
+/// `pw_buffer::requested` while clamping strictly to the physical buffer slice capacity.
+#[cfg(any(feature = "pipewire", test))]
+fn resolve_pipewire_playback_frames(requested: u64, slice_bytes: usize, stride: usize) -> usize {
+    if stride == 0 {
+        return 0;
+    }
+    let max_frames = slice_bytes / stride;
+    if max_frames == 0 {
+        return 0;
+    }
+    if requested > 0 {
+        usize::try_from(requested)
+            .unwrap_or(max_frames)
+            .min(max_frames)
+    } else {
+        max_frames
+    }
+}
+
 #[cfg(feature = "pipewire")]
 fn run_pipewire_playback(
     mixer: SharedMixer,
@@ -930,7 +986,7 @@ fn run_pipewire_playback(
     let m_proc = Arc::clone(&mixer);
     let idle_proc = Arc::clone(&idle_frames);
     let _listener = stream
-        .add_local_listener_with_user_data([0.0f32; 2048])
+        .add_local_listener_with_user_data(vec![0.0_f32; 2048 * 2])
         .state_changed(move |_stream, _fbuf, _old, new_state| match new_state {
             pw::stream::StreamState::Streaming => active_state.set(true),
             pw::stream::StreamState::Paused | pw::stream::StreamState::Unconnected => {
@@ -947,6 +1003,7 @@ fn run_pipewire_playback(
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
+            let requested = buffer.requested();
             let datas = buffer.datas_mut();
             let Some(data) = datas.first_mut() else {
                 return;
@@ -955,8 +1012,14 @@ fn run_pipewire_playback(
             let Some(slice) = data.data() else {
                 return;
             };
-            let frame_count = (slice.len() / stride).min(1024);
+            let frame_count = resolve_pipewire_playback_frames(requested, slice.len(), stride);
+            if frame_count == 0 {
+                return;
+            }
             let float_count = frame_count * 2;
+            if fbuf.len() < float_count {
+                fbuf.resize(float_count, 0.0);
+            }
             let out_slice = &mut fbuf[..float_count];
             let has_audio = if let Ok(mut g) = m_proc.0.lock() {
                 g.mix_f32(out_slice)
@@ -1002,9 +1065,10 @@ fn run_pipewire_playback(
         return;
     };
     let mut params = [pod];
+    // Omit `RT_PROCESS` so PipeWire enables `PW_STREAM_FLAG_ASYNC` and dispatches `.process()` on
+    // this dedicated non-RT mainloop thread, preventing mutex priority inversion on the RT graph.
     let flags = pw::stream::StreamFlags::AUTOCONNECT
         | pw::stream::StreamFlags::MAP_BUFFERS
-        | pw::stream::StreamFlags::RT_PROCESS
         | pw::stream::StreamFlags::INACTIVE;
     if stream
         .connect(Direction::Output, None, flags, &mut params)
@@ -1604,5 +1668,38 @@ mod tests {
             .unwrap();
         assert_eq!(*count, 1);
         assert!(engine.cached_sample_count(snd.id).is_some());
+    }
+
+    #[test]
+    fn pipewire_playback_frames_honor_requested_and_large_quantums() {
+        let stride = std::mem::size_of::<f32>() * 2;
+        let max_buf_bytes = 8192 * stride;
+
+        // Honors exact PipeWire requested frame counts across all common & Hi-Res quantums.
+        for q in [256_u64, 512, 1024, 2048, 4096, 8192] {
+            assert_eq!(
+                resolve_pipewire_playback_frames(q, max_buf_bytes, stride),
+                q as usize
+            );
+        }
+
+        // Clamps strictly to physical buffer capacity when requested exceeds allocated slice.
+        assert_eq!(
+            resolve_pipewire_playback_frames(8192, 4096 * stride, stride),
+            4096
+        );
+
+        // Falls back to full physical frame capacity when requested == 0 (legacy/unspecified).
+        assert_eq!(
+            resolve_pipewire_playback_frames(0, max_buf_bytes, stride),
+            8192
+        );
+
+        // Zero-size guards never underflow or divide by zero.
+        assert_eq!(
+            resolve_pipewire_playback_frames(1024, stride - 1, stride),
+            0
+        );
+        assert_eq!(resolve_pipewire_playback_frames(1024, max_buf_bytes, 0), 0);
     }
 }

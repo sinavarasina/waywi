@@ -198,7 +198,7 @@ impl<Ev, W, M> BroadcastSlot<Ev, W, M> {
 #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
 struct AudioCaptureWorkerEntry {
     target: crate::audio::AudioCaptureTarget,
-    cfg_key: (u32, u16, usize, std::time::Duration, bool, u32),
+    cfg_key: crate::audio::capture::AudioCaptureConfigKey,
     worker: crate::audio::capture::AudioCaptureWorker,
     token: calloop::RegistrationToken,
 }
