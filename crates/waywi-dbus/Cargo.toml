@@ -4,9 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "WayWi D-Bus client, signal/service workers, portals, notifications, tray, MPRIS, network, and GeoClue2 privacy crate"
+description = "D-Bus client, workers, desktop services, interactive agents, and XDG Portals for waywi"
 repository.workspace = true
-documentation.workspace = true
 license.workspace = true
 
 [lints]

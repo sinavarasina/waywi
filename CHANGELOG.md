@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.4.2] - 2026-12-25
+## [0.4.2] - 2026-12-26
 
 ### Breaking Changes
 - **Layered 12-crate Cargo workspace with a thin `waywi` public facade**:

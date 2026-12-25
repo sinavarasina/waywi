@@ -4,9 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "WayWi audio mixer, capture, playback, sound theme, and PipeWire privacy monitor crate"
+description = "Audio mixer, passive capture, sound playback, and PipeWire privacy observer for waywi"
 repository.workspace = true
-documentation.workspace = true
 license.workspace = true
 
 [lints]

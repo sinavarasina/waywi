@@ -12,7 +12,7 @@ cargo add waywi
 
 Minimal application skeleton:
 
-```rust,no_run
+```rust
 use waywi::prelude::*;
 
 struct State {

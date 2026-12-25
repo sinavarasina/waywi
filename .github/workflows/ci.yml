@@ -15,7 +15,7 @@ jobs:
     name: Check, Clippy, Docs & Tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install system dependencies
         run: |
@@ -45,6 +45,9 @@ jobs:
       - name: Clippy (all targets, default features)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Clippy (all targets, no default features)
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+
       - name: Check (no default features)
         run: cargo check --workspace --no-default-features
 
@@ -64,7 +67,7 @@ jobs:
     name: Dependency Hygiene (deny & machete)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: taiki-e/install-action@v2
         with:
@@ -80,7 +83,7 @@ jobs:
     name: Miri (pure-Rust unsafe unit tests)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - uses: dtolnay/rust-toolchain@nightly
         with:

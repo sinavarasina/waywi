@@ -4,9 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "Headless UI elements, layouts, animations, controllers, and SoA retained reconciler for WayWi"
+description = "Headless UI elements, layouts, animations, input controllers, and reconciler for waywi"
 repository.workspace = true
-documentation.workspace = true
 license.workspace = true
 
 [features]

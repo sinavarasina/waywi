@@ -4,9 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "WayWi XDG Base/User dirs, Desktop Entries, Icon Themes, MIME, Trash, Thumbnails, and detached spawning"
+description = "XDG directories, desktop entries, icon themes, MIME, Trash, thumbnails, and spawning for waywi"
 repository.workspace = true
-documentation.workspace = true
 license.workspace = true
 
 [lints]

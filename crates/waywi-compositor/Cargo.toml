@@ -4,9 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "WayWi Hyprland and Sway/i3 IPC clients, zero-polling event stream workers, and unified compositor adapter"
+description = "Hyprland and Sway IPC clients, event streams, and unified compositor adapter for waywi"
 repository.workspace = true
-documentation.workspace = true
 license.workspace = true
 
 [lints]

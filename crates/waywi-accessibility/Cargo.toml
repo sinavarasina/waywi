@@ -4,9 +4,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-description = "WayWi neutral accessibility tree builder and AT-SPI2 / AccessKit adapter"
+description = "Neutral accessibility tree snapshot and AT-SPI2 adapter for waywi"
 repository.workspace = true
-documentation.workspace = true
 license.workspace = true
 
 [lints]

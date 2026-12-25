@@ -6,12 +6,11 @@ rust-version.workspace = true
 authors.workspace = true
 description = "Wayland widget toolkit in Rust"
 repository.workspace = true
-documentation.workspace = true
+documentation = "https://docs.rs/waywi"
 license.workspace = true
 readme = "../../README.md"
 keywords = ["wayland", "widgets", "toolkit", "layer-shell", "desktop"]
 categories = ["gui", "os::linux-apis"]
-exclude = [".github/", "target/"]
 
 [package.metadata.docs.rs]
 features = [

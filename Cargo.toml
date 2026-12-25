@@ -12,7 +12,6 @@ edition = "2024"
 rust-version = "1.89"
 authors = ["Varasina Farmadani <sina@sinanonym.my.id>"]
 repository = "https://github.com/sinavarasina/waywi"
-documentation = "https://docs.rs/waywi"
 license = "MIT"
 
 [workspace.dependencies]
