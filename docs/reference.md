@@ -6,7 +6,7 @@ Public API reference for `waywi`. Core types, builders, and helpers are re-expor
 
 - `waywi::prelude::*`: re-exports core app, surface, geometry, primitive, text, input, timer, system, desktop, and enabled integration symbols.
 - Top-level public modules: `accessibility`, `animation`, `app`, `audio`, `capabilities`, `clipboard` (`clipboard`), `compositor` (`hyprland-ipc` / `sway-ipc`), `control` (`control-ipc`), `dbus` (`dbus`), `desktop`, `display`, `effect`, `error`, `geometry`, `idle` (`idle-notify`), `image`, `input`, `render`, `sprite`, `subscription`, `surface`, `system`, `text`, `timer`, `wayland_ext` (`session-lock` / `screencopy` / `foreign-toplevel` / `ext-workspace` / `gamma-control` / `color-management`).
-- Top-level re-exports: `App`, `Application`, `GpuMemoryPolicy`, `HeadlessRuntime`, `MemoryConfig`, `Capabilities`, `Capability`, `Output`, `OutputId`, `OutputInfo`, `OutputTransform`, `EffectCtx`, `ErrorKind`, `Result`, `WaywiError`, `Surface`, `Surfaces`.
+- Top-level re-exports: `App`, `Application`, `GpuMemoryPolicy`, `HeadlessRuntime`, `MemoryConfig`, `Capabilities`, `CapabilitiesExt`, `Capability`, `Output`, `OutputId`, `OutputInfo`, `OutputTransform`, `EffectCtx`, `Error`, `ErrorDomain`, `ErrorKind`, `Result`, `WaywiError`, `Surface`, `Surfaces`.
 
 ## Application Runtime (`app`)
 
@@ -25,7 +25,7 @@ Public API reference for `waywi`. Core types, builders, and helpers are re-expor
   - `.name(impl Into<String>) -> Self`
   - `.control_socket(impl Into<PathBuf>) -> Self`
   - `.run<A: Application>(self) -> Result<()>`
-  - `.run_on_connection<A: Application>(self, conn: wayland_client::Connection) -> Result<()>`
+  - `.run_on_connection<A: Application>(self, conn: wayland_client::Connection) -> Result<()>` *(requires opt-in `wayland-interop` feature)*
 - `MemoryConfig` / `GpuMemoryPolicy` (`app::memory`):
   - Presets: `balanced()` (default), `low_memory()`, `high_throughput()`.
   - `GpuMemoryPolicy`: `MemoryUsage` (default), `Minimal`, `Performance`.
@@ -51,9 +51,9 @@ Public API reference for `waywi`. Core types, builders, and helpers are re-expor
 
 ## Errors & Capabilities (`error`, `capabilities`)
 
-- `Result<T>`: `std::result::Result<T, WaywiError>`.
+- `Result<T>`: `std::result::Result<T, Error>` (`WaywiError` is a type alias for `Error`, boxed to `<= 16` bytes with `.kind()`, `.domain()`, `.capability()`, `.io_source()`, and full `std::error::Error::source()` chain).
 - `ErrorKind`: `NotAvailable`, `NotSupported`, `TemporarilyUnavailable`, `PermissionDenied`, `OperationFailed`, `InvalidState`, `Timeout`, `Shutdown`.
-- `WaywiError` (`.kind(&self) -> ErrorKind`): `WaylandConnection`, `UnsupportedCapability(Capability)`, `OutputUnavailable`, `SurfaceError`, `RenderError`, `AssetDecode`, `UnsupportedAssetFormat`, `ProviderUnavailable`, `PermissionDenied`, `IpcError`, `DbusError`, `AudioError`, `InvalidGeometry`, `InvalidState`, `Timeout`, `Io(std::io::Error)`, `Shutdown`, `Custom`.
+- `ErrorDomain`: `Wayland`, `Surface`, `Render`, `Asset`, `Provider`, `Ipc`, `Dbus`, `Audio`, `Geometry`, `Io`, `Runtime`, `Custom`.
 - `Capability`: `Wayland`, `LayerShell`, `XdgShell`, `XdgActivation`, `XdgDecoration`, `FractionalScale`, `Viewporter`, `PointerInput`, `KeyboardInput`, `TouchInput`, `PointerGestures`, `TabletInput`, `CursorShape`, `SessionLock`, `Screencopy`, `ToplevelScreencopy`, `ForeignToplevel`, `ForeignToplevelControl`, `ExtWorkspace`, `DragAndDrop`, `IdleInhibit`, `VirtualKeyboard`, `PointerConstraints`, `RelativePointer`, `BackgroundEffect`, `ToplevelIcon`, `GammaControl`, `ColorManagement`, `SoftwareRenderer`, `GpuRenderer`, `Text`, `ImagePng`, `ImageSvg`, `ImageGif`, `ImageWebp`, `ImageJpeg`, `Animation`, `ControlIpc`, `HyprlandIpc`, `SwayIpc`, `PipeWire`, `PulseAudio`, `Alsa`, `Dbus`, `GlobalShortcuts`, `Accessibility`, `AudioPlayback`, `AudioCapture`, `Clipboard`, `IdleNotify`, `TextInput`, `KeyboardLayout`, `InputMethod`.
 - `Capabilities`: `new()`, `from_compile_features()`, `has(cap)`, `set(cap, enabled)`, `require(cap) -> Result<()>`, `iter()`.
 
@@ -64,13 +64,13 @@ Public API reference for `waywi`. Core types, builders, and helpers are re-expor
   - `BufferPx(pub i32)`: `ZERO`, `new`, `get`, `as_u32`, `to_logical(scale)`.
   - `Percent(pub f32)`: `new`, `get`, `fraction`, `of(extent)`.
   - `ScaleFactor`: `ONE`, `from_integer`, `from_120ths`, `from_f32`, `as_120ths`, `as_f32`, `integer_ceil`, `is_integer`.
-  - Extension traits: `LogicalPxExt::logical_px(self)`, `PercentExt::percent(self)`.
+  - Extension traits & shorthands: `px(f32)`, `pct(f32)`, `LogicalPxExt::logical_px(self)`, `PercentExt::percent(self)`.
 - **Shapes & lengths (`geometry::primitives`, `geometry::rect`)**:
   - `Point`: `ZERO`, `new(x, y)`.
   - `LogicalSize`: `ZERO`, `new(width, height)`, `to_buffer_ceil(scale)`.
   - `Length`: `Px(LogicalPx)`, `Percent(Percent)`, `Fill`, `Auto`.
   - `Size`: `new(width, height)`, `fill()`, `auto()`, `From<(W, H)>`, `From<LogicalSize>`.
-  - `Edges`: `ZERO`, `new(top, right, bottom, left)`, `all`, `symmetric`, `top`, `right`, `bottom`, `left`, `top_left`, `top_right`, `bottom_left`, `bottom_right`, `From<LogicalPx>`, `From<(LogicalPx, LogicalPx)>`.
+  - `Edges`: `ZERO`, `new(top, right, bottom, left)`, `all`, `symmetric`, `xy(horizontal, vertical)`, `top`, `right`, `bottom`, `left`, `top_left`, `top_right`, `bottom_left`, `bottom_right`, `From<LogicalPx>`, `From<(LogicalPx, LogicalPx)>`.
   - `Bounds`: `ZERO`, `new`, `from_xywh`, `right`, `bottom`, `center`, `is_empty`, `contains`, `intersect`, `union`, `outset`, `to_buffer_rect`.
   - `BufferRect`: `is_empty`, `right`, `bottom`, `intersect`, `union`.
 - **Placement & transforms (`geometry::placement`, `geometry::transform`)**:
@@ -93,10 +93,11 @@ Public API reference for `waywi`. Core types, builders, and helpers are re-expor
 - `WindowIcon`: `Name(SharedStr)`, `Asset(ImageAsset)`.
 - `ColorSpace`: `Default`, `Srgb`, `DisplayP3`, `Rec2020Pq`, `LinearSrgb`.
 - Popup positioning (`surface::types`): `PopupAnchor` (default `BottomLeft`), `PopupGravity` (default `BottomRight`), `PopupConstraintAdjustment` (`SLIDE_X`, `SLIDE_Y`, `FLIP_X`, `FLIP_Y`, `RESIZE_X`, `RESIZE_Y`), `PopupPositioner` (`new(anchor_rect)`, `anchor`, `gravity`, `offset`, `constraint_adjustment`, `reactive`).
+- Role-typed surfaces (`surface`): `LayerSurface::{panel, floating, overlay}`, `WindowSurface::new`, `PopupSurface::new`, `LockSurface::new` (all implementing `SurfaceProps<M>` and `Into<Surface<M>>`).
 - `Surface<M>` (`surface::builder`):
   - Constructors: `Surface::panel(key, output)`, `Surface::floating(key, output)`, `Surface::overlay(key, output)`, `Surface::window(key)`, `Surface::popup(key, parent_surface)`, `Surface::session_lock(key, output)`, `Surface::memo(key, dep, build)`.
   - Builders: `.layer`, `.anchor`, `.margin`, `.size`, `.exclusive_zone`, `.ignore_exclusive_zone`, `.keyboard_interactivity`, `.input_mode`, `.buffer_retention`, `.output`, `.positioner`, `.popup_grab`, `.visible`, `.background`, `.title`, `.namespace`, `.cursor`, `.decoration`, `.background_blur`, `.background_blur_region`, `.window_icon`, `.window_icon_name`, `.clear_window_icon`, `.color_space`, `.inhibit_idle`, `.pointer_constraint`, `.dnd_mime_types`, `.accessible_role`, `.accessible_label`, `.accessible_description`, `.accessible_hidden`, `.ime`, `.on_ime`, `.child`, `.children`, `.on_close`, `.on_key`, `.on_pointer_move`, `.on_pointer_up`, `.on_relative_pointer`, `.on_dnd`, `.on_touch`, `.on_gesture`, `.on_tablet`, `.map`.
-- `Surfaces<M>` (`surface::collection`): `new()`, `none()`, `push(surface)`, `extend(surfaces)`, `len()`, `is_empty()`, `map(f)`.
+- `Surfaces<M>` (`surface::collection`): `new()`, `none()`, `surface(s)`, `maybe_surface(opt)`, `surface_if(cond, f)`, `when(cond, f)`, `when_some(opt, f)`, `apply(f)`, `push(surface)`, `extend(surfaces)`, `len()`, `is_empty()`, `map(f)`.
 - `OutputId(pub u64)` (`new`, `get`), `Output` (`primary()`, `named(name)`, `id(OutputId)`, `all()`), `OutputInfo`, `OutputTransform`, `resolve_outputs`, `select_primary_output`.
 
 ## Elements, Styling, Canvas, Text, Images & Sprites
@@ -107,7 +108,7 @@ Public API reference for `waywi`. Core types, builders, and helpers are re-expor
   - Focus & interaction: `.focusable`, `.focus_order`, `.on_focus`, `.on_blur`, `.on_key`, `.ime(ImeConfig)`, `.on_click`, `.on_hover`, `.on_leave`, `.on_scroll`, `.on_pointer_down`, `.on_pointer_up`, `.on_pointer_move`, `.on_touch`, `.on_gesture`, `.on_tablet`.
   - Audio feedback: `.on_click_sound(impl Into<SoundPlay>)`, `.on_hover_sound(impl Into<SoundPlay>)`.
   - Accessibility: `.accessible_role`, `.accessible_label`, `.accessible_description`, `.accessible_value`, `.accessible_hidden`.
-- **Unified `Container<M>` (`render::elements::container`)**: `Container::new()`, `Container::stack()` (`stack()`), `Container::row()` (`row()`), `Container::column()` (`column()`), `Container::wrap(Axis)`, `Container::grid(columns)` with `.layout(Layout)`, `.padding`, `.gap`, `.run_gap`, `.column_gap`, `.row_gap`, `.rows`, `.align`, `.justify`, `.align_content`, `.fill`, `.corner_radius`, `.border`, `.border_sides`, `.shadow`, `.clip`, `.focus_scope`, `.transition_fill`, `.transition_corner_radius`, `.transition_border`, `.transition_shadow`, `.child`, `.children`, `.map`.
+- **Unified `Container<M>` & `IntoElement<M>` (`render::elements`)**: `Container::new()` (`container()`), `Container::stack()` (`stack()`), `Container::row()` (`row()`), `Container::column()` (`column()`), `Container::wrap(Axis)` (`wrap(Axis)`), `Container::grid(columns)` (`grid(columns)`) with `.layout(Layout)`, `.padding`, `.gap`, `.run_gap`, `.column_gap`, `.row_gap`, `.rows`, `.align`, `.justify`, `.align_content`, `.fill`, `.corner_radius`, `.border`, `.border_sides`, `.shadow`, `.clip`, `.focus_scope`, `.transition_fill`, `.transition_corner_radius`, `.transition_border`, `.transition_shadow`, `.child`, `.maybe_child`, `.child_if`, `.children`, `.children_iter`, `.when`, `.when_some`, `.apply`, `.map`. Custom view components implement `IntoElement<M>`.
 - **Layout & style (`geometry::layout`, `render::style`)**: `Axis`, `Align`, `Justify`, `Track` (`Px`, `Percent`, `Fraction`, `Auto`), `GridLayout`, `Layout` (`Stack`, `Flex`, `Grid`), `Color`, `Oklab`, `NormalizedPoint`, `GradientStop`, `LinearGradient`, `RadialGradient`, `Fill`, `BoxShadow`, `BoxShadows`, `CornerRadius`, `Border`, `BorderSides`, `BoxStyle`, `LineCap`, `LineJoin`, `Dash`, `StrokeStyle`.
 - **Canvas (`render::canvas`)**: `PathOp`, `PathBuilder` (`move_to`, `line_to`, `quad_to`, `cubic_to`, `arc`, `close`), `Painter<'a>` (`save`, `restore`, `clip_rect`, `clip_path`, `clear`, `fill_rect`, `fill_rounded_rect`, `stroke_rect`, `stroke_rect_with`, `stroke_rounded_rect`, `stroke_rounded_rect_with`, `fill_circle`, `stroke_circle`, `stroke_circle_with`, `arc`, `stroke_line`, `stroke_line_with`, `fill_path`, `stroke_path`, `stroke_path_with`), `Canvas<M>`.
 - **Text (`text`)**: `FontWeight`, `FontStyle`, `Font`, `TextAlign`, `TextBoundsMode`, `TextOverflow`, `TextSpan` (`.color`, `.font`, `.underline`, `.strikethrough`), `Text<M>` (`new`, `rich`, `span`, `font_size`, `line_height`, `color`, `font`, `align`, `bounds_mode`, `overflow`, `ellipsis`, `max_lines`, `underline`, `strikethrough`, `letter_spacing`, `map`), `TextCursorMetrics`, `TextSelectionMetrics`, `TextLayoutOptions` (`.letter_spacing`, `.scale`), `SharedStr`.
@@ -123,13 +124,13 @@ Public API reference for `waywi`. Core types, builders, and helpers are re-expor
 - Wayland IME (`input::ime`): `MAX_SURROUNDING_BYTES`, `ImeContentHint`, `ImeContentPurpose`, `ImeSurroundingText`, `ImeConfig`, `ImePreedit`, `ImeEvent`.
 - Headless input & scroll controllers (`input::text_input`, `input::scroll`): `TextInputOutcome`, `TextInputState`, `ScrollState`.
 - `KeyboardLayout::subscribe(map)` and `KeyboardLayoutInfo`.
-- `AccessibleRole` (`input::a11y`, re-exported in `accessibility`, `input`, and `prelude`), plus AccessKit types when `accessibility` is enabled.
+- `AccessibleRole` (`input::a11y`, re-exported in `accessibility`, `input`, and `prelude`), neutral accessibility types (`AccessibleNodeId`, `AccessibleNode`, `AccessibleTreeSnapshot`, `AccessibleAction`, `AccessibleActionRequest`, `ROOT_NODE_ID`) when `accessibility` is enabled, and opt-in raw `accesskit` re-exports under `waywi::accessibility::raw` when `accessibility-raw` is enabled.
 - `Clipboard` (`clipboard`): `Clipboard::subscribe`, `Clipboard::subscribe_selection`, `Clipboard::subscribe_with`, `ClipboardWatchOptions`, `ClipboardSensitivePolicy` (`MetadataOnly`, `Ignore`, `ReadPayload`), `ClipboardPrivacyHint` (`PasswordManager`, `Concealed`, `ExcludeFromHistory`), `ClipboardSelection`, `ClipboardSnapshot` (`sensitive`, `privacy_hint`, `is_sensitive`), `ClipboardEvent`, `MIME_KDE_PASSWORD_MANAGER_HINT`, `MIME_CONCEALED_TYPE`, `MIME_TRANSIENT_TYPE`, `MIME_AUTO_GENERATED_TYPE`, `MIME_EXCLUDE_FROM_MONITOR`, `MIME_CAN_INCLUDE_IN_HISTORY`, `classify_clipboard_privacy`, `is_sensitive_clipboard_offer`, `is_metadata_mime`, `with_secret_privacy_hints`, `select_preferred_mime`.
 - `Idle` (`idle-notify`): `Idle::notify`, `Idle::input_notify`, `IdleEvent`.
 
 ## Subscriptions, Animation & Timers (`subscription`, `animation`, `timer`, `wayland_ext`)
 
-- `SubscriptionKey`, `IntoSubscriptionKey`, `Subscription<M>` (`none`, `batch`, `map`), `Subscriptions<M>` (`new`, `none`, `push`, `extend`, `len`, `is_empty`, `map`), `Timer` (`once`, `every`).
+- `SubscriptionKey`, `IntoSubscriptionKey`, `Subscription<M>` (`none`, `batch`, `map`), `Subscriptions<M>` (`new`, `none`, `with`, `maybe`, `when`, `when_some`, `apply`, `push`, `extend`, `len`, `is_empty`, `map`), `Timer` (`once`, `every`).
 - Animation (`animation`): `Easing`, `Lerp`, `MotionPreference`, `SpringConfig`, `Spring`, `Tween<T>`, `Animated<T>`, `TransitionSpec`, `Animation::frames(key, map)`.
 - Wayland extensions (`wayland_ext`, each gated by its feature): `SessionLock::subscribe` / `SessionLockEvent` (`session-lock`), `ScreencopyTarget` (`Output`, `Region`, and when `foreign-toplevel` is enabled: `Toplevel`, `ToplevelIdentifier`) / `ScreencopyFrame` (`screencopy`), `ForeignToplevel::subscribe` / `ForeignToplevelId` / `ForeignToplevelState` / `ForeignToplevelInfo` / `ForeignToplevelSnapshot` (`foreign-toplevel`), `ExtWorkspace::subscribe` / `ExtWorkspaceId` / `ExtWorkspaceGroupId` / `ExtWorkspaceState` / `ExtWorkspaceCapabilities` / `ExtWorkspaceInfo` / `ExtWorkspaceGroupInfo` / `ExtWorkspaceSnapshot` (`ext-workspace`), `GammaRamp` (`identity`, `from_temperature`, `from_rgb_scales`, `resample`) / `kelvin_to_rgb_multipliers` (`gamma-control`), `OutputColorInfo` (`color-management`), `InputMethod::subscribe` / `InputMethodTextChangeCause` / `InputMethodState` / `InputMethodEvent` / `InputMethodUpdate` (`input-method`).
 - Live capability notifications: `Capabilities::subscribe(map)` (emits initial snapshot and live updates on `wl_seat` keyboard/pointer/touch hotplug or Wayland protocol changes; zero threads/polling).

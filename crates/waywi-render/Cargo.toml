@@ -1,0 +1,40 @@
+[package]
+name = "waywi-render"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Software/GPU rendering backends, text shaping/rasterization, and image asset decoding for WayWi"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[features]
+default = ["renderer-software", "text", "image-png"]
+renderer-software = ["dep:tiny-skia"]
+renderer-gpu = ["dep:femtovg", "dep:wgpu"]
+text = ["dep:cosmic-text", "dep:fontdb"]
+image-png = ["dep:png"]
+image-jpeg = ["dep:zune-jpeg"]
+image-svg = ["dep:resvg"]
+image-gif = ["dep:gif"]
+image-webp = ["dep:image-webp"]
+
+[dependencies]
+waywi-core.workspace = true
+waywi-ui = { workspace = true, default-features = false }
+tracing.workspace = true
+
+tiny-skia = { workspace = true, optional = true }
+femtovg = { workspace = true, optional = true }
+wgpu = { workspace = true, optional = true }
+cosmic-text = { workspace = true, optional = true }
+fontdb = { workspace = true, optional = true }
+png = { workspace = true, optional = true }
+zune-jpeg = { workspace = true, optional = true }
+resvg = { workspace = true, optional = true }
+gif = { workspace = true, optional = true }
+image-webp = { workspace = true, optional = true }
+
+[lints]
+workspace = true

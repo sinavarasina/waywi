@@ -1,0 +1,33 @@
+[package]
+name = "waywi-audio"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "WayWi audio mixer, capture, playback, sound theme, and PipeWire privacy monitor crate"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+pipewire = ["dep:pipewire", "dep:calloop"]
+pulseaudio = ["dep:libpulse-binding", "dep:calloop"]
+alsa = ["dep:alsa", "dep:rustix", "dep:calloop"]
+audio-playback = ["dep:rodio"]
+
+[dependencies]
+waywi-core.workspace = true
+tracing.workspace = true
+calloop = { workspace = true, optional = true }
+pipewire = { workspace = true, optional = true }
+libpulse-binding = { workspace = true, optional = true }
+alsa = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true }
+rodio = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true

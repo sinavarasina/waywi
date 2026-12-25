@@ -1,0 +1,29 @@
+[package]
+name = "waywi-compositor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "WayWi Hyprland and Sway/i3 IPC clients, zero-polling event stream workers, and unified compositor adapter"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+hyprland-ipc = ["dep:waywi-core", "dep:tracing", "dep:calloop", "dep:rustix", "dep:serde", "dep:serde_json"]
+sway-ipc = ["dep:waywi-core", "dep:tracing", "dep:calloop", "dep:rustix", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+tracing = { workspace = true, optional = true }
+waywi-core = { workspace = true, optional = true }
+calloop = { workspace = true, optional = true }
+rustix = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true

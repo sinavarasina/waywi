@@ -1,0 +1,80 @@
+[package]
+name = "waywi-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "WayWi MVU runtime, calloop event loop, headless harness, subscription coordinator, and effect executor"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+renderer-software = ["waywi-render/renderer-software"]
+renderer-gpu = [
+    "waywi-render/renderer-gpu",
+    "waywi-wayland/wayland-system",
+]
+text = ["waywi-render/text"]
+image-png = ["waywi-render/image-png"]
+image-jpeg = ["waywi-render/image-jpeg"]
+image-svg = ["waywi-render/image-svg"]
+image-gif = ["waywi-render/image-gif"]
+image-webp = ["waywi-render/image-webp"]
+animation = ["waywi-ui/animation"]
+wayland-interop = []
+fractional-scale = ["waywi-wayland/fractional-scale"]
+clipboard = ["waywi-wayland/clipboard"]
+idle-notify = ["waywi-wayland/idle-notify"]
+ime = ["waywi-wayland/ime"]
+pointer-gestures = ["waywi-wayland/pointer-gestures"]
+tablet = ["waywi-wayland/tablet"]
+cursor-shape = ["waywi-wayland/cursor-shape"]
+session-lock = ["waywi-wayland/session-lock"]
+screencopy = ["waywi-wayland/screencopy"]
+foreign-toplevel = ["waywi-wayland/foreign-toplevel"]
+ext-workspace = ["waywi-wayland/ext-workspace"]
+idle-inhibit = ["waywi-wayland/idle-inhibit"]
+virtual-keyboard = ["waywi-wayland/virtual-keyboard"]
+input-method = ["waywi-wayland/input-method"]
+pointer-constraints = ["waywi-wayland/pointer-constraints"]
+background-effect = ["waywi-wayland/background-effect"]
+toplevel-icon = ["waywi-wayland/toplevel-icon"]
+gamma-control = ["waywi-wayland/gamma-control"]
+color-management = ["waywi-wayland/color-management"]
+control-ipc = ["dep:waywi-control", "calloop/signals"]
+hyprland-ipc = ["dep:waywi-compositor", "waywi-compositor/hyprland-ipc"]
+sway-ipc = ["dep:waywi-compositor", "waywi-compositor/sway-ipc"]
+dbus = ["dep:waywi-dbus"]
+global-shortcuts = ["dbus", "waywi-dbus/global-shortcuts"]
+accessibility = ["dep:waywi-accessibility"]
+accessibility-raw = ["accessibility", "waywi-accessibility/accessibility-raw"]
+pipewire = ["dep:waywi-audio", "waywi-audio/pipewire"]
+pulseaudio = ["dep:waywi-audio", "waywi-audio/pulseaudio"]
+alsa = ["dep:waywi-audio", "waywi-audio/alsa"]
+audio-playback = ["dep:waywi-audio", "waywi-audio/audio-playback"]
+
+[dependencies]
+waywi-core.workspace = true
+waywi-ui = { workspace = true, default-features = false }
+waywi-render = { workspace = true, default-features = false }
+waywi-wayland = { workspace = true, default-features = false }
+waywi-desktop.workspace = true
+waywi-system.workspace = true
+calloop.workspace = true
+calloop-wayland-source.workspace = true
+wayland-client.workspace = true
+
+waywi-audio = { workspace = true, default-features = false, optional = true }
+
+waywi-control = { workspace = true, optional = true }
+waywi-compositor = { workspace = true, default-features = false, optional = true }
+waywi-dbus = { workspace = true, default-features = false, optional = true }
+waywi-accessibility = { workspace = true, optional = true }
+
+[dev-dependencies]
+proptest.workspace = true

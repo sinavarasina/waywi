@@ -12,6 +12,7 @@ env:
 
 jobs:
   check:
+    name: Check, Clippy, Docs & Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -36,47 +37,50 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
 
-      - name: Clippy (all features)
-        run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Clippy (all targets, all features)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Clippy (default features)
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (all targets, default features)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Clippy (no default features)
-        run: cargo clippy --no-default-features --lib -- -D warnings
+      - name: Check (no default features)
+        run: cargo check --workspace --no-default-features
 
       - name: Documentation
-        run: cargo doc --no-deps --all-features
+        run: cargo doc --workspace --no-deps --all-features
 
       - name: Tests (all features)
-        run: cargo test --all-features
+        run: cargo test --workspace --all-features
 
       - name: Tests (default features)
-        run: cargo test
+        run: cargo test --workspace
 
       - name: Tests (no default features)
-        run: cargo test --no-default-features --lib
+        run: cargo test --workspace --no-default-features --lib
 
-  miri:
-    name: Miri (unsafe-core unit tests)
+  hygiene:
+    name: Dependency Hygiene (deny & machete)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            pkg-config \
-            libwayland-dev \
-            libxkbcommon-dev \
-            libfontconfig1-dev \
-            libpipewire-0.3-dev \
-            libpulse-dev \
-            libasound2-dev \
-            libclang-dev
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny,cargo-machete
+
+      - name: Check licenses, advisories & bans
+        run: cargo deny check
+
+      - name: Check unused dependencies
+        run: cargo machete
+
+  miri:
+    name: Miri (pure-Rust unsafe unit tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@nightly
         with:
@@ -84,9 +88,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Targets the modules owning waywi's hand-written unsafe code: the frame
-      # arena (pool/FrameVec/shared_fn), the TLS-backed MemoStore, and SharedStr.
-      - name: Miri (arena + memo + shared_str)
-        run: >
-          cargo +nightly miri test --no-default-features --lib --
-          arena:: render::memo:: text::shared_str::
+      - name: Miri (waywi-core + waywi-ui)
+        run: |
+          cargo +nightly miri test -p waywi-core --lib
+          cargo +nightly miri test -p waywi-ui --lib --all-features

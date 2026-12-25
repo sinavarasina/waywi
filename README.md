@@ -48,10 +48,9 @@ impl Application for CounterApp {
     }
 
     fn view(state: &Self::State) -> Surfaces<Self::Message> {
-        let mut surfaces = Surfaces::new();
-        surfaces.push(
-            Surface::floating("counter", Output::Primary)
-                .size((240.logical_px(), 96.logical_px()))
+        Surfaces::new().surface(
+            LayerSurface::floating("counter", Output::Primary)
+                .size((px(240.0), px(96.0)))
                 .keyboard_interactivity(KeyboardInteractivity::OnDemand)
                 .on_key(|ev| (ev.key == Key::Escape).then_some(Msg::Quit))
                 .child(
@@ -60,12 +59,11 @@ impl Application for CounterApp {
                         .align(Align::Center)
                         .justify(Justify::Center)
                         .fill(Color::rgba(30, 34, 42, 235))
-                        .corner_radius(12.logical_px())
+                        .corner_radius(px(12.0))
                         .on_click(Msg::Inc)
-                        .child(Text::new(format!("Clicks: {}", state.count))),
+                        .child(text(format!("Clicks: {}", state.count))),
                 ),
-        );
-        surfaces
+        )
     }
 }
 

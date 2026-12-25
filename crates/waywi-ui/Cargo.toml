@@ -1,0 +1,24 @@
+[package]
+name = "waywi-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Headless UI elements, layouts, animations, controllers, and SoA retained reconciler for WayWi"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[features]
+default = ["animation"]
+animation = []
+
+[dependencies]
+waywi-core.workspace = true
+bitflags.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

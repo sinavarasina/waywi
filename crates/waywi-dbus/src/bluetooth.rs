@@ -1,0 +1,778 @@
+//! BlueZ Bluetooth adapter, device, battery, connection, and pairing agent management (`org.bluez`).
+
+mod agent;
+
+use std::collections::HashMap;
+
+use zbus::zvariant::{OwnedObjectPath, Value};
+
+use waywi_core::error::{Result, WaywiError};
+
+use super::client::{
+    DBUS_INTERACTIVE_TIMEOUT, DBUS_SLOW_TIMEOUT, DbusActionLane, DbusClient, DbusSharedBus,
+    LaneActionSpec, validate_object_path,
+};
+use super::types::DbusBus;
+use super::worker::ServiceWatchWorker;
+use super::zvariant_helpers::{
+    ManagedObjects, dict_bool, dict_i16, dict_str, dict_str_vec, dict_u8, dict_u32,
+    get_managed_objects, unwrap_value,
+};
+
+pub use agent::BluetoothAgentWorker;
+pub(crate) use agent::PendingAgentMap;
+
+pub(super) const BLUEZ_DEST: &str = "org.bluez";
+const BLUEZ_ROOT_PATH: &str = "/";
+pub(super) const BLUEZ_BUS_PATH: &str = "/org/bluez";
+const BLUEZ_ADAPTER_IFACE: &str = "org.bluez.Adapter1";
+const BLUEZ_DEVICE_IFACE: &str = "org.bluez.Device1";
+const BLUEZ_BATTERY_IFACE: &str = "org.bluez.Battery1";
+pub(super) const BLUEZ_AGENT_MGR_IFACE: &str = "org.bluez.AgentManager1";
+pub(super) const BLUEZ_AGENT_OBJECT_PATH: &str = "/org/waywi/BluetoothAgent";
+
+/// Bluetooth controller state (`org.bluez.Adapter1`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BluetoothAdapter {
+    pub object_path: String,
+    pub address: String,
+    pub name: String,
+    pub alias: String,
+    pub powered: bool,
+    pub discoverable: bool,
+    pub discoverable_timeout_secs: u32,
+    pub pairable: bool,
+    pub pairable_timeout_secs: u32,
+    pub discovering: bool,
+}
+
+/// Discovered or paired Bluetooth device (`org.bluez.Device1` + optional `org.bluez.Battery1`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BluetoothDevice {
+    pub object_path: String,
+    pub adapter_path: String,
+    pub address: String,
+    pub address_type: String,
+    pub name: String,
+    pub alias: String,
+    pub icon: Option<String>,
+    pub class: Option<u32>,
+    pub appearance: Option<u16>,
+    pub paired: bool,
+    pub bonded: bool,
+    pub trusted: bool,
+    pub connected: bool,
+    pub blocked: bool,
+    pub legacy_pairing: bool,
+    pub services_resolved: bool,
+    pub rssi: Option<i16>,
+    pub tx_power: Option<i16>,
+    pub battery_percentage: Option<u8>,
+    pub uuids: Vec<String>,
+}
+
+/// Aggregate snapshot of BlueZ adapters and devices.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BluetoothSnapshot {
+    pub adapters: Vec<BluetoothAdapter>,
+    pub devices: Vec<BluetoothDevice>,
+}
+
+/// Transport filter for Bluetooth discovery (`org.bluez.Adapter1.SetDiscoveryFilter`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BluetoothTransportFilter {
+    #[default]
+    Auto,
+    BrEdr,
+    Le,
+}
+
+impl BluetoothTransportFilter {
+    /// Returns the BlueZ `Transport` filter string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::BrEdr => "bredr",
+            Self::Le => "le",
+        }
+    }
+}
+
+/// Pairing and authorization prompts received by `Dbus::bluetooth_agent` (`org.bluez.Agent1`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BluetoothAgentRequest {
+    /// BlueZ requests an alphanumeric PIN code (`1..=16` chars) for legacy pairing.
+    RequestPinCode {
+        request_id: u64,
+        device_path: String,
+    },
+    /// BlueZ asks the UI to display a PIN code (`entered` = number of keys typed on remote).
+    DisplayPinCode {
+        device_path: String,
+        pincode: String,
+    },
+    /// BlueZ requests a 6-digit numeric passkey (`0..=999_999`).
+    RequestPasskey {
+        request_id: u64,
+        device_path: String,
+    },
+    /// BlueZ asks the UI to display a 6-digit passkey and number of typed digits.
+    DisplayPasskey {
+        device_path: String,
+        passkey: u32,
+        entered: u16,
+    },
+    /// Numeric comparison prompt: user must confirm whether `passkey` matches the remote display.
+    RequestConfirmation {
+        request_id: u64,
+        device_path: String,
+        passkey: u32,
+    },
+    /// Incoming connection/pairing authorization request without a passkey.
+    RequestAuthorization {
+        request_id: u64,
+        device_path: String,
+    },
+    /// Incoming Bluetooth service profile (`uuid`) authorization request from `device_path`.
+    AuthorizeService {
+        request_id: u64,
+        device_path: String,
+        uuid: String,
+    },
+}
+
+/// Events emitted by `Dbus::bluetooth_agent` when acting as the BlueZ pairing agent.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BluetoothAgentEvent {
+    /// Agent successfully registered with `org.bluez.AgentManager1` (`is_default_agent` is `true`
+    /// when `RequestDefaultAgent` also succeeded).
+    Registered { is_default_agent: bool },
+    /// Interactive pairing or connection authorization request from BlueZ.
+    Request(BluetoothAgentRequest),
+    /// The in-flight agent request was cancelled by BlueZ (`org.bluez.Agent1.Cancel`).
+    Cancelled,
+    /// BlueZ unregistered and released this agent (`org.bluez.Agent1.Release`).
+    Released,
+    /// Agent registration or D-Bus transport error.
+    Error(String),
+}
+
+/// Response payload sent back to BlueZ via [`BluetoothClient::reply_agent`] for a pending
+/// [`BluetoothAgentRequest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BluetoothAgentReply {
+    Accept,
+    PinCode(String),
+    Passkey(u32),
+    Reject,
+    Cancel,
+}
+
+/// Zero-cost domain handle for BlueZ Bluetooth adapter, device, and pairing agent operations.
+#[derive(Debug, Clone, Copy)]
+pub struct BluetoothClient<'a>(pub(super) &'a DbusClient);
+
+impl BluetoothClient<'_> {
+    /// Returns the latest cached [`BluetoothSnapshot`] from an active `Dbus::bluetooth`
+    /// subscription without issuing any D-Bus calls (0 ms).
+    #[must_use]
+    pub fn cached_snapshot(&self) -> Option<BluetoothSnapshot> {
+        self.0.cache.bluetooth.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Queries `org.bluez` synchronously on the system bus for the current [`BluetoothSnapshot`].
+    pub fn snapshot_blocking(&self) -> Result<BluetoothSnapshot> {
+        let conn = self.0.async_connection(DbusBus::System)?;
+        self.0.block_on_fast("BlueZ.Snapshot", async move {
+            let objs = get_managed_objects(&conn, BLUEZ_DEST, BLUEZ_ROOT_PATH).await?;
+            Ok(parse_bluez_objects(&objs))
+        })
+    }
+
+    /// Powers a Bluetooth adapter (`org.bluez.Adapter1.Powered`) on or off.
+    pub fn set_powered(&self, adapter_path: &str, powered: bool) -> Result<()> {
+        self.0.set_property_zvariant(
+            DbusBus::System,
+            BLUEZ_DEST,
+            adapter_path,
+            BLUEZ_ADAPTER_IFACE,
+            "Powered",
+            Value::from(powered),
+        )
+    }
+
+    /// Sets whether a Bluetooth adapter is visible to nearby devices (`org.bluez.Adapter1.Discoverable`).
+    pub fn set_discoverable(&self, adapter_path: &str, discoverable: bool) -> Result<()> {
+        self.0.set_property_zvariant(
+            DbusBus::System,
+            BLUEZ_DEST,
+            adapter_path,
+            BLUEZ_ADAPTER_IFACE,
+            "Discoverable",
+            Value::from(discoverable),
+        )
+    }
+
+    /// Sets whether a Bluetooth adapter accepts pairing requests (`org.bluez.Adapter1.Pairable`).
+    pub fn set_pairable(&self, adapter_path: &str, pairable: bool) -> Result<()> {
+        self.0.set_property_zvariant(
+            DbusBus::System,
+            BLUEZ_DEST,
+            adapter_path,
+            BLUEZ_ADAPTER_IFACE,
+            "Pairable",
+            Value::from(pairable),
+        )
+    }
+
+    /// Starts Bluetooth device discovery on `adapter_path` on the serialized Bluetooth adapter lane,
+    /// optionally applying a transport filter (`SetDiscoveryFilter`) beforehand.
+    pub fn start_discovery(
+        &self,
+        adapter_path: &str,
+        filter: Option<BluetoothTransportFilter>,
+    ) -> Result<()> {
+        let adapter = validate_object_path(adapter_path, "adapter path")?;
+        let target = adapter.clone();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::BluetoothAdapter,
+                DbusBus::System,
+                "Adapter1.StartDiscovery",
+                target,
+            ),
+            move |conn| async move {
+                if let Some(transport) = filter {
+                    let mut dict: HashMap<&str, Value<'_>> = HashMap::new();
+                    dict.insert("Transport", Value::from(transport.as_str()));
+                    conn.call_method(
+                        Some(BLUEZ_DEST),
+                        adapter.as_str(),
+                        Some(BLUEZ_ADAPTER_IFACE),
+                        "SetDiscoveryFilter",
+                        &(dict,),
+                    )
+                    .await
+                    .map_err(|e| {
+                        WaywiError::dbus(format!("Adapter1.SetDiscoveryFilter failed: {e}"))
+                    })?;
+                }
+                conn.call_method(
+                    Some(BLUEZ_DEST),
+                    adapter.as_str(),
+                    Some(BLUEZ_ADAPTER_IFACE),
+                    "StartDiscovery",
+                    &(),
+                )
+                .await
+                .map_err(|e| WaywiError::dbus(format!("Adapter1.StartDiscovery failed: {e}")))?;
+                Ok(())
+            },
+        )
+    }
+
+    /// Stops Bluetooth device discovery on `adapter_path` on the serialized Bluetooth adapter lane.
+    pub fn stop_discovery(&self, adapter_path: &str) -> Result<()> {
+        self.0.call_lane_method_unit(
+            DbusActionLane::BluetoothAdapter,
+            DbusBus::System,
+            BLUEZ_DEST,
+            adapter_path,
+            BLUEZ_ADAPTER_IFACE,
+            "StopDiscovery",
+        )
+    }
+
+    /// Connects a known Bluetooth device (`org.bluez.Device1.Connect`) on the Bluetooth device lane
+    /// with deduplication and a 25-second paging timeout so the UI thread never freezes.
+    pub fn connect(&self, device_path: &str) -> Result<()> {
+        let dev = validate_object_path(device_path, "Bluetooth device path")?;
+        let target = dev.clone();
+        let dedup = format!("bt:connect:{dev}");
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::BluetoothDevice,
+                DbusBus::System,
+                "Device1.Connect",
+                target,
+            )
+            .with_dedup(dedup)
+            .with_timeout(DBUS_SLOW_TIMEOUT),
+            move |conn| async move {
+                conn.call_method(
+                    Some(BLUEZ_DEST),
+                    dev.as_str(),
+                    Some(BLUEZ_DEVICE_IFACE),
+                    "Connect",
+                    &(),
+                )
+                .await
+                .map_err(|e| WaywiError::dbus(format!("Device1.Connect failed: {e}")))?;
+                Ok(())
+            },
+        )
+    }
+
+    /// Disconnects a connected Bluetooth device (`org.bluez.Device1.Disconnect`) on the Bluetooth
+    /// device lane.
+    pub fn disconnect(&self, device_path: &str) -> Result<()> {
+        self.0.call_lane_method_unit(
+            DbusActionLane::BluetoothDevice,
+            DbusBus::System,
+            BLUEZ_DEST,
+            device_path,
+            BLUEZ_DEVICE_IFACE,
+            "Disconnect",
+        )
+    }
+
+    /// Pairs a discovered Bluetooth device (`org.bluez.Device1.Pair`) on the Bluetooth device lane
+    /// with deduplication and a 120-second interactive timeout so neither the UI thread nor
+    /// `org.bluez.Agent1` passkey/PIN prompts are cut short.
+    pub fn pair(&self, device_path: &str) -> Result<()> {
+        let dev = validate_object_path(device_path, "Bluetooth device path")?;
+        let target = dev.clone();
+        let dedup = format!("bt:pair:{dev}");
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::BluetoothDevice,
+                DbusBus::System,
+                "Device1.Pair",
+                target,
+            )
+            .with_dedup(dedup)
+            .with_timeout(DBUS_INTERACTIVE_TIMEOUT),
+            move |conn| async move {
+                conn.call_method(
+                    Some(BLUEZ_DEST),
+                    dev.as_str(),
+                    Some(BLUEZ_DEVICE_IFACE),
+                    "Pair",
+                    &(),
+                )
+                .await
+                .map_err(|e| WaywiError::dbus(format!("Device1.Pair failed: {e}")))?;
+                Ok(())
+            },
+        )
+    }
+
+    /// Cancels an in-progress pairing exchange with `device_path` (`org.bluez.Device1.CancelPairing`).
+    pub fn cancel_pairing(&self, device_path: &str) -> Result<()> {
+        self.0.call_lane_method_unit(
+            DbusActionLane::BluetoothAdapter,
+            DbusBus::System,
+            BLUEZ_DEST,
+            device_path,
+            BLUEZ_DEVICE_IFACE,
+            "CancelPairing",
+        )
+    }
+
+    /// Sets the `Trusted` flag on a Bluetooth device (`org.bluez.Device1.Trusted`).
+    pub fn trust(&self, device_path: &str, trusted: bool) -> Result<()> {
+        self.0.set_property_zvariant(
+            DbusBus::System,
+            BLUEZ_DEST,
+            device_path,
+            BLUEZ_DEVICE_IFACE,
+            "Trusted",
+            Value::from(trusted),
+        )
+    }
+
+    /// Unpairs/removes a Bluetooth device from its adapter (`org.bluez.Adapter1.RemoveDevice`)
+    /// on the Bluetooth adapter lane.
+    pub fn remove(&self, adapter_path: &str, device_path: &str) -> Result<()> {
+        let adapter = validate_object_path(adapter_path, "adapter path")?;
+        let obj = OwnedObjectPath::try_from(device_path.to_owned())
+            .map_err(|e| WaywiError::dbus(e.to_string()))?;
+        let target = device_path.to_owned();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::BluetoothAdapter,
+                DbusBus::System,
+                "Adapter1.RemoveDevice",
+                target,
+            ),
+            move |conn| async move {
+                conn.call_method(
+                    Some(BLUEZ_DEST),
+                    adapter.as_str(),
+                    Some(BLUEZ_ADAPTER_IFACE),
+                    "RemoveDevice",
+                    &(obj,),
+                )
+                .await
+                .map_err(|e| WaywiError::dbus(format!("Adapter1.RemoveDevice failed: {e}")))?;
+                Ok(())
+            },
+        )
+    }
+
+    /// Sends a typed [`BluetoothAgentReply`] for a pending [`BluetoothAgentRequest`] identified by
+    /// `request_id`.
+    pub fn reply_agent(&self, request_id: u64, reply: BluetoothAgentReply) -> Result<()> {
+        let slot = self
+            .0
+            .bluetooth_agent_pending
+            .lock()
+            .map_err(|_| WaywiError::dbus("bluetooth agent pending lock poisoned"))?
+            .remove(&request_id)
+            .ok_or_else(|| {
+                WaywiError::dbus(format!(
+                    "no pending Bluetooth agent request with id {request_id}"
+                ))
+            })?;
+        slot.resolve(reply);
+        Ok(())
+    }
+
+    /// Connects a specific Bluetooth profile UUID (`org.bluez.Device1.ConnectProfile`, e.g. A2DP
+    /// `"0000110b-0000-1000-8000-00805f9b34fb"`).
+    pub fn connect_profile(&self, device_path: &str, uuid: &str) -> Result<()> {
+        let path = validate_object_path(device_path, "Bluetooth device path")?;
+        if uuid.trim().is_empty() {
+            return Err(WaywiError::dbus("Bluetooth profile UUID cannot be empty"));
+        }
+        let target = path.clone();
+        let uuid_owned = uuid.to_owned();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::BluetoothDevice,
+                DbusBus::System,
+                "Device1.ConnectProfile",
+                target,
+            )
+            .with_dedup(format!("bt:connect_profile:{path}:{uuid_owned}"))
+            .with_timeout(DBUS_SLOW_TIMEOUT),
+            move |conn| async move {
+                conn.call_method(
+                    Some(BLUEZ_DEST),
+                    path.as_str(),
+                    Some(BLUEZ_DEVICE_IFACE),
+                    "ConnectProfile",
+                    &(uuid_owned.as_str(),),
+                )
+                .await
+                .map_err(|e| WaywiError::dbus(format!("Device1.ConnectProfile failed: {e}")))?;
+                Ok(())
+            },
+        )
+    }
+
+    /// Disconnects a specific Bluetooth profile UUID (`org.bluez.Device1.DisconnectProfile`).
+    pub fn disconnect_profile(&self, device_path: &str, uuid: &str) -> Result<()> {
+        let path = validate_object_path(device_path, "Bluetooth device path")?;
+        if uuid.trim().is_empty() {
+            return Err(WaywiError::dbus("Bluetooth profile UUID cannot be empty"));
+        }
+        let target = path.clone();
+        let uuid_owned = uuid.to_owned();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::BluetoothDevice,
+                DbusBus::System,
+                "Device1.DisconnectProfile",
+                target,
+            )
+            .with_dedup(format!("bt:disconnect_profile:{path}:{uuid_owned}")),
+            move |conn| async move {
+                conn.call_method(
+                    Some(BLUEZ_DEST),
+                    path.as_str(),
+                    Some(BLUEZ_DEVICE_IFACE),
+                    "DisconnectProfile",
+                    &(uuid_owned.as_str(),),
+                )
+                .await
+                .map_err(|e| WaywiError::dbus(format!("Device1.DisconnectProfile failed: {e}")))?;
+                Ok(())
+            },
+        )
+    }
+
+    /// Sends a local file to a paired Bluetooth device via `org.bluez.obex` Object Push (`opp`),
+    /// emitting `DbusActionReply::ObjectPath(transfer_path)` on `Dbus::action_results`.
+    pub fn obex_send_file(
+        &self,
+        destination_mac: &str,
+        file_path: impl Into<std::path::PathBuf>,
+    ) -> Result<()> {
+        let mac = destination_mac.trim().to_owned();
+        if mac.is_empty() {
+            return Err(WaywiError::dbus(
+                "Bluetooth OBEX destination MAC address cannot be empty",
+            ));
+        }
+        let file_path = file_path.into();
+        let file_str = file_path.to_string_lossy().into_owned();
+        if file_str.is_empty() {
+            return Err(WaywiError::dbus("OBEX file path cannot be empty"));
+        }
+        let target = mac.clone();
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::BluetoothDevice,
+                DbusBus::Session,
+                "obex.ObjectPush1.SendFile",
+                target,
+            )
+            .with_timeout(DBUS_SLOW_TIMEOUT),
+            move |conn| async move {
+                let mut args: HashMap<&str, Value<'_>> = HashMap::new();
+                args.insert("Target", Value::from("opp"));
+                let session_reply = conn
+                    .call_method(
+                        Some("org.bluez.obex"),
+                        "/org/bluez/obex",
+                        Some("org.bluez.obex.Client1"),
+                        "CreateSession",
+                        &(mac.as_str(), args),
+                    )
+                    .await
+                    .map_err(|e| WaywiError::dbus(format!("obex CreateSession failed: {e}")))?;
+                let session_path: OwnedObjectPath = session_reply
+                    .body()
+                    .deserialize()
+                    .map_err(|e| WaywiError::dbus(e.to_string()))?;
+                let push_reply = conn
+                    .call_method(
+                        Some("org.bluez.obex"),
+                        session_path.as_str(),
+                        Some("org.bluez.obex.ObjectPush1"),
+                        "SendFile",
+                        &(file_str.as_str(),),
+                    )
+                    .await
+                    .map_err(|e| WaywiError::dbus(format!("obex SendFile failed: {e}")))?;
+                let (transfer_path, _props): (
+                    OwnedObjectPath,
+                    HashMap<String, zbus::zvariant::OwnedValue>,
+                ) = push_reply
+                    .body()
+                    .deserialize()
+                    .map_err(|e| WaywiError::dbus(e.to_string()))?;
+                Ok(super::client::DbusActionReply::ObjectPath(
+                    transfer_path.to_string(),
+                ))
+            },
+        )
+    }
+}
+
+pub fn spawn_bluetooth_worker(
+    sender: calloop::channel::Sender<BluetoothSnapshot>,
+    shared: DbusSharedBus,
+) -> ServiceWatchWorker {
+    ServiceWatchWorker::spawn(
+        DbusBus::System,
+        "waywi-dbus-bluez",
+        Some(BLUEZ_DEST),
+        None,
+        sender,
+        shared,
+        |conn| async move {
+            let objs = get_managed_objects(&conn, BLUEZ_DEST, BLUEZ_ROOT_PATH)
+                .await
+                .ok()?;
+            Some(parse_bluez_objects(&objs))
+        },
+    )
+}
+
+pub(crate) fn parse_bluez_objects(objects: &ManagedObjects) -> BluetoothSnapshot {
+    let mut adapters = Vec::new();
+    let mut devices = Vec::new();
+
+    for (path, ifaces) in objects {
+        let path_str = path.to_string();
+        if let Some(props) = ifaces.get(BLUEZ_ADAPTER_IFACE) {
+            adapters.push(BluetoothAdapter {
+                object_path: path_str.clone(),
+                address: dict_str(props, "Address").unwrap_or_default(),
+                name: dict_str(props, "Name").unwrap_or_default(),
+                alias: dict_str(props, "Alias").unwrap_or_default(),
+                powered: dict_bool(props, "Powered").unwrap_or(false),
+                discoverable: dict_bool(props, "Discoverable").unwrap_or(false),
+                discoverable_timeout_secs: dict_u32(props, "DiscoverableTimeout").unwrap_or(180),
+                pairable: dict_bool(props, "Pairable").unwrap_or(false),
+                pairable_timeout_secs: dict_u32(props, "PairableTimeout").unwrap_or(0),
+                discovering: dict_bool(props, "Discovering").unwrap_or(false),
+            });
+        }
+        if let Some(props) = ifaces.get(BLUEZ_DEVICE_IFACE) {
+            let battery_percentage = ifaces
+                .get(BLUEZ_BATTERY_IFACE)
+                .and_then(|bat| dict_u8(bat, "Percentage"));
+            let appearance = match props.get("Appearance").map(|v| unwrap_value(v)) {
+                Some(Value::U16(v)) => Some(*v),
+                _ => None,
+            };
+            devices.push(BluetoothDevice {
+                object_path: path_str,
+                adapter_path: dict_str(props, "Adapter").unwrap_or_default(),
+                address: dict_str(props, "Address").unwrap_or_default(),
+                address_type: dict_str(props, "AddressType").unwrap_or_default(),
+                name: dict_str(props, "Name").unwrap_or_default(),
+                alias: dict_str(props, "Alias").unwrap_or_default(),
+                icon: dict_str(props, "Icon").filter(|s| !s.is_empty()),
+                class: dict_u32(props, "Class"),
+                appearance,
+                paired: dict_bool(props, "Paired").unwrap_or(false),
+                bonded: dict_bool(props, "Bonded").unwrap_or(false),
+                trusted: dict_bool(props, "Trusted").unwrap_or(false),
+                connected: dict_bool(props, "Connected").unwrap_or(false),
+                blocked: dict_bool(props, "Blocked").unwrap_or(false),
+                legacy_pairing: dict_bool(props, "LegacyPairing").unwrap_or(false),
+                services_resolved: dict_bool(props, "ServicesResolved").unwrap_or(false),
+                rssi: dict_i16(props, "RSSI"),
+                tx_power: dict_i16(props, "TxPower"),
+                battery_percentage,
+                uuids: dict_str_vec(props, "UUIDs"),
+            });
+        }
+    }
+
+    adapters.sort_by(|a, b| a.object_path.cmp(&b.object_path));
+    devices.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.paired.cmp(&a.paired))
+            .then_with(|| b.rssi.unwrap_or(i16::MIN).cmp(&a.rssi.unwrap_or(i16::MIN)))
+            .then_with(|| a.alias.cmp(&b.alias))
+    });
+    BluetoothSnapshot { adapters, devices }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use zbus::zvariant::{OwnedValue, Value};
+
+    use super::agent::{AgentReplySlot, BluezAgentDbusError, cancel_all_pending_slots};
+    use super::*;
+
+    #[test]
+    fn parses_bluez_managed_objects_with_battery_and_extended_fields() {
+        let mut objs: ManagedObjects = HashMap::new();
+        let mut hci_ifaces = HashMap::new();
+        let mut hci_props = HashMap::new();
+        hci_props.insert(
+            "Powered".into(),
+            OwnedValue::try_from(Value::from(true)).unwrap(),
+        );
+        hci_props.insert(
+            "Alias".into(),
+            OwnedValue::try_from(Value::from("hci0")).unwrap(),
+        );
+        hci_props.insert(
+            "DiscoverableTimeout".into(),
+            OwnedValue::try_from(Value::from(120u32)).unwrap(),
+        );
+        hci_ifaces.insert(BLUEZ_ADAPTER_IFACE.to_owned(), hci_props);
+        objs.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci0").unwrap(),
+            hci_ifaces,
+        );
+
+        let mut dev_ifaces = HashMap::new();
+        let mut dev_props = HashMap::new();
+        dev_props.insert(
+            "Address".into(),
+            OwnedValue::try_from(Value::from("AA:BB:CC:DD:EE:FF")).unwrap(),
+        );
+        dev_props.insert(
+            "AddressType".into(),
+            OwnedValue::try_from(Value::from("public")).unwrap(),
+        );
+        dev_props.insert(
+            "Alias".into(),
+            OwnedValue::try_from(Value::from("WH-1000XM5")).unwrap(),
+        );
+        dev_props.insert(
+            "Connected".into(),
+            OwnedValue::try_from(Value::from(true)).unwrap(),
+        );
+        dev_props.insert(
+            "Paired".into(),
+            OwnedValue::try_from(Value::from(true)).unwrap(),
+        );
+        dev_props.insert(
+            "Bonded".into(),
+            OwnedValue::try_from(Value::from(true)).unwrap(),
+        );
+        dev_props.insert(
+            "ServicesResolved".into(),
+            OwnedValue::try_from(Value::from(true)).unwrap(),
+        );
+        dev_props.insert(
+            "TxPower".into(),
+            OwnedValue::try_from(Value::from(-4i16)).unwrap(),
+        );
+        let mut bat_props = HashMap::new();
+        bat_props.insert(
+            "Percentage".into(),
+            OwnedValue::try_from(Value::from(75u8)).unwrap(),
+        );
+        dev_ifaces.insert(BLUEZ_DEVICE_IFACE.to_owned(), dev_props);
+        dev_ifaces.insert(BLUEZ_BATTERY_IFACE.to_owned(), bat_props);
+        objs.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF").unwrap(),
+            dev_ifaces,
+        );
+
+        let snap = parse_bluez_objects(&objs);
+        assert_eq!(snap.adapters.len(), 1);
+        assert!(snap.adapters[0].powered);
+        assert_eq!(snap.adapters[0].discoverable_timeout_secs, 120);
+        assert_eq!(snap.devices.len(), 1);
+        assert_eq!(snap.devices[0].alias, "WH-1000XM5");
+        assert_eq!(snap.devices[0].address_type, "public");
+        assert!(snap.devices[0].bonded);
+        assert!(snap.devices[0].services_resolved);
+        assert_eq!(snap.devices[0].tx_power, Some(-4));
+        assert_eq!(snap.devices[0].battery_percentage, Some(75));
+    }
+
+    #[test]
+    fn agent_reply_slot_wakes_immediately_on_resolve_and_cancel() {
+        let pending: PendingAgentMap = Arc::new(Mutex::new(HashMap::new()));
+        let slot = AgentReplySlot::new();
+        pending.lock().unwrap().insert(1, Arc::clone(&slot));
+
+        cancel_all_pending_slots(&pending);
+        let res = futures_lite::future::block_on(slot.wait());
+        assert_eq!(res, Some(BluetoothAgentReply::Cancel));
+
+        let client = DbusClient::new();
+        let slot2 = AgentReplySlot::new();
+        client
+            .bluetooth_agent_pending
+            .lock()
+            .unwrap()
+            .insert(7, Arc::clone(&slot2));
+        client
+            .bluetooth()
+            .reply_agent(7, BluetoothAgentReply::Passkey(123_456))
+            .unwrap();
+        let res2 = futures_lite::future::block_on(slot2.wait());
+        assert_eq!(res2, Some(BluetoothAgentReply::Passkey(123_456)));
+
+        // Verify exact official BlueZ Agent1 wire error names.
+        let rej = BluezAgentDbusError::Rejected("rejected".into());
+        let can = BluezAgentDbusError::Canceled("canceled".into());
+        assert_eq!(
+            zbus::DBusError::name(&rej).as_str(),
+            "org.bluez.Error.Rejected"
+        );
+        assert_eq!(
+            zbus::DBusError::name(&can).as_str(),
+            "org.bluez.Error.Canceled"
+        );
+    }
+}

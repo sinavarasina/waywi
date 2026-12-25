@@ -1,0 +1,62 @@
+[package]
+name = "waywi-wayland"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "WayWi Wayland protocol client, seat/surface/SHM management, and 18 optional extensions"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+wayland-system = ["wayland-client/system", "wayland-client/dlopen"]
+fractional-scale = ["dep:wayland-protocols"]
+clipboard = ["dep:wayland-protocols", "dep:wayland-protocols-wlr"]
+idle-notify = ["dep:wayland-protocols"]
+ime = ["dep:wayland-protocols"]
+pointer-gestures = ["dep:wayland-protocols"]
+tablet = ["dep:wayland-protocols"]
+cursor-shape = ["dep:wayland-protocols"]
+session-lock = ["dep:wayland-protocols"]
+screencopy = ["dep:wayland-protocols", "dep:wayland-protocols-wlr"]
+foreign-toplevel = ["dep:wayland-protocols", "dep:wayland-protocols-wlr"]
+ext-workspace = ["dep:wayland-protocols"]
+idle-inhibit = ["dep:wayland-protocols"]
+virtual-keyboard = ["dep:wayland-protocols-misc"]
+input-method = ["dep:wayland-protocols", "dep:wayland-protocols-misc"]
+pointer-constraints = ["dep:wayland-protocols"]
+background-effect = ["dep:wayland-protocols"]
+toplevel-icon = ["dep:wayland-protocols"]
+gamma-control = ["dep:wayland-protocols-wlr"]
+color-management = ["dep:wayland-protocols"]
+
+[dependencies]
+waywi-core.workspace = true
+waywi-ui = { workspace = true, default-features = false }
+bitflags.workspace = true
+calloop.workspace = true
+memmap2.workspace = true
+rustix.workspace = true
+smithay-client-toolkit.workspace = true
+tracing.workspace = true
+wayland-client.workspace = true
+xkbcommon.workspace = true
+
+wayland-protocols = { workspace = true, optional = true }
+wayland-protocols-wlr = { workspace = true, optional = true }
+wayland-protocols-misc = { workspace = true, optional = true }
+
+[dev-dependencies]
+wayland-protocols = { version = "0.32", features = [
+    "server",
+    "staging",
+    "unstable",
+] }
+wayland-protocols-wlr = { version = "0.3", features = ["server"] }
+wayland-protocols-misc = { version = "0.3", features = ["server"] }
+wayland-server.workspace = true

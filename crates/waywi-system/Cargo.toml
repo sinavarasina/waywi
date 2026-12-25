@@ -1,0 +1,23 @@
+[package]
+name = "waywi-system"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "WayWi pure-Linux /proc, /sys, DRM, hwmon, DDC/CI, UEFI, cgroup, inotify, and /proc privacy probes"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+waywi-core.workspace = true
+calloop.workspace = true
+libc.workspace = true
+rustix.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

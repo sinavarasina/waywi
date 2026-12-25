@@ -1,0 +1,23 @@
+[package]
+name = "waywi-accessibility"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "WayWi neutral accessibility tree builder and AT-SPI2 / AccessKit adapter"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+accessibility-raw = []
+
+[dependencies]
+waywi-core.workspace = true
+waywi-ui = { workspace = true, default-features = false }
+accesskit.workspace = true
+accesskit_unix.workspace = true
