@@ -85,6 +85,11 @@ impl<M: Clone + 'static> LoopRuntime<M> {
             true,
         )?;
         core.reconciler.motion_preference = app_cfg.motion_preference;
+        #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
+        {
+            let p = ping_tx.clone();
+            core.audio_client.set_wakeup(move || p.ping());
+        }
         {
             let p = ping_tx.clone();
             core.asset_worker.set_wakeup(move || p.ping());
@@ -97,15 +102,7 @@ impl<M: Clone + 'static> LoopRuntime<M> {
             let p = ping_tx.clone();
             core.system_samplers.set_wakeup(move || p.ping());
         }
-        {
-            let p = ping_tx.clone();
-            core.system.set_wakeup(move || p.ping());
-        }
-        #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
-        {
-            let p = ping_tx;
-            core.audio_client.set_wakeup(move || p.ping());
-        }
+        core.system.set_wakeup(move || ping_tx.ping());
 
         Ok(Self {
             conn,

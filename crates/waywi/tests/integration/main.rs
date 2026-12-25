@@ -1,10 +1,8 @@
 //! Consolidated integration test binary for the `waywi` public facade.
 
-#![expect(
-    clippy::unwrap_used,
-    clippy::panic_in_result_fn,
-    reason = "integration test harness helpers and mock Application impls assert expectations directly"
-)]
+// Integration test harness helpers and feature-gated mock Application impls assert expectations
+// directly; lint triggers vary across --no-default-features, default, and --all-features builds.
+#![allow(clippy::unwrap_used, clippy::panic_in_result_fn)]
 
 #[cfg(feature = "wayland-interop")]
 #[macro_use]

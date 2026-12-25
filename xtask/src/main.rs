@@ -91,6 +91,33 @@ fn cmd_clippy(root: &Path) -> Result<(), String> {
             "warnings",
         ],
         &[],
+    )?;
+    run_cmd(
+        root,
+        "cargo",
+        [
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &[],
+    )?;
+    run_cmd(
+        root,
+        "cargo",
+        [
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--no-default-features",
+            "--",
+            "-D",
+            "warnings",
+        ],
+        &[],
     )
 }
 
