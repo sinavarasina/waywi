@@ -9,8 +9,8 @@ This file defines how automated coding agents must operate in the `waywi` reposi
 Before planning or editing any code, you **MUST** inspect these files in order:
 
 1. **[`CODERULE.md`](CODERULE.md)** — Single source of truth for all rules (`MECH`, `ARCH`, `API`, `ERR`, `MIC`, `PERF`, `WAY`, `PROV`, `SAFE`, `CONC`, `SEC`, `LIFE`), rationales, exceptions, code patterns, and lint baselines. Every `MUST` / `MUST NOT` rule there is binding.
-2. **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — Contribution workflow, Conventional Commit format, ADR rules, and mandatory verification commands.
-3. **[`docs/architecture.md`](docs/architecture.md)**, root **`Cargo.toml`** (lint configuration and feature flags), and **`clippy.toml`** — Target crate/domain boundaries, feature matrix, and enforced compiler/Clippy lints.
+2. **[`CONTRIBUTING.md`](CONTRIBUTING.md)** — Contribution workflow, Conventional Commit format, and mandatory verification commands.
+3. **[`docs/architecture.md`](docs/architecture.md)**, root **`Cargo.toml`** (lint configuration and feature flags), and **`clippy.toml`** — Crate/domain boundaries, feature matrix, and enforced compiler/Clippy lints.
 
 If anything in this file appears to conflict with a specific technical rule in `CODERULE.md`, follow `CODERULE.md` and report the conflict.
 
@@ -26,6 +26,7 @@ If anything in this file appears to conflict with a specific technical rule in `
    * Never insert `.unwrap()` in non-test code, bare `let _ = ...` without a justifying comment, or bare `#[allow(...)]` (outside the narrow `#[cfg(...)]` / macro exception with a justifying comment permitted by `MIC-12`).
    * When an exemption permitted by `CODERULE.md` is genuinely needed, use `#[expect(clippy::..., reason = "...")]` (`MIC-12`).
 5. **Preserve structural & security invariants**: Never reorder struct fields annotated with `// DROP ORDER MATTERS` (`SAFE-05`), delete static `size_of` assertions (`PERF-04`), break `#[repr(C)]` layouts, break `--no-default-features` compilation (`API-04`), log/expose secrets (`SEC-04`), or weaken local IPC peer-auth / `CLOEXEC` checks (`SEC-05`).
+6. **Keep public documentation & Rustdoc user-facing**: Never insert internal Rule IDs (`MECH-01`, `ARCH-02`, `SEC-03`, `SAFE-07`, etc.), `CODERULE.md` references, refactor phase labels, or internal architectural layer numbers into Rustdoc (`//!`, `///`), `Cargo.toml` descriptions, `README.md`, `CHANGELOG.md`, or `docs/*.md`. Write clean, idiomatic library documentation for end users; cite Rule IDs strictly in code reviews, PR discussions, and completion summaries.
 
 ---
 
@@ -58,7 +59,7 @@ Unless the current user prompt explicitly authorizes the action, pause and ask f
 2. **Creating, splitting, merging, or rewiring crates** (`ARCH-01`, `ARCH-02`).
 3. **Introducing a new `unsafe` abstraction** or altering existing `// DROP ORDER MATTERS` invariants (`SAFE-01`..`SAFE-07`).
 4. **Changing public facade or prelude contracts** (`API-01`..`API-10`) unless explicitly requested.
-5. **Altering core architecture** (event-loop/threading model, renderer pipeline, IPC/config compatibility) requiring an ADR under `docs/adr/` (`LIFE-04`).
+5. **Altering core architecture** (event-loop/threading model, renderer pipeline, IPC/config compatibility) (`LIFE-04`).
 6. **Weakening or disabling any lint** in `Cargo.toml` or `clippy.toml`.
 
 ---

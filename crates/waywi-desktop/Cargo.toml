@@ -1,0 +1,22 @@
+[package]
+name = "waywi-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "WayWi XDG Base/User dirs, Desktop Entries, Icon Themes, MIME, Trash, Thumbnails, and detached spawning"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+waywi-core.workspace = true
+libc.workspace = true
+rustix.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

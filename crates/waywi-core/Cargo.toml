@@ -1,0 +1,20 @@
+[package]
+name = "waywi-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Core pure-Rust primitives, units, compact errors, frame arena, secrets, and sync helpers for waywi"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[dependencies]
+bumpalo.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

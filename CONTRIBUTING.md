@@ -17,9 +17,9 @@ All code in this repository must comply with **[`CODERULE.md`](CODERULE.md)**, w
 * `SAFE` — `unsafe` isolation, raw pointer hygiene, zero `static mut`/env mutation, `OwnedFd`, `// DROP ORDER MATTERS`, panic-free `Drop`, and Miri
 * `CONC` — Bounded channels/coalescing, non-blocking UI teardown, suspend-safe O(1) timers, minimal lock scopes with uniform `PoisonError` policy, and cancellation safety
 * `SEC` — Untrusted input bounds, `cargo-deny` dependency budgets, macro restraint, secret zeroization/redaction & clipboard privacy, and local IPC `SO_PEERCRED` / `CLOEXEC` FD hygiene
-* `LIFE` — Single-binary integration tests per crate, headless deterministic testing, `proptest`/fuzzing, ADRs, and fast build setup
+* `LIFE` — Single-binary integration tests per crate, headless deterministic testing, `proptest`/fuzzing, architectural docs, and fast build setup
 
-Reviewers cite issues by Rule ID (e.g., `MECH-01`, `MIC-06`, `WAY-09`, `PROV-07`, `SEC-04`). Any justified deviation from a `MUST` rule requires an inline explanation (`// REASON:` or `#[expect(..., reason = "...")]`) or a linked ADR.
+Reviewers cite issues by Rule ID (e.g., `MECH-01`, `MIC-06`, `WAY-09`, `PROV-07`, `SEC-04`). Any justified deviation from a `MUST` rule requires an inline explanation (`// REASON:` or `#[expect(..., reason = "...")]`).
 
 ---
 
@@ -59,12 +59,15 @@ cargo test --workspace
 cargo test --workspace --all-features
 
 # 6. Undefined Behavior verification for pure-Rust unsafe modules (SAFE-07)
-# Run scoped to pure-Rust (non-FFI) unsafe unit test modules as configured in CI:
-cargo +nightly miri test --workspace --no-default-features --lib -- <unsafe_module_filter>
+cargo +nightly miri test -p waywi-core --lib
+cargo +nightly miri test -p waywi-ui --lib --all-features
 
 # 7. Supply chain & unused dependency hygiene (SEC-02)
 cargo deny check
 cargo machete
+
+# Or run the workspace verification helper via xtask:
+cargo xtask ci
 ```
 
 ---
@@ -78,10 +81,10 @@ Use `<type>(<scope>): <summary>` in imperative present tense:
 * `fix(wayland): reset pressed keys on wl_keyboard::leave`
 * `perf(render): enforce shrink bound on persistent scratch buffers`
 * `chore(deps): tighten cargo-deny license and duplicate checks`
-* `docs(adr): record flat workspace crate boundaries`
+* `docs(architecture): update workspace crate diagram`
 
-### Architecture Decision Records (ADRs)
-Any PR introducing or altering a high-cost architectural decision (crate boundaries, event-loop/threading design, renderer architecture, IPC schemas, or public SemVer contracts) must update [`docs/architecture.md`](docs/architecture.md) and include a concise 1-page ADR under `docs/adr/` (`LIFE-04`).
+### Architectural Changes
+Any PR introducing or altering a high-cost architectural decision (crate boundaries, event-loop/threading design, renderer architecture, IPC schemas, or public SemVer contracts) should update [`docs/architecture.md`](docs/architecture.md).
 
 ---
 

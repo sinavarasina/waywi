@@ -2,11 +2,38 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.4.2] - 2026-12-25
 
 ### Breaking Changes
+- **Layered 12-crate Cargo workspace with a thin `waywi` public facade**:
+  - Split the single crate into 12 focused workspace crates (`waywi-core`, `waywi-ui`, `waywi-render`, `waywi-wayland`, `waywi-accessibility`, `waywi-control`, `waywi-desktop`, `waywi-compositor`, `waywi-system`, `waywi-audio`, `waywi-dbus`, `waywi-runtime`) behind the thin `waywi` facade crate plus `xtask/`, enforcing strictly downward dependencies with no peer coupling across platform/integration crates and workspace-wide Clippy/Rustc lints (`[workspace.lints]`).
+- **Compact boxed `Error` (`<= 16` bytes) with `ErrorDomain` and preserved `source()` chain**:
+  - Replaced the flat `WaywiError` enum with a compact boxed `Error` (`WaywiError` retained as a type alias) exposing `ErrorKind`, `ErrorDomain`, `capability()`, `io_source()`, and full `std::error::Error::source()` preservation without leaking third-party error types.
+- **Opt-in `wayland-interop` and `accessibility-raw` Cargo features**:
+  - Gated `App::run_on_connection` behind the opt-in `wayland-interop` feature so `wayland_client::Connection` is not exposed in the default public API.
+  - Replaced raw `accesskit` types under `waywi::accessibility` with neutral WayWi-owned types (`AccessibleNodeId`, `AccessibleAction`, `AccessibleActionRequest`, `AccessibleNode`, `AccessibleTreeSnapshot`, `ROOT_NODE_ID`), moving raw `accesskit` re-exports behind opt-in `accessibility-raw` (`waywi::accessibility::raw`).
 - **Native graph sample-rate default for `AudioCaptureConfig` (`audio`)**:
   - Marked `AudioCaptureConfig` `#[non_exhaustive]`, changed `AudioCaptureConfig::sample_rate` from `u32` to `Option<u32>` defaulting to `None` (follow native audio graph / device sample rate with zero unnecessary resampling on PipeWire and PulseAudio), added `AudioCaptureConfig::new()` and `AudioCaptureConfig::native_sample_rate()`, and extended explicit `.sample_rate(hz)` clamping to `8_000..=384_000` Hz.
+- **Decoupled `ApplicationClient` desktop activation (`dbus`, `desktop`)**:
+  - Generalized `ApplicationClient::{activate_entry, open_entry, activate_entry_action}` over `waywi_core::desktop_app::DbusActivatableApp` (implemented by `waywi_desktop::DesktopEntry`), decoupling `waywi-dbus` from `waywi-desktop`.
+
+### Added
+- **Declarative neutral UI & `Subscriptions` combinators (`waywi-ui`, `waywi-runtime`)**:
+  - Added role-typed surface builders (`LayerSurface::{panel, floating, overlay}`, `WindowSurface::new`, `PopupSurface::new`, `LockSurface::new`) implementing shared `SurfaceProps<M>` and `Into<Surface<M>>` so protocol-invalid cross-role surface properties are rejected at compile time.
+  - Added expression-oriented declarative combinators on `Container<M>` (`.maybe_child`, `.child_if`, `.children_iter`, `.when`, `.when_some`, `.apply`), `Surfaces<M>` (`.surface`, `.maybe_surface`, `.surface_if`, `.when`, `.when_some`, `.apply`), and `Subscriptions<M>` (`.with`, `.maybe`, `.when`, `.when_some`, `.apply`), plus concise prelude helpers (`px`, `pct`, `container`, `row`, `column`, `stack`, `wrap`, `grid`, `text`, `image`, `sprite`, `canvas`, `memo`) while preserving strict toolkit neutrality.
+- **Uniform secret handling (`waywi-core`, `waywi-dbus`)**:
+  - Added `SecretString` and `SecretBytes` wrappers in `waywi-core` (redacted `Debug`, no `Display`, volatile zeroization on drop), adopted by `PortalRestoreToken` and `polkit` helper credential cleanup.
+- **Workspace developer tooling & property test coverage**:
+  - Added `deny.toml`, `.cargo/config.toml`, and `xtask/` workspace verification automation.
+  - Added `proptest` property test suites across all 12 workspace crates.
+
+### Changed & Performance
+- **5-column SoA flat generational `NodeArena<M>`**:
+  - Replaced recursive `RetainedNode<M>` tree storage in `waywi-ui` with a 5-column Structure-of-Arrays generational `NodeArena<M>` (`tree`, `geometry`, `layout`, `visuals`, `cold`), delivering **12×–61× speedups** across dirty-node layout/render and MVU dispatch benchmarks (`render_1000_rounded_rects_dirty_one`: `19.54 ms -> 319.1 µs`; `mvu_dispatch_100_messages_zero_alloc_arena`: `428.8 µs -> 21.6 µs`).
+- **Modular crate splits & safe platform upgrades**:
+  - Split oversized files across `waywi-render` (`text/{engine,fonts,shaping,raster}.rs`), `waywi-wayland` (`connection/*`, `tablet/*`, `screencopy/*`, `clipboard_proto/*`), `waywi-desktop` (`entry/*`, `rustix` `OwnedFd` reaper), `waywi-compositor` (`hyprland/*`), `waywi-system` (`hardware/brightness/{backlight,ddc,worker}.rs`), `waywi-audio` (`pipewire/{pod,state,worker}.rs`, `capture/{fft,backends}.rs`, `player/drivers.rs`, `sound/theme.rs`, `types/volume.rs`; safe `rustix` `eventfd` in ALSA), and `waywi-dbus` (`geoclue.rs`, safe `polkit/helper.rs`).
+  - Eliminated all `mod.rs` files, `#[allow(...)]` attributes in library sources, production `.unwrap()` calls, and `std::thread::sleep` calls across unit and integration tests; consolidated `crates/waywi/tests/` into `tests/integration/main.rs` + process-isolated `tests/alloc_baseline.rs`.
+  - Verified all pure-Rust `unsafe` modules under `cargo +nightly miri test` (`waywi-core` 12/12, `waywi-ui` 30/30, zero UB).
 
 ### Fixed
 - **PipeWire, PulseAudio, ALSA, & `rodio` audio graph safety, passive monitors, & dynamic quantums (`audio`)**:
@@ -14,6 +41,8 @@ All notable changes to this project will be documented in this file.
   - Removed `StreamFlags::RT_PROCESS` from both `waywi-capture` and `waywi-audio` so PipeWire automatically enables `PW_STREAM_FLAG_ASYNC` and dispatches `.process()` on each stream's dedicated non-RT mainloop thread, eliminating RT heap allocations, `eventfd` channel sends, and mutex priority inversion risks on the real-time audio graph without adding extra threads.
   - Replaced the fixed 1024-frame `[0.0f32; 2048]` PipeWire playback buffer in `waywi-audio` with a dynamically sized `Vec<f32>` (16 KiB initial, growing lazily once for large quantums) honoring `pw_buffer::requested` across 256–8192+ frame quantums, and updated `CaptureAnalyzer` via PipeWire `.param_changed(ParamType::Format)`, PulseAudio `FIX_RATE` + `get_sample_spec()`, and ALSA `hwp.get_rate()` readback.
   - Aligned `RodioDriver` (`audio-playback`) with the native playback backends by calling `sink.log_on_drop(false)` and releasing the output `DeviceSink` after 2 seconds of idle silence (`RODIO_IDLE_CLOSE_TIMEOUT`) so `rodio`-only builds never hold hardware sinks awake or pin DAC sample rates.
+- **GPU & Wayland resource drop ordering**:
+  - Enforced explicit field drop ordering in `GpuContext`, `WaylandState`, `LiveWaylandSurface`, `SurfaceShmPool`, `TempShmBuffer`, and `WaylandScreencopyState` so swapchain targets, SHM buffers, and child protocol objects always drop before their owning Wayland surface or display connection.
 
 ## [0.4.1] - 2026-12-14
 

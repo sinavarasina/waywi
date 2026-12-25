@@ -1,0 +1,30 @@
+[package]
+name = "waywi-dbus"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "WayWi D-Bus client, signal/service workers, portals, notifications, tray, MPRIS, network, and GeoClue2 privacy crate"
+repository.workspace = true
+documentation.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+global-shortcuts = []
+
+[dependencies]
+waywi-core.workspace = true
+bitflags.workspace = true
+calloop.workspace = true
+rustix.workspace = true
+tracing.workspace = true
+zbus.workspace = true
+futures-lite.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
