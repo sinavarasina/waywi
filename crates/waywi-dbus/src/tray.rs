@@ -82,7 +82,7 @@ pub struct TrayIconPixmap {
 
 impl TrayIconPixmap {
     /// Converts SNI network-order `ARGB32` (`[A, R, G, B]`) pixels into straight `RGBA8888` bytes
-    /// suitable for `EffectCtx::load_rgba_image`.
+    /// suitable for `EffectCtx::load_raw_image` with `RawPixelFormat::Rgba8Straight`.
     #[must_use]
     pub fn to_rgba(&self) -> Option<Vec<u8>> {
         let w = usize::try_from(self.width).ok()?;
