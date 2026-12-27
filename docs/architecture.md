@@ -46,6 +46,7 @@ flowchart TB
         System["waywi-system"]
         Desktop["waywi-desktop"]
         Dbus["waywi-dbus"]
+        Pam["waywi-pam"]
         Compositor["waywi-compositor"]
         Audio["waywi-audio"]
         Control["waywi-control"]
@@ -66,6 +67,7 @@ flowchart TB
     Runtime --> System
     Runtime --> Desktop
     Runtime --> Dbus
+    Runtime --> Pam
     Runtime --> Compositor
     Runtime --> Audio
     Runtime --> Control
@@ -82,6 +84,7 @@ flowchart TB
     System --> Core
     Desktop --> Core
     Dbus --> Core
+    Pam --> Core
     Compositor --> Core
     Audio --> Core
     Control --> Core
@@ -94,7 +97,7 @@ flowchart TB
 ### Dependency Design Principles
 
 1. **Strictly Acyclic & Downward**: Every crate depends only on lower layers; no crate imports from a higher layer.
-2. **No Peer Coupling Across Platform Crates**: `waywi-wayland`, `waywi-system`, `waywi-desktop`, `waywi-dbus`, `waywi-compositor`, `waywi-audio`, `waywi-control`, and `waywi-accessibility` never depend on one another.
+2. **No Peer Coupling Across Platform Crates**: `waywi-wayland`, `waywi-system`, `waywi-desktop`, `waywi-dbus`, `waywi-pam`, `waywi-compositor`, `waywi-audio`, `waywi-control`, and `waywi-accessibility` never depend on one another.
    * Shared low-level primitives (units, errors, URIs, secret wrappers, thread reaping, and synchronization helpers) live in `waywi-core`.
    * Cross-domain workflows (such as sysfs-first backlight with `logind` D-Bus fallback, `XDG_ACTIVATION_TOKEN` launch handoff, or multi-source privacy aggregation across `/proc`, PipeWire, and GeoClue2) are composed exclusively in `waywi-runtime`.
 3. **Proc-Macro Isolation**: Procedural-macro dependencies (`serde`, `zbus` derives) are confined to `waywi-dbus` and `waywi-compositor`, keeping `waywi-core`, `waywi-ui`, `waywi-render`, and `waywi-wayland` fast to compile.
@@ -111,7 +114,8 @@ flowchart TB
 | `crates/waywi-wayland` | Wayland connection and SCTK delegates; multi-seat input tracking; anti-`SIGBUS` SHM pool (`SurfaceShmPool`); unified non-blocking `calloop` pipe I/O for clipboard and Drag & Drop; shell surfaces (`layer-shell`, `xdg-shell`, `xdg-popup`, `session-lock`); individually feature-gated Wayland protocol extensions. | `wayland-client`, `smithay-client-toolkit`, `calloop`, `xkbcommon`, optional `wayland-protocols*`. Raw Wayland proxies are kept private. |
 | `crates/waywi-system` | Sans-IO Linux `/proc`, `/sys`, and `efivars` telemetry parsers and readers (`cpu`, `memory`, `time`, `gpu`, `disk`, `network`, `hardware` power/thermal/brightness/DDC-CI, `os` boot/cgroup, `/proc/<pid>/fd` privacy scanner, unit formatters); zero-thread `inotify` `FileWatch`; lazy single-thread `SystemSamplerWorker`. | Direct kernel/sysfs reads with no external telemetry subprocesses and virtual/network mount filtering. |
 | `crates/waywi-desktop` | XDG Base/User Dirs, `.desktop` entry parser and launcher search, RFC 8089/2483 URI and MIME databases, Freedesktop Trash v1.0, MD5 thumbnails, bounded LRU icon-theme resolver, and `CLOEXEC`-safe detached child spawner with shared `pidfd_open` + `eventfd` reaper. | Pure parsers separated from filesystem/process I/O. |
-| `crates/waywi-dbus` | Shared async `zbus` connection/worker primitives, isolated action lanes (`SkipIfActive` vs. `ReplaceQueued`), deadline-bounded `*_blocking` queries, RAII `NoReplyExpected` teardown, interactive agents (`Polkit`, `BlueZ`, `NetworkManager`, `iwd`), XDG Portals, GeoClue2 privacy monitor, and domain D-Bus clients. | `zbus`, `futures-lite`, and `serde` confined to this crate; third-party `zbus`/`zvariant` types are never exposed publicly. |
+| `crates/waywi-dbus` | Shared async `zbus` connection/worker primitives, isolated action lanes (`SkipIfActive` vs. `ReplaceQueued`), deadline-bounded `*_blocking` queries, RAII `NoReplyExpected` teardown, interactive agents (`Polkit` with socket-first + setuid fallback, `BlueZ`, `NetworkManager`, `iwd`), `org.freedesktop.ScreenSaver` client and server provider, XDG Portals, GeoClue2 privacy monitor, and domain D-Bus clients. | `zbus`, `futures-lite`, and `serde` confined to this crate; third-party `zbus`/`zvariant` types are never exposed publicly. |
+| `crates/waywi-pam` | Neutral Linux-PAM multi-step interactive conversation worker (`PamClient`, `PamAuthWorker`) and one-shot `authenticate_blocking` helper via runtime `dlopen("libpam.so.0")`. | Zero compile-time `-lpam` headers, zero `proc_macro`, explicit caller-selected `/etc/pam.d/<service>`, volatile secret zeroization, and non-blocking worker retirement. |
 | `crates/waywi-compositor` | Unified compositor adapter, Hyprland IPC client, persistent auto-reconnecting Sway IPC client, and shared `eventfd` + `poll(2)` stream worker. | `serde` and `serde_json` confined here; protocol parsing separated from Unix socket I/O. |
 | `crates/waywi-audio` | Backend-agnostic mixer (`PipeWire -> PulseAudio -> ALSA`), on-demand passive capture stream (VU/PCM), path/content-cached sound decoder (`WAV` + optional `rodio`), non-blocking lazy polyphonic playback dispatcher, and PipeWire privacy graph observer. | Non-RT async stream dispatch, passive monitor streams, native sample rates, dynamic quantums, and automatic idle cork/close. |
 | `crates/waywi-control` | Non-blocking `calloop` Unix control socket server/client and POSIX signal subscriptions (`SIGUSR1`/`SIGUSR2`). | `SO_PEERCRED` same-user peer authentication, absolute `XDG_RUNTIME_DIR` validation, `CLOEXEC`, and hard input/reply/client caps. |
