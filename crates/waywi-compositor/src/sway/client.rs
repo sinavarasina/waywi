@@ -202,6 +202,38 @@ impl SwayClient {
             .map(|_| ())
     }
 
+    /// Powers display output(s) off (`output = None` targets all outputs via `*`).
+    ///
+    /// Uses Sway's `output <target> power off` syntax and transparently falls back to legacy
+    /// `output <target> dpms off` on older Sway releases.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via `EffectCtx::spawn_blocking` in UI handlers.
+    pub fn dpms_off(&self, output: Option<&str>) -> Result<()> {
+        self.set_output_power_ipc(output, "off")
+    }
+
+    /// Powers display output(s) on (`output = None` targets all outputs via `*`).
+    ///
+    /// Uses Sway's `output <target> power on` syntax and transparently falls back to legacy
+    /// `output <target> dpms on` on older Sway releases.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; offload via `EffectCtx::spawn_blocking` in UI handlers.
+    pub fn dpms_on(&self, output: Option<&str>) -> Result<()> {
+        self.set_output_power_ipc(output, "on")
+    }
+
+    fn set_output_power_ipc(&self, output: Option<&str>, state: &'static str) -> Result<()> {
+        let target = format_output_target(output)?;
+        match self.raw_command(&format!("output {target} power {state}")) {
+            Ok(_) => Ok(()),
+            Err(_) => self
+                .raw_command(&format!("output {target} dpms {state}"))
+                .map(|_| ()),
+        }
+    }
+
     /// Low-level raw Sway `RUN_COMMAND` IPC invocation without shell execution.
     ///
     /// Returns the raw JSON reply string from Sway after validating that all command outcomes
@@ -271,6 +303,27 @@ impl SwayClient {
 }
 
 /// Encodes one Sway `i3-ipc` binary frame (`"i3-ipc" || u32 len || u32 type || payload`).
+fn format_output_target(output: Option<&str>) -> Result<String> {
+    match output {
+        None => Ok("*".to_owned()),
+        Some(name) => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(WaywiError::ipc(
+                    "Sway output name must not be empty".to_owned(),
+                ));
+            }
+            if trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+                return Err(WaywiError::ipc(
+                    "Sway output name contains control characters".to_owned(),
+                ));
+            }
+            let escaped = trimmed.replace('\\', "\\\\").replace('"', "\\\"");
+            Ok(format!("\"{escaped}\""))
+        }
+    }
+}
+
 pub(crate) fn encode_frame(msg_type: u32, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(14 + payload.len());
     frame.extend_from_slice(SWAY_MAGIC);
@@ -436,6 +489,55 @@ mod tests {
             ]
         );
 
+        let _removed = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dpms_commands_use_power_with_legacy_dpms_fallback_and_escape_outputs() {
+        let dir = std::env::temp_dir().join(format!(
+            "waywi-sway-dpms-{}-{}",
+            std::process::id(),
+            SWAY_SOCK_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("sway.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let mut cmds = Vec::new();
+            for idx in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (msg_type, payload) = read_frame(&mut stream).unwrap();
+                assert_eq!(msg_type, MSG_RUN_COMMAND);
+                cmds.push(String::from_utf8(payload).unwrap());
+                let reply: &[u8] = if idx == 2 {
+                    br#"[{"success":false,"error":"unknown command power"}]"#
+                } else {
+                    br#"[{"success":true}]"#
+                };
+                write_frame(&mut stream, MSG_RUN_COMMAND, reply).unwrap();
+            }
+            cmds
+        });
+
+        let client = SwayClient::with_socket(&sock);
+        client.dpms_off(None).unwrap();
+        client.dpms_on(Some("DP-1")).unwrap();
+        // Third call simulates older Sway rejecting `power`, falling back to `dpms`.
+        client.dpms_off(Some("eDP-1")).unwrap();
+        assert!(client.dpms_on(Some("")).is_err());
+        assert!(client.dpms_off(Some("DP-1\nexec bad")).is_err());
+
+        let seen = srv.join().unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "output * power off",
+                "output \"DP-1\" power on",
+                "output \"eDP-1\" power off",
+                "output \"eDP-1\" dpms off",
+            ]
+        );
         let _removed = std::fs::remove_dir_all(&dir);
     }
 }

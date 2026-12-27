@@ -288,6 +288,42 @@ impl<'a> CompositorClient<'a> {
             Self::Sway(s) => s.switch_keyboard_layout(index),
         }
     }
+
+    /// Powers display output(s) off on the active compositor (`monitor = None` targets all
+    /// outputs).
+    ///
+    /// Prefer Wayland `zwlr_output_power_management_v1` via `EffectCtx::set_output_power` when
+    /// `Capability::OutputPower` is available.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; clone the backend client and run inside
+    /// `EffectCtx::spawn_blocking` from UI handlers.
+    pub fn dpms_off(&self, monitor: Option<&str>) -> Result<()> {
+        match *self {
+            #[cfg(feature = "hyprland-ipc")]
+            Self::Hyprland(h) => h.dpms_off(monitor),
+            #[cfg(feature = "sway-ipc")]
+            Self::Sway(s) => s.dpms_off(monitor),
+        }
+    }
+
+    /// Powers display output(s) on on the active compositor (`monitor = None` targets all
+    /// outputs).
+    ///
+    /// Prefer Wayland `zwlr_output_power_management_v1` via `EffectCtx::set_output_power` when
+    /// `Capability::OutputPower` is available.
+    ///
+    /// # Blocking
+    /// Performs synchronous Unix socket I/O; clone the backend client and run inside
+    /// `EffectCtx::spawn_blocking` from UI handlers.
+    pub fn dpms_on(&self, monitor: Option<&str>) -> Result<()> {
+        match *self {
+            #[cfg(feature = "hyprland-ipc")]
+            Self::Hyprland(h) => h.dpms_on(monitor),
+            #[cfg(feature = "sway-ipc")]
+            Self::Sway(s) => s.dpms_on(monitor),
+        }
+    }
 }
 
 #[cfg(test)]
