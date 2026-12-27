@@ -24,6 +24,8 @@ pub use style::{
 };
 
 pub(crate) use memo::{MemoStore, enter_memo_scope};
+#[cfg(feature = "screencopy")]
+pub(crate) use waywi_render::DmabufPresentParams;
 pub(crate) use waywi_render::{
     ActiveRenderer, FrameScene, RenderBackend, WaylandPresentOutcome, WaylandPresentTarget,
 };

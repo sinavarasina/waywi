@@ -9,7 +9,8 @@ use crate::display::Output;
 use crate::display::OutputId;
 use crate::display::OutputInfo;
 use crate::error::{Result, WaywiError};
-use crate::image::ImageAsset;
+use crate::geometry::BufferRect;
+use crate::image::{ImageAsset, RawPixelFormat};
 use crate::input::DndAction;
 #[cfg(feature = "virtual-keyboard")]
 use crate::input::VirtualKeyState;
@@ -25,7 +26,7 @@ use crate::wayland_ext::OutputPowerMode;
 #[cfg(feature = "ext-workspace")]
 use crate::wayland_ext::{ExtWorkspaceGroupId, ExtWorkspaceId};
 #[cfg(feature = "screencopy")]
-use crate::wayland_ext::{ScreencopyFrame, ScreencopyTarget};
+use crate::wayland_ext::{ScreencopyFrame, ScreencopyOptions, ScreencopyTarget};
 
 use super::DragStartRequest;
 #[cfg(feature = "ext-workspace")]
@@ -53,6 +54,9 @@ pub(crate) enum FocusAction {
     Blur(SurfaceKey),
 }
 
+pub(crate) type ReloadedAssetUpdate = (AssetId, u64, Option<(u32, u32)>);
+pub(crate) type DynamicAssetUpdate = (AssetId, u64, Option<(u32, u32)>, Option<BufferRect>);
+
 /// Runtime context passed into `Application::init` and `Application::update`.
 ///
 /// Gives controlled, feature- and capability-honest access to app shutdown, memory trimming,
@@ -69,13 +73,14 @@ pub struct EffectCtx<'a, M> {
     pub(crate) pending_blocking_tasks: &'a mut Vec<(BlockingTaskJob, BlockingTaskCallback<M>)>,
     pub(crate) system: &'a mut SystemProviders,
     pub(crate) pending_after: &'a mut Vec<(Duration, M)>,
-    pub(crate) reloaded_assets: &'a mut Vec<(AssetId, u64)>,
+    pub(crate) reloaded_assets: &'a mut Vec<ReloadedAssetUpdate>,
+    pub(crate) dynamic_asset_updates: &'a mut Vec<DynamicAssetUpdate>,
     pub(crate) evicted_assets: &'a mut Vec<AssetId>,
     pub(crate) pending_activation_requests: &'a mut Vec<(Option<String>, ActivationCallback<M>)>,
     pub(crate) pending_surface_activations: &'a mut Vec<(SurfaceKey, String)>,
     #[cfg(feature = "screencopy")]
     pub(crate) pending_screencopy_requests:
-        &'a mut Vec<(ScreencopyTarget, bool, ScreencopyCallback<M>)>,
+        &'a mut Vec<(ScreencopyTarget, ScreencopyOptions, ScreencopyCallback<M>)>,
     #[cfg(feature = "foreign-toplevel")]
     pub(crate) pending_toplevel_actions: &'a mut Vec<ForeignToplevelAction>,
     #[cfg(feature = "ext-workspace")]
@@ -225,18 +230,83 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
         self.assets.load_static_bytes_sized(bytes, min_svg_px)
     }
 
-    /// Loads and caches a raw straight RGB/RGBA pixel buffer (such as XDG desktop notification
-    /// `image-data` hints) without requiring encoded PNG/SVG headers.
-    pub fn load_rgba_image(
+    /// Loads and caches an immutable raw uncompressed RGB/RGBA bitmap (such as XDG desktop
+    /// notification `image-data` hints or static tray icons), deduplicating by content hash.
+    ///
+    /// For live or frequently updated pixel buffers (video, camera, capture previews, procedural
+    /// bitmaps), use [`Self::create_dynamic_image`] and [`Self::update_dynamic_image`] instead.
+    pub fn load_raw_image(
         &mut self,
         width: u32,
         height: u32,
         rowstride: usize,
-        has_alpha: bool,
+        format: RawPixelFormat,
         data: &[u8],
     ) -> Result<ImageAsset> {
         self.assets
-            .insert_raw_pixels(width, height, rowstride, has_alpha, data)
+            .insert_raw_pixels(width, height, rowstride, format, data)
+    }
+
+    /// Creates a mutable dynamic image backed by a unique [`AssetId`] that is never deduplicated
+    /// against static assets and updates in place on both software and GPU renderers.
+    pub fn create_dynamic_image(
+        &mut self,
+        width: u32,
+        height: u32,
+        rowstride: usize,
+        format: RawPixelFormat,
+        data: &[u8],
+    ) -> Result<ImageAsset> {
+        let asset = self
+            .assets
+            .create_dynamic_rgba(width, height, rowstride, format, data)?;
+        let rev = self.assets.revision_of(asset.id);
+        self.dynamic_asset_updates
+            .push((asset.id, rev, Some((asset.width, asset.height)), None));
+        Ok(asset)
+    }
+
+    /// Replaces the pixels of an existing dynamic image created with [`Self::create_dynamic_image`]
+    /// in place, reusing its backing memory and GPU texture without triggering a full surface
+    /// redraw when dimensions are unchanged.
+    pub fn update_dynamic_image(
+        &mut self,
+        asset: ImageAsset,
+        width: u32,
+        height: u32,
+        rowstride: usize,
+        format: RawPixelFormat,
+        data: &[u8],
+    ) -> Result<ImageAsset> {
+        let (updated, size_changed) = self
+            .assets
+            .update_dynamic_rgba(asset.id, width, height, rowstride, format, data)?;
+        let rev = self.assets.revision_of(updated.id);
+        self.dynamic_asset_updates.push((
+            updated.id,
+            rev,
+            size_changed.then_some((updated.width, updated.height)),
+            None,
+        ));
+        Ok(updated)
+    }
+
+    /// Updates a sub-rectangle `rect` inside an existing dynamic image in place, uploading only
+    /// the modified region to the GPU and invalidating only referencing `Image` node bounds.
+    pub fn update_dynamic_image_region(
+        &mut self,
+        asset: ImageAsset,
+        rect: BufferRect,
+        rowstride: usize,
+        format: RawPixelFormat,
+        data: &[u8],
+    ) -> Result<()> {
+        let rev = self
+            .assets
+            .update_dynamic_rgba_region(asset.id, rect, rowstride, format, data)?;
+        self.dynamic_asset_updates
+            .push((asset.id, rev, None, Some(rect)));
+        Ok(())
     }
 
     /// Dispatches image reading and decoding to WayWi's background asset worker thread and delivers
@@ -274,9 +344,12 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     /// Reloads `asset` from `path`, updating its revision counter so dependent surfaces invalidate
     /// and redraw cleanly.
     pub fn reload_image(&mut self, asset: ImageAsset, path: impl AsRef<Path>) -> Result<()> {
+        let prev_dims = self.assets.dimensions_of(asset.id);
         let updated = self.assets.reload(asset, path)?;
         let rev = self.assets.revision_of(updated.id);
-        self.reloaded_assets.push((updated.id, rev));
+        let new_dims = (prev_dims != Some((updated.width, updated.height)))
+            .then_some((updated.width, updated.height));
+        self.reloaded_assets.push((updated.id, rev, new_dims));
         self.evicted_assets.push(updated.id);
         Ok(())
     }
@@ -284,8 +357,8 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     /// Configures the decoded pixel memory retention policy for `asset`.
     ///
     /// Returns `false` if `asset` is unknown/unloaded, or if
-    /// [`AssetRetention::ReclaimAfterPresent`] is requested for a raw pixel asset created via
-    /// [`Self::load_rgba_image`].
+    /// [`AssetRetention::ReclaimAfterPresent`] is requested for a raw, dynamic, or GPU-external
+    /// asset that has no encoded file/byte backing source.
     pub fn set_image_retention(&mut self, asset: ImageAsset, retention: AssetRetention) -> bool {
         self.assets.set_retention(asset.id, retention)
     }
@@ -372,15 +445,17 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     /// falls back to `zwlr_screencopy_manager_v1` for output/region captures. Delivers
     /// `map(Ok(ScreencopyFrame))` normalized to top-to-bottom RGBA8, or
     /// `map(Err(WaywiError::unsupported_capability(...)))` when unsupported.
+    ///
+    /// For live previews or continuous streaming, prefer [`Screencopy::stream`](crate::wayland_ext::Screencopy::stream).
     #[cfg(feature = "screencopy")]
     pub fn capture_screen(
         &mut self,
         target: ScreencopyTarget,
-        overlay_cursor: bool,
+        options: ScreencopyOptions,
         map: impl FnOnce(Result<ScreencopyFrame>) -> M + 'static,
     ) {
         self.pending_screencopy_requests
-            .push((target, overlay_cursor, Box::new(map)));
+            .push((target, options, Box::new(map)));
     }
 
     /// Activates/focuses a foreign toplevel window (`zwlr_foreign_toplevel_management_v1`).

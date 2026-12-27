@@ -38,6 +38,7 @@ use calloop::channel as calloop_channel;
 use crate::arena::FrameSharedFn;
 #[cfg(any(
     feature = "global-shortcuts",
+    feature = "screencopy",
     feature = "pipewire",
     feature = "pulseaudio",
     feature = "alsa"
@@ -319,6 +320,13 @@ pub(crate) struct SubscriptionManager<M> {
     last_watched_paths: Vec<PathBuf>,
     #[cfg(feature = "session-lock")]
     pub(crate) session_lock_subs: Vec<FrameSharedFn<crate::wayland_ext::SessionLockEvent, M>>,
+    #[cfg(feature = "screencopy")]
+    pub(crate) capture_stream_subs: Vec<(
+        SubscriptionKey,
+        crate::wayland_ext::ScreencopyTarget,
+        crate::wayland_ext::CaptureStreamConfig,
+        FrameSharedFn<crate::wayland_ext::CaptureStreamEvent, M>,
+    )>,
     #[cfg(feature = "output-power")]
     pub(crate) output_power_subs: Vec<FrameSharedFn<crate::wayland_ext::OutputPowerEvent, M>>,
     #[cfg(feature = "foreign-toplevel")]
@@ -552,6 +560,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             last_watched_paths: Vec::new(),
             #[cfg(feature = "session-lock")]
             session_lock_subs: Vec::new(),
+            #[cfg(feature = "screencopy")]
+            capture_stream_subs: Vec::new(),
             #[cfg(feature = "output-power")]
             output_power_subs: Vec::new(),
             #[cfg(feature = "foreign-toplevel")]
@@ -728,6 +738,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         self.file_watch_subs.clear();
         #[cfg(feature = "session-lock")]
         self.session_lock_subs.clear();
+        #[cfg(feature = "screencopy")]
+        self.capture_stream_subs.clear();
         #[cfg(feature = "output-power")]
         self.output_power_subs.clear();
         #[cfg(feature = "foreign-toplevel")]
@@ -831,6 +843,15 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 #[cfg(feature = "session-lock")]
                 SubscriptionSpec::SessionLock { map } => {
                     self.session_lock_subs.push(map.clone());
+                }
+                #[cfg(feature = "screencopy")]
+                SubscriptionSpec::ScreencopyStream(spec) => {
+                    self.capture_stream_subs.push((
+                        spec.key,
+                        spec.target.clone(),
+                        spec.config,
+                        spec.map.clone(),
+                    ));
                 }
                 #[cfg(feature = "output-power")]
                 SubscriptionSpec::OutputPower { map } => {

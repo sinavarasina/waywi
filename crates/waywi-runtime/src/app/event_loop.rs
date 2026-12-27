@@ -22,6 +22,8 @@ use crate::reconcile::RetainedSurfaceKey;
 use crate::text::SharedStr;
 use crate::wayland::WaylandState;
 
+#[cfg(feature = "screencopy")]
+use super::capture_stream::CaptureStreamCoordinator;
 use super::core::CoreEngine;
 use super::runner::{App, Application};
 use super::subscription_mgr::{LoopInbox, SubscriptionManager};
@@ -37,6 +39,8 @@ pub(crate) struct LoopRuntime<M: Clone + 'static> {
     pub(crate) next_screencopy_req_id: u64,
     #[cfg(feature = "screencopy")]
     pub(crate) pending_screencopy_callbacks: HashMap<u64, ScreencopyCallback<M>>,
+    #[cfg(feature = "screencopy")]
+    pub(crate) capture_streams: CaptureStreamCoordinator<M>,
     pub(crate) inbox: Rc<RefCell<LoopInbox<M>>>,
     pub(crate) sub_mgr: SubscriptionManager<M>,
     pub(crate) needs_view_sync: bool,
@@ -84,7 +88,23 @@ impl<M: Clone + 'static> LoopRuntime<M> {
             SharedStr::from(app_name),
             true,
         )?;
+        #[cfg(feature = "screencopy")]
+        {
+            use crate::render::RenderBackend;
+            let dmabuf_ok = core.capabilities.has(Capability::Screencopy)
+                && wl.supports_dmabuf_capture()
+                && core.renderer.supports_dmabuf_import();
+            core.capabilities
+                .set(Capability::ScreencopyDmabuf, dmabuf_ok);
+        }
         core.reconciler.motion_preference = app_cfg.motion_preference;
+        #[cfg(feature = "screencopy")]
+        let capture_streams = {
+            let coord = CaptureStreamCoordinator::new();
+            let p = ping_tx.clone();
+            coord.decode_worker.set_wakeup(move || p.ping());
+            coord
+        };
         #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
         {
             let p = ping_tx.clone();
@@ -115,6 +135,8 @@ impl<M: Clone + 'static> LoopRuntime<M> {
             next_screencopy_req_id: 1,
             #[cfg(feature = "screencopy")]
             pending_screencopy_callbacks: HashMap::new(),
+            #[cfg(feature = "screencopy")]
+            capture_streams,
             inbox: Rc::new(RefCell::new(LoopInbox::default())),
             sub_mgr: SubscriptionManager::new(),
             needs_view_sync: true,
@@ -153,6 +175,12 @@ impl<M: Clone + 'static> LoopRuntime<M> {
         if post.trim_requested {
             wl.trim_idle_shm_pools();
         }
+        for rk in post.dynamic_dirty_surfaces {
+            if let Some(s) = self.core.reconciler.surfaces.get(&rk) {
+                let rects = s.dirty_buffer_rects();
+                wl.notify_surface_damage(rk, &rects, s.full_redraw);
+            }
+        }
         if !post.inline_messages.is_empty() {
             self.inbox
                 .borrow_mut()
@@ -190,10 +218,10 @@ impl<M: Clone + 'static> LoopRuntime<M> {
             }
         }
         #[cfg(feature = "screencopy")]
-        for (target, overlay_cursor, cb) in post.screencopy_requests {
+        for (target, options, cb) in post.screencopy_requests {
             let req_id = self.next_screencopy_req_id;
             self.next_screencopy_req_id = self.next_screencopy_req_id.wrapping_add(1).max(1);
-            match wl.start_screencopy(&self.qh, req_id, &target, overlay_cursor) {
+            match wl.start_screencopy(&self.qh, req_id, &target, options) {
                 Ok(()) => {
                     self.pending_screencopy_callbacks.insert(req_id, cb);
                     flush_wayland = true;

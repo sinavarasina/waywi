@@ -139,6 +139,12 @@ struct ExtServerCfg {
     #[cfg(feature = "screencopy")]
     ext_fail_first_buffer_constraints: bool,
     #[cfg(feature = "screencopy")]
+    ext_fail_constraints_on_frame: Option<usize>,
+    #[cfg(feature = "screencopy")]
+    ext_stream_stop_after_frames: Option<usize>,
+    #[cfg(feature = "screencopy")]
+    ext_stream_send_damage: bool,
+    #[cfg(feature = "screencopy")]
     ext_screencopy_transform: Option<wl_output::Transform>,
     #[cfg(feature = "screencopy")]
     enable_wlr_screencopy: bool,
@@ -206,6 +212,14 @@ struct ExtTrace {
     ft_closed: usize,
     ext_toplevel_sources_created: usize,
     ext_buffer_constraints_failures: usize,
+    ext_sessions_created: usize,
+    ext_sessions_destroyed: usize,
+    ext_sources_destroyed: usize,
+    ext_frames_captured: usize,
+    ext_damage_buffer_requests: usize,
+    shm_pools_created: usize,
+    wlr_copy_requests: usize,
+    wlr_copy_with_damage_requests: usize,
     ws_activated: usize,
     ws_created: Vec<String>,
     ws_commits: usize,
@@ -251,6 +265,8 @@ struct ExtMockCompositor {
     ext_last_session: Option<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1>,
     #[cfg(feature = "screencopy")]
     ext_constraints_failed_once: bool,
+    #[cfg(feature = "screencopy")]
+    ext_capture_count: usize,
 }
 
 // --- Core globals (shared boilerplate via tests/common/mod.rs macros) ---
@@ -391,6 +407,7 @@ impl Dispatch<wl_shm::WlShm, ()> for ExtMockCompositor {
         if let wl_shm::Request::CreatePool { id, fd, .. } = req {
             let pool = di.init(id, ());
             state.pools.insert(pool.id(), PoolInfo { fd });
+            state.trace.lock().unwrap().shm_pools_created += 1;
         }
     }
 }
@@ -770,10 +787,21 @@ impl_simple_global!(
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1
 );
 #[cfg(feature = "screencopy")]
-impl_noop_dispatch!(
-    ExtMockCompositor,
-    ext_image_capture_source_v1::ExtImageCaptureSourceV1
-);
+impl Dispatch<ext_image_capture_source_v1::ExtImageCaptureSourceV1, ()> for ExtMockCompositor {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &ext_image_capture_source_v1::ExtImageCaptureSourceV1,
+        req: ext_image_capture_source_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        if let ext_image_capture_source_v1::Request::Destroy = req {
+            state.trace.lock().unwrap().ext_sources_destroyed += 1;
+        }
+    }
+}
 
 #[cfg(feature = "screencopy")]
 impl Dispatch<ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1, ()>
@@ -842,6 +870,7 @@ impl Dispatch<ext_image_copy_capture_manager_v1::ExtImageCopyCaptureManagerV1, (
     ) {
         if let ext_image_copy_capture_manager_v1::Request::CreateSession { session, .. } = req {
             let s = di.init(session, ());
+            state.trace.lock().unwrap().ext_sessions_created += 1;
             s.buffer_size(2, 2);
             s.shm_format(wl_shm::Format::Xrgb8888);
             s.done();
@@ -854,7 +883,7 @@ impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, (
     for ExtMockCompositor
 {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         _: &ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
         req: ext_image_copy_capture_session_v1::Request,
@@ -862,8 +891,14 @@ impl Dispatch<ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1, (
         _: &DisplayHandle,
         di: &mut DataInit<'_, Self>,
     ) {
-        if let ext_image_copy_capture_session_v1::Request::CreateFrame { frame } = req {
-            di.init(frame, ());
+        match req {
+            ext_image_copy_capture_session_v1::Request::CreateFrame { frame } => {
+                di.init(frame, ());
+            }
+            ext_image_copy_capture_session_v1::Request::Destroy => {
+                state.trace.lock().unwrap().ext_sessions_destroyed += 1;
+            }
+            _ => {}
         }
     }
 }
@@ -884,9 +919,15 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()>
             ext_image_copy_capture_frame_v1::Request::AttachBuffer { buffer } => {
                 state.ext_attached_buf = Some(buffer.id());
             }
+            ext_image_copy_capture_frame_v1::Request::DamageBuffer { .. } => {
+                state.trace.lock().unwrap().ext_damage_buffer_requests += 1;
+            }
             ext_image_copy_capture_frame_v1::Request::Capture => {
-                if state.cfg.ext_fail_first_buffer_constraints && !state.ext_constraints_failed_once
-                {
+                let should_fail_constraints = (state.cfg.ext_fail_first_buffer_constraints
+                    && !state.ext_constraints_failed_once)
+                    || (state.cfg.ext_fail_constraints_on_frame == Some(state.ext_capture_count)
+                        && !state.ext_constraints_failed_once);
+                if should_fail_constraints {
                     state.ext_constraints_failed_once = true;
                     state.ext_attached_buf = None;
                     state.trace.lock().unwrap().ext_buffer_constraints_failures += 1;
@@ -899,16 +940,32 @@ impl Dispatch<ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1, ()>
                         .failed(ext_image_copy_capture_frame_v1::FailureReason::BufferConstraints);
                     return;
                 }
+                let frame_idx = state.ext_capture_count;
+                state.ext_capture_count += 1;
+                state.trace.lock().unwrap().ext_frames_captured += 1;
                 if let Some(bid) = state.ext_attached_buf.take() {
                     // XRGB8888 little-endian memory bytes: [B, G, R, X]
+                    let r_val = if state.cfg.ext_stream_send_damage {
+                        10u8.wrapping_add((frame_idx as u8).saturating_mul(5))
+                    } else {
+                        10
+                    };
                     write_shm_buffer(&state.pools, &state.buffers, &bid, |x, y| {
-                        [30 + x as u8, 20 + y as u8, 10, 0]
+                        [30 + x as u8, 20 + y as u8, r_val, 0]
                     });
                 }
                 if let Some(t) = state.cfg.ext_screencopy_transform {
                     resource.transform(t);
                 }
+                if state.cfg.ext_stream_send_damage {
+                    resource.damage(1, 0, 1, 1);
+                }
                 resource.ready();
+                if state.cfg.ext_stream_stop_after_frames == Some(state.ext_capture_count)
+                    && let Some(ref s) = state.ext_last_session
+                {
+                    s.stopped();
+                }
             }
             _ => {}
         }
@@ -948,17 +1005,29 @@ impl Dispatch<zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1, ()> for ExtMockCo
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        if let zwlr_screencopy_frame_v1::Request::Copy { buffer } = req {
-            write_shm_buffer(&state.pools, &state.buffers, &buffer.id(), |_x, y| {
-                if y == 1 {
-                    [0, 0, 200, 255]
-                } else {
-                    [200, 0, 0, 255]
-                }
-            });
-            resource.flags(zwlr_screencopy_frame_v1::Flags::YInvert);
-            resource.ready(0, 1, 0);
+        let (buf_id, is_with_damage) = match req {
+            zwlr_screencopy_frame_v1::Request::Copy { buffer } => {
+                state.trace.lock().unwrap().wlr_copy_requests += 1;
+                (buffer.id(), false)
+            }
+            zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => {
+                state.trace.lock().unwrap().wlr_copy_with_damage_requests += 1;
+                (buffer.id(), true)
+            }
+            _ => return,
+        };
+        write_shm_buffer(&state.pools, &state.buffers, &buf_id, |_x, y| {
+            if y == 1 {
+                [0, 0, 200, 255]
+            } else {
+                [200, 0, 0, 255]
+            }
+        });
+        resource.flags(zwlr_screencopy_frame_v1::Flags::YInvert);
+        if is_with_damage {
+            resource.damage(0, 0, 1, 1);
         }
+        resource.ready(0, 1, 0);
     }
 }
 
@@ -1883,6 +1952,8 @@ fn spawn_ext_mock(
             ext_last_session: None,
             #[cfg(feature = "screencopy")]
             ext_constraints_failed_once: false,
+            #[cfg(feature = "screencopy")]
+            ext_capture_count: 0,
         };
 
         let deadline = std::time::Instant::now() + Duration::from_secs(4);
@@ -2084,9 +2155,11 @@ fn screencopy_ext_with_transform_and_wlr_y_invert() {
         type Message = Msg;
         fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
             assert!(ctx.capabilities().has(Capability::Screencopy));
-            ctx.capture_screen(ScreencopyTarget::Output(Output::Primary), true, |res| {
-                Msg::Captured(res.map_err(|e| e.to_string()))
-            });
+            ctx.capture_screen(
+                ScreencopyTarget::Output(Output::Primary),
+                ScreencopyOptions::new().overlay_cursor(true),
+                |res| Msg::Captured(res.map_err(|e| e.to_string())),
+            );
             Ok(State)
         }
         fn update(
@@ -2126,9 +2199,11 @@ fn screencopy_ext_with_transform_and_wlr_y_invert() {
         type Message = Msg;
         fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
             assert!(ctx.capabilities().has(Capability::Screencopy));
-            ctx.capture_screen(ScreencopyTarget::Output(Output::Primary), false, |res| {
-                Msg::Captured(res.map_err(|e| e.to_string()))
-            });
+            ctx.capture_screen(
+                ScreencopyTarget::Output(Output::Primary),
+                ScreencopyOptions::new(),
+                |res| Msg::Captured(res.map_err(|e| e.to_string())),
+            );
             Ok(State)
         }
         fn update(
@@ -2878,9 +2953,11 @@ fn toplevel_screencopy_dual_wlr_ext_and_buffer_constraints_retry() {
                     {
                         state.requested_by_id = true;
                         *PAIRED_IDENT.lock().unwrap() = tl.identifier.clone();
-                        ctx.capture_screen(ScreencopyTarget::Toplevel(tl.id), false, |res| {
-                            Msg::CapturedById(res.map_err(|e| e.to_string()))
-                        });
+                        ctx.capture_screen(
+                            ScreencopyTarget::Toplevel(tl.id),
+                            ScreencopyOptions::new(),
+                            |res| Msg::CapturedById(res.map_err(|e| e.to_string())),
+                        );
                     }
                 }
                 Msg::CapturedById(res) => {
@@ -2891,7 +2968,7 @@ fn toplevel_screencopy_dual_wlr_ext_and_buffer_constraints_retry() {
                     // Now capture an ext-only identifier directly in O(1) without wlr pairing.
                     ctx.capture_screen(
                         ScreencopyTarget::ToplevelIdentifier("ext-win-42".into()),
-                        true,
+                        ScreencopyOptions::new().overlay_cursor(true),
                         |res| Msg::CapturedByIdent(res.map_err(|e| e.to_string())),
                     );
                 }
@@ -3075,4 +3152,353 @@ fn output_power_management_protocol_roundtrips_dpms_modes_and_cleans_up() {
     assert_eq!(tr.output_powers_created, 1);
     assert_eq!(tr.output_power_modes_set, vec![0, 1]);
     assert_eq!(tr.output_powers_destroyed, 1);
+}
+
+#[cfg(feature = "screencopy")]
+#[test]
+fn ext_capture_stream_reuses_shm_ring_tracks_damage_recovers_constraints_and_stops_cleanly() {
+    #[derive(Default)]
+    struct State {
+        streaming: bool,
+        frames: Vec<(ImageAsset, (u32, u32), Vec<BufferRect>)>,
+        unsubscribed: bool,
+    }
+    #[derive(Clone)]
+    enum Msg {
+        Stream(CaptureStreamEvent),
+        Finish,
+    }
+
+    static CAPTURED_FRAMES: Mutex<Vec<(AssetId, u32, u32, usize)>> = Mutex::new(Vec::new());
+
+    struct ExtStreamApp;
+    impl Application for ExtStreamApp {
+        type State = State;
+        type Message = Msg;
+
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            assert!(ctx.capabilities().has(Capability::Screencopy));
+            ctx.after(Duration::from_millis(2000), Msg::Finish);
+            Ok(State {
+                streaming: true,
+                frames: Vec::new(),
+                unsubscribed: false,
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::Stream(CaptureStreamEvent::Frame(frame)) => {
+                    let asset = frame.asset.expect("LiveImage mode provides ImageAsset");
+                    assert_eq!(frame.meta.transport, CaptureTransport::Shm);
+                    state.frames.push((
+                        asset,
+                        (frame.meta.width, frame.meta.height),
+                        frame.meta.damage.clone(),
+                    ));
+                    CAPTURED_FRAMES.lock().unwrap().push((
+                        asset.id,
+                        frame.meta.width,
+                        frame.meta.height,
+                        frame.meta.damage.len(),
+                    ));
+                    if state.frames.len() >= 4 && !state.unsubscribed {
+                        state.unsubscribed = true;
+                        state.streaming = false;
+                        ctx.after(Duration::from_millis(30), Msg::Finish);
+                    }
+                }
+                Msg::Stream(_) => {}
+                Msg::Finish => ctx.quit(),
+            }
+            Ok(())
+        }
+
+        fn subscriptions(state: &Self::State) -> Subscriptions<Self::Message> {
+            let mut s = Subscriptions::new();
+            if state.streaming {
+                s.push(Screencopy::stream(
+                    "live-ext",
+                    ScreencopyTarget::Output(Output::primary()),
+                    CaptureStreamConfig::new().transport(CaptureTransportPreference::ShmOnly),
+                    Msg::Stream,
+                ));
+            }
+            s
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut out = Surfaces::new();
+            if let Some((asset, _, _)) = state.frames.last() {
+                out.push(
+                    Surface::window("stream-preview")
+                        .size((24.logical_px(), 24.logical_px()))
+                        .child(Image::new(*asset).size(Size::fill())),
+                );
+            }
+            out
+        }
+    }
+
+    CAPTURED_FRAMES.lock().unwrap().clear();
+    let (conn, trace, stop, srv) = spawn_ext_mock(ExtServerCfg {
+        enable_ext_screencopy: true,
+        ext_fail_constraints_on_frame: Some(1),
+        ext_stream_send_damage: true,
+        ..Default::default()
+    });
+    App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<ExtStreamApp>(conn)
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+
+    let frames = CAPTURED_FRAMES.lock().unwrap().clone();
+    assert!(frames.len() >= 4, "expected >=4 frames, got {frames:?}");
+    let first_id = frames[0].0;
+    assert!(
+        frames.iter().all(|(id, _, _, _)| *id == first_id),
+        "live ImageAsset id must remain stable across frames and constraint resizes"
+    );
+    assert_eq!((frames[0].1, frames[0].2), (2, 2));
+    assert_eq!(
+        (frames[1].1, frames[1].2),
+        (3, 2),
+        "frame 2 must recover after BufferConstraints resize to 3x2"
+    );
+    assert!(frames.iter().all(|(_, _, _, dmg_len)| *dmg_len == 1));
+
+    let tr = trace.lock().unwrap();
+    assert_eq!(
+        tr.ext_sessions_created, 1,
+        "persistent session must be created once"
+    );
+    assert_eq!(
+        tr.ext_sessions_destroyed, 1,
+        "unsubscribe must destroy session"
+    );
+    assert_eq!(
+        tr.ext_sources_destroyed, 1,
+        "unsubscribe must destroy capture source"
+    );
+    assert_eq!(tr.ext_buffer_constraints_failures, 1);
+    assert!(
+        tr.ext_damage_buffer_requests >= 1,
+        "reused SHM slots must report accumulated damage_buffer"
+    );
+    // 2 initial 2x2 ring slots + 2 resized 3x2 ring slots + up to 2 window surface SHM pools
+    // (strictly bounded, NOT 1 pool per frame!).
+    assert!(
+        tr.shm_pools_created <= 6,
+        "SHM ring must reuse pools across frames, created {} pools for {} frames",
+        tr.shm_pools_created,
+        tr.ext_frames_captured
+    );
+
+    // Sub-case: compositor sends `Session::Stopped` after frame 1.
+    static SAW_STOPPED: Mutex<bool> = Mutex::new(false);
+    #[derive(Clone)]
+    enum StopMsg {
+        Stream(CaptureStreamEvent),
+        Timeout,
+    }
+    struct StopStreamApp;
+    impl Application for StopStreamApp {
+        type State = ();
+        type Message = StopMsg;
+
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            ctx.after(Duration::from_millis(1500), StopMsg::Timeout);
+            Ok(())
+        }
+        fn update(
+            _: &mut Self::State,
+            msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                StopMsg::Stream(CaptureStreamEvent::Stopped) => {
+                    *SAW_STOPPED.lock().unwrap() = true;
+                    ctx.quit();
+                }
+                StopMsg::Stream(_) => {}
+                StopMsg::Timeout => ctx.quit(),
+            }
+            Ok(())
+        }
+        fn subscriptions(_: &Self::State) -> Subscriptions<Self::Message> {
+            let mut s = Subscriptions::new();
+            s.push(Screencopy::stream(
+                "stop-test",
+                ScreencopyTarget::Output(Output::primary()),
+                CaptureStreamConfig::new().transport(CaptureTransportPreference::ShmOnly),
+                StopMsg::Stream,
+            ));
+            s
+        }
+        fn view(_: &Self::State) -> Surfaces<Self::Message> {
+            Surfaces::new()
+        }
+    }
+
+    *SAW_STOPPED.lock().unwrap() = false;
+    let (conn2, _tr2, stop2, srv2) = spawn_ext_mock(ExtServerCfg {
+        enable_ext_screencopy: true,
+        ext_stream_stop_after_frames: Some(1),
+        ..Default::default()
+    });
+    App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<StopStreamApp>(conn2)
+        .unwrap();
+    stop2.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv2.join();
+    assert!(
+        *SAW_STOPPED.lock().unwrap(),
+        "expected CaptureStreamEvent::Stopped"
+    );
+}
+
+#[cfg(feature = "screencopy")]
+#[test]
+fn wlr_screencopy_stream_uses_copy_with_damage_and_oneshot_max_size_downscales() {
+    #[derive(Default)]
+    struct State {
+        streaming: bool,
+        frames_seen: usize,
+        oneshot_dims: Option<(u32, u32)>,
+        unsubscribed: bool,
+    }
+    #[derive(Clone)]
+    enum Msg {
+        Stream(CaptureStreamEvent),
+        OneShot(std::result::Result<ScreencopyFrame, String>),
+        Finish,
+    }
+
+    #[derive(Clone, Copy)]
+    struct WlrOut {
+        frames_seen: usize,
+        oneshot_dims: Option<(u32, u32)>,
+        saw_damage: bool,
+    }
+
+    static WLR_OUT: Mutex<WlrOut> = Mutex::new(WlrOut {
+        frames_seen: 0,
+        oneshot_dims: None,
+        saw_damage: false,
+    });
+
+    struct WlrStreamApp;
+    impl Application for WlrStreamApp {
+        type State = State;
+        type Message = Msg;
+
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            ctx.capture_screen(
+                ScreencopyTarget::Output(Output::primary()),
+                ScreencopyOptions::new().max_size(1, 1),
+                |res| Msg::OneShot(res.map_err(|e| e.to_string())),
+            );
+            ctx.after(Duration::from_millis(2000), Msg::Finish);
+            Ok(State {
+                streaming: true,
+                frames_seen: 0,
+                oneshot_dims: None,
+                unsubscribed: false,
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::OneShot(res) => {
+                    let frame = res.expect("one-shot wlr capture with max_size(1,1) ok");
+                    state.oneshot_dims = Some((frame.width, frame.height));
+                    WLR_OUT.lock().unwrap().oneshot_dims = state.oneshot_dims;
+                }
+                Msg::Stream(CaptureStreamEvent::Frame(frame)) => {
+                    state.frames_seen += 1;
+                    let mut out = WLR_OUT.lock().unwrap();
+                    out.frames_seen = state.frames_seen;
+                    if !frame.meta.damage.is_empty() {
+                        out.saw_damage = true;
+                    }
+                    drop(out);
+                    if state.frames_seen >= 3 && state.oneshot_dims.is_some() && !state.unsubscribed
+                    {
+                        state.unsubscribed = true;
+                        state.streaming = false;
+                        ctx.after(Duration::from_millis(30), Msg::Finish);
+                    }
+                }
+                Msg::Stream(_) => {}
+                Msg::Finish => ctx.quit(),
+            }
+            Ok(())
+        }
+
+        fn subscriptions(state: &Self::State) -> Subscriptions<Self::Message> {
+            let mut s = Subscriptions::new();
+            if state.streaming {
+                s.push(Screencopy::stream(
+                    "wlr-live",
+                    ScreencopyTarget::Output(Output::primary()),
+                    CaptureStreamConfig::new(),
+                    Msg::Stream,
+                ));
+            }
+            s
+        }
+
+        fn view(_: &Self::State) -> Surfaces<Self::Message> {
+            Surfaces::new()
+        }
+    }
+
+    *WLR_OUT.lock().unwrap() = WlrOut {
+        frames_seen: 0,
+        oneshot_dims: None,
+        saw_damage: false,
+    };
+    let (conn, trace, stop, srv) = spawn_ext_mock(ExtServerCfg {
+        enable_wlr_screencopy: true,
+        ..Default::default()
+    });
+    App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<WlrStreamApp>(conn)
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+
+    let WlrOut {
+        frames_seen,
+        oneshot_dims,
+        saw_damage,
+    } = *WLR_OUT.lock().unwrap();
+    assert!(
+        frames_seen >= 3,
+        "expected >=3 wlr stream frames, got {frames_seen}"
+    );
+    assert_eq!(
+        oneshot_dims,
+        Some((1, 1)),
+        "ScreencopyOptions::max_size(1, 1) must downscale 2x2 output to 1x1"
+    );
+    assert!(saw_damage, "expected wlr copy_with_damage event");
+    let tr = trace.lock().unwrap();
+    assert!(
+        tr.wlr_copy_with_damage_requests >= 2,
+        "wlr stream must use copy_with_damage on subsequent frames, got {}",
+        tr.wlr_copy_with_damage_requests
+    );
 }

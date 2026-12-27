@@ -463,21 +463,19 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
             }
             #[cfg(feature = "screencopy")]
             WaylandEvent::ScreencopyReady { request_id, raw } => {
-                if let Some(cb) = rt.pending_screencopy_callbacks.remove(&request_id) {
-                    let job_id = rt.core.next_task_job_id;
-                    rt.core.next_task_job_id = rt.core.next_task_job_id.wrapping_add(1);
-                    rt.core.pending_task_callbacks.insert(
-                        job_id,
-                        Box::new(move |payload| {
-                            let frame = *payload
-                                .downcast::<crate::wayland_ext::ScreencopyFrame>()
-                                .expect("screencopy decode payload type");
-                            cb(Ok(frame))
-                        }),
+                if rt.pending_screencopy_callbacks.contains_key(&request_id)
+                    && !rt
+                        .capture_streams
+                        .decode_worker
+                        .submit_oneshot(request_id, raw)
+                    && let Some(cb) = rt.pending_screencopy_callbacks.remove(&request_id)
+                {
+                    push_message(
+                        &rt.inbox,
+                        cb(Err(crate::error::WaywiError::surface(
+                            "capture decode worker failed to start",
+                        ))),
                     );
-                    rt.core
-                        .task_worker
-                        .submit(job_id, Box::new(move || Box::new(raw.decode_to_rgba())));
                 }
             }
             #[cfg(feature = "screencopy")]
@@ -485,6 +483,90 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
                 if let Some(cb) = rt.pending_screencopy_callbacks.remove(&request_id) {
                     push_message(&rt.inbox, cb(result));
                 }
+            }
+            #[cfg(feature = "screencopy")]
+            WaylandEvent::CaptureStreamDmabufSlots {
+                stream_id,
+                generation,
+                slots,
+            } => {
+                rt.capture_streams.on_dmabuf_slots(
+                    stream_id,
+                    generation,
+                    slots,
+                    wl,
+                    &rt.qh,
+                    &mut rt.core.renderer,
+                );
+            }
+            #[cfg(feature = "screencopy")]
+            WaylandEvent::CaptureStreamDmabufReady {
+                stream_id,
+                slot_id,
+                width,
+                height,
+                transform,
+                crop_uv,
+                damage,
+                presentation_time_ns,
+            } => {
+                let mut guard = rt.inbox.borrow_mut();
+                rt.capture_streams.on_dmabuf_ready(
+                    stream_id,
+                    slot_id,
+                    width,
+                    height,
+                    transform,
+                    crop_uv,
+                    damage,
+                    presentation_time_ns,
+                    wl,
+                    &rt.qh,
+                    &mut rt.core.renderer,
+                    &mut rt.core.assets,
+                    &mut rt.core.reconciler,
+                    &mut guard.messages,
+                );
+            }
+            #[cfg(feature = "screencopy")]
+            WaylandEvent::CaptureStreamShmReady {
+                stream_id,
+                slot_id,
+                frame,
+            } => {
+                let mut guard = rt.inbox.borrow_mut();
+                rt.capture_streams.on_shm_ready(
+                    stream_id,
+                    slot_id,
+                    frame,
+                    wl,
+                    &rt.qh,
+                    &mut rt.core.renderer,
+                    &mut rt.core.assets,
+                    &mut rt.core.reconciler,
+                    &mut guard.messages,
+                );
+            }
+            #[cfg(feature = "screencopy")]
+            WaylandEvent::CaptureStreamStopped { stream_id } => {
+                let mut guard = rt.inbox.borrow_mut();
+                rt.capture_streams.on_stream_stopped(
+                    stream_id,
+                    &mut rt.core.renderer,
+                    &mut rt.core.assets,
+                    &mut guard.messages,
+                );
+            }
+            #[cfg(feature = "screencopy")]
+            WaylandEvent::CaptureStreamError { stream_id, error } => {
+                let mut guard = rt.inbox.borrow_mut();
+                rt.capture_streams.on_stream_error(
+                    stream_id,
+                    error,
+                    &mut rt.core.renderer,
+                    &mut rt.core.assets,
+                    &mut guard.messages,
+                );
             }
             #[cfg(feature = "pointer-constraints")]
             WaylandEvent::RelativePointer { key, event } => {

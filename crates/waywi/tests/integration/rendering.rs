@@ -484,7 +484,7 @@ fn sprite_flip_rotate_nearest_and_timed_on_animation_end_work_end_to_end() {
                 // Row 1: (0,1) Blue, (1,1) White | (2,1) Yellow, (3,1) Yellow
                 0, 0, 255, 255,   255, 255, 255, 255, 255, 255, 0, 255, 255, 255, 0, 255,
             ];
-            let asset = ctx.load_rgba_image(4, 2, 16, true, &pixels)?;
+            let asset = ctx.load_raw_image(4, 2, 16, RawPixelFormat::Rgba8Straight, &pixels)?;
             let mut sheet = SpriteSheet::new(asset).frame_size(2, 2).timed_animation(
                 String::from("land_once"),
                 [
@@ -679,7 +679,7 @@ fn layered_paper_doll_character_from_irregular_atlas_and_custom_pivot() {
             fill_rect(10, 4, 2, 2, [255, 0, 0, 255]);
             fill_rect(8, 8, 6, 2, [0, 255, 255, 255]);
 
-            let atlas = ctx.load_rgba_image(16, 16, 64, true, &pixels)?;
+            let atlas = ctx.load_raw_image(16, 16, 64, RawPixelFormat::Rgba8Straight, &pixels)?;
             let eye_sheet = SpriteSheet::from_regions(
                 atlas,
                 [SourceRect::new(8, 0, 4, 2), SourceRect::new(8, 2, 4, 2)],

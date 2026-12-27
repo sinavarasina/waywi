@@ -24,10 +24,15 @@ use crate::input::{
 };
 use crate::reconcile::{NodeArena, RetainedSurfaceKey};
 use crate::render::{FrameScene, RenderBackend, RendererPreference};
+#[cfg(feature = "screencopy")]
+use crate::subscription::SubscriptionKey;
 use crate::surface::{BackgroundBlur, ColorSpace, SurfaceKey, WindowDecoration, WindowIcon};
 use crate::text::SharedStr;
 #[cfg(feature = "screencopy")]
-use crate::wayland_ext::ScreencopyFrame;
+use crate::wayland_ext::{
+    CaptureFrameMeta, CaptureStreamConfig, CaptureStreamEvent, CaptureStreamFrame,
+    CaptureTransport, ScreencopyFrame, ScreencopyTarget,
+};
 
 use super::core::{CoreEngine, EffectPostWork};
 use super::memory::MemoryConfig;
@@ -73,6 +78,14 @@ fn collect_node_layouts<M>(
     }
 }
 
+#[cfg(feature = "screencopy")]
+type HeadlessCaptureStreamSub<M> = (
+    SubscriptionKey,
+    ScreencopyTarget,
+    CaptureStreamConfig,
+    crate::arena::FrameSharedFn<CaptureStreamEvent, M>,
+);
+
 /// Deterministic headless runtime driving any [`Application`] without opening a Wayland socket.
 ///
 /// Designed for unit/integration tests and Criterion event-dispatch benchmarks verifying view
@@ -91,6 +104,10 @@ pub struct HeadlessRuntime<A: Application> {
     activated_surfaces: Vec<(SurfaceKey, String)>,
     #[cfg(feature = "screencopy")]
     synthetic_screencopy: Option<ScreencopyFrame>,
+    #[cfg(feature = "screencopy")]
+    capture_stream_subs: Vec<HeadlessCaptureStreamSub<A::Message>>,
+    #[cfg(feature = "screencopy")]
+    capture_stream_assets: HashMap<SubscriptionKey, crate::image::ImageAsset>,
     #[cfg(feature = "foreign-toplevel")]
     recorded_toplevel_actions: Vec<HeadlessToplevelAction>,
     #[cfg(feature = "ext-workspace")]
@@ -191,6 +208,10 @@ impl<A: Application> HeadlessRuntime<A> {
             activated_surfaces: Vec::new(),
             #[cfg(feature = "screencopy")]
             synthetic_screencopy: None,
+            #[cfg(feature = "screencopy")]
+            capture_stream_subs: Vec::new(),
+            #[cfg(feature = "screencopy")]
+            capture_stream_assets: HashMap::new(),
             #[cfg(feature = "foreign-toplevel")]
             recorded_toplevel_actions: Vec::new(),
             #[cfg(feature = "ext-workspace")]
@@ -237,7 +258,7 @@ impl<A: Application> HeadlessRuntime<A> {
 
         #[cfg(feature = "screencopy")]
         {
-            for (target, _overlay_cursor, callback) in post.screencopy_requests {
+            for (target, _options, callback) in post.screencopy_requests {
                 let required_cap = match target {
                     #[cfg(feature = "foreign-toplevel")]
                     crate::wayland_ext::ScreencopyTarget::Toplevel(_)
@@ -394,6 +415,8 @@ impl<A: Application> HeadlessRuntime<A> {
                     self.capabilities_subs.clear();
                     #[cfg(feature = "output-power")]
                     self.output_power_subs.clear();
+                    #[cfg(feature = "screencopy")]
+                    self.capture_stream_subs.clear();
                     #[cfg(feature = "input-method")]
                     self.input_method_subs.clear();
                     for spec in &flat {
@@ -410,11 +433,40 @@ impl<A: Application> HeadlessRuntime<A> {
                             crate::subscription::SubscriptionSpec::OutputPower { map } => {
                                 self.output_power_subs.push(map.clone());
                             }
+                            #[cfg(feature = "screencopy")]
+                            crate::subscription::SubscriptionSpec::ScreencopyStream(spec) => {
+                                self.capture_stream_subs.push((
+                                    spec.key,
+                                    spec.target.clone(),
+                                    spec.config,
+                                    spec.map.clone(),
+                                ));
+                            }
                             #[cfg(feature = "input-method")]
                             crate::subscription::SubscriptionSpec::InputMethod { map } => {
                                 self.input_method_subs.push(map.clone());
                             }
                             _ => {}
+                        }
+                    }
+                    #[cfg(feature = "screencopy")]
+                    {
+                        let active_keys: Vec<SubscriptionKey> = self
+                            .capture_stream_subs
+                            .iter()
+                            .map(|(k, _, _, _)| *k)
+                            .collect();
+                        let stale_keys: Vec<SubscriptionKey> = self
+                            .capture_stream_assets
+                            .keys()
+                            .filter(|k| !active_keys.contains(k))
+                            .copied()
+                            .collect();
+                        for k in stale_keys {
+                            if let Some(asset) = self.capture_stream_assets.remove(&k) {
+                                self.core.renderer.drop_live_texture(asset.id);
+                                self.core.assets.unload(asset.id);
+                            }
                         }
                     }
                     if !had_caps_subs && !self.capabilities_subs.is_empty() {
@@ -1073,6 +1125,101 @@ impl<A: Application> HeadlessRuntime<A> {
     #[cfg(feature = "screencopy")]
     pub fn set_synthetic_screencopy(&mut self, frame: Option<ScreencopyFrame>) {
         self.synthetic_screencopy = frame;
+    }
+
+    /// Returns metadata for all currently subscribed [`Screencopy::stream`](crate::wayland_ext::Screencopy::stream)
+    /// sessions (`(key, target, config)`).
+    #[cfg(feature = "screencopy")]
+    #[must_use]
+    pub fn active_capture_streams(
+        &self,
+    ) -> Vec<(SubscriptionKey, ScreencopyTarget, CaptureStreamConfig)> {
+        self.capture_stream_subs
+            .iter()
+            .map(|(k, t, c, _)| (*k, t.clone(), *c))
+            .collect()
+    }
+
+    /// Dispatches a synthetic [`CaptureStreamEvent`] directly to active
+    /// [`Screencopy::stream`](crate::wayland_ext::Screencopy::stream) subscribers matching `key`.
+    #[cfg(feature = "screencopy")]
+    pub fn push_capture_stream_event(
+        &mut self,
+        key: impl crate::subscription::IntoSubscriptionKey,
+        event: CaptureStreamEvent,
+    ) {
+        let target_key = key.into_subscription_key();
+        for (k, _, _, map) in &self.capture_stream_subs {
+            if *k == target_key {
+                self.inbox.push_back(map.call(event.clone()));
+            }
+        }
+    }
+
+    /// Injects synthetic raw pixel data into an active headless capture stream, updating its
+    /// reusable dynamic [`ImageAsset`](crate::image::ImageAsset) in place and performing localized
+    /// reconciler invalidation just like live capture.
+    #[cfg(feature = "screencopy")]
+    pub fn push_capture_stream_pixels(
+        &mut self,
+        key: impl crate::subscription::IntoSubscriptionKey,
+        width: u32,
+        height: u32,
+        format: crate::image::RawPixelFormat,
+        data: &[u8],
+        damage: Vec<crate::geometry::BufferRect>,
+    ) -> Result<Option<crate::image::ImageAsset>> {
+        let target_key = key.into_subscription_key();
+        if !self
+            .capture_stream_subs
+            .iter()
+            .any(|(k, _, _, _)| *k == target_key)
+        {
+            return Ok(None);
+        }
+        let rowstride = (width as usize).saturating_mul(format.bytes_per_pixel());
+        let (asset, size_changed) = match self.capture_stream_assets.get(&target_key).copied() {
+            Some(existing) => self.core.assets.update_dynamic_rgba(
+                existing.id,
+                width,
+                height,
+                rowstride,
+                format,
+                data,
+            )?,
+            None => (
+                self.core
+                    .assets
+                    .create_dynamic_rgba(width, height, rowstride, format, data)?,
+                true,
+            ),
+        };
+        self.capture_stream_assets.insert(target_key, asset);
+        let rev = self.core.assets.revision_of(asset.id);
+        let new_dims = size_changed.then_some((width, height));
+        let mut dirty = Vec::new();
+        self.core
+            .reconciler
+            .invalidate_asset_in_place(asset.id, rev, new_dims, &mut dirty);
+
+        let event = CaptureStreamEvent::Frame(CaptureStreamFrame {
+            asset: Some(asset),
+            pixels: None,
+            meta: CaptureFrameMeta::new(
+                width,
+                height,
+                CaptureTransport::Shm,
+                crate::display::OutputTransform::Normal,
+                damage,
+                None,
+            ),
+        });
+        for (k, _, _, map) in &self.capture_stream_subs {
+            if *k == target_key {
+                self.inbox.push_back(map.call(event.clone()));
+            }
+        }
+        Ok(Some(asset))
     }
 
     /// Returns all foreign-toplevel actions recorded via [`EffectCtx`](crate::effect::EffectCtx)

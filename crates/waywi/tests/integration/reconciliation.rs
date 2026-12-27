@@ -1989,12 +1989,16 @@ fn animation_frames_subscription_and_new_surface_props_headless() {
                 Msg::Dnd(_) => {}
                 #[cfg(feature = "screencopy")]
                 Msg::Capture => {
-                    ctx.capture_screen(ScreencopyTarget::Output(Output::Primary), false, |res| {
-                        Msg::Captured(
-                            res.map(|f| f.pixel_rgba(1, 0).unwrap_or([0; 4]))
-                                .map_err(|e| e.to_string()),
-                        )
-                    });
+                    ctx.capture_screen(
+                        ScreencopyTarget::Output(Output::Primary),
+                        ScreencopyOptions::new(),
+                        |res| {
+                            Msg::Captured(
+                                res.map(|f| f.pixel_rgba(1, 0).unwrap_or([0; 4]))
+                                    .map_err(|e| e.to_string()),
+                            )
+                        },
+                    );
                 }
                 #[cfg(feature = "screencopy")]
                 Msg::Captured(r) => state.screencopy_res = Some(r),
@@ -2095,12 +2099,12 @@ fn animation_frames_subscription_and_new_surface_props_headless() {
         );
 
         // Inject synthetic screencopy frame and verify exact pixel delivery.
-        rt.set_synthetic_screencopy(Some(ScreencopyFrame {
-            width: 2,
-            height: 1,
-            stride: 8,
-            rgba: vec![0, 0, 0, 255, 42, 128, 200, 255],
-        }));
+        rt.set_synthetic_screencopy(Some(ScreencopyFrame::from_rgba(
+            2,
+            1,
+            CaptureAlpha::Opaque,
+            vec![0, 0, 0, 255, 42, 128, 200, 255],
+        )));
         rt.enqueue(Msg::Capture);
         rt.step_at(t_done + Duration::from_millis(20)).unwrap();
         rt.step_at(t_done + Duration::from_millis(30)).unwrap();
@@ -3414,7 +3418,7 @@ fn headless_toplevel_screencopy_honors_toplevel_screencopy_capability() {
                 TlScMsg::CaptureById => {
                     ctx.capture_screen(
                         ScreencopyTarget::Toplevel(ForeignToplevelId(9)),
-                        false,
+                        ScreencopyOptions::new(),
                         |res| {
                             TlScMsg::Done(
                                 res.map(|f| f.pixel_rgba(0, 0).unwrap_or([0; 4]))
@@ -3426,7 +3430,7 @@ fn headless_toplevel_screencopy_honors_toplevel_screencopy_capability() {
                 TlScMsg::CaptureByIdent => {
                     ctx.capture_screen(
                         ScreencopyTarget::ToplevelIdentifier("win-abc".into()),
-                        true,
+                        ScreencopyOptions::new().overlay_cursor(true),
                         |res| {
                             TlScMsg::Done(
                                 res.map(|f| f.pixel_rgba(0, 0).unwrap_or([0; 4]))
@@ -3450,12 +3454,12 @@ fn headless_toplevel_screencopy_honors_toplevel_screencopy_capability() {
     caps.set(Capability::Screencopy, true);
     caps.set(Capability::ToplevelScreencopy, false);
     let mut rt = HeadlessRuntime::<TlScApp>::new(caps, vec![OutputInfo::default()]).unwrap();
-    rt.set_synthetic_screencopy(Some(ScreencopyFrame {
-        width: 1,
-        height: 1,
-        stride: 4,
-        rgba: vec![11, 22, 33, 255],
-    }));
+    rt.set_synthetic_screencopy(Some(ScreencopyFrame::from_rgba(
+        1,
+        1,
+        CaptureAlpha::Opaque,
+        vec![11, 22, 33, 255],
+    )));
     rt.enqueue(TlScMsg::CaptureById);
     rt.step().unwrap();
     rt.step().unwrap();

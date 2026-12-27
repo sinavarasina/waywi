@@ -31,7 +31,7 @@ pub use crate::geometry::{
 #[cfg(feature = "idle-notify")]
 pub use crate::idle::{Idle, IdleEvent};
 pub use crate::image::{
-    AssetId, AssetRetention, Image, ImageAsset, ImageFilter, ImageFit, SourceRect,
+    AssetId, AssetRetention, Image, ImageAsset, ImageFilter, ImageFit, RawPixelFormat, SourceRect,
 };
 pub use crate::input::{
     CursorShape, DndAction, DndEvent, ElementKey, ElementProps, FocusEvent, FocusState,
@@ -74,6 +74,12 @@ pub use crate::text::{
 pub use crate::timer::Timer;
 #[cfg(feature = "gamma-control")]
 pub use crate::wayland_ext::GammaRamp;
+#[cfg(feature = "screencopy")]
+pub use crate::wayland_ext::{
+    CaptureAlpha, CaptureFrameMeta, CaptureOutputMode, CaptureStreamConfig, CaptureStreamEvent,
+    CaptureStreamFrame, CaptureTransport, CaptureTransportPreference, Screencopy, ScreencopyFrame,
+    ScreencopyOptions, ScreencopyTarget,
+};
 #[cfg(feature = "ext-workspace")]
 pub use crate::wayland_ext::{
     ExtWorkspace, ExtWorkspaceCapabilities, ExtWorkspaceGroupId, ExtWorkspaceGroupInfo,
@@ -90,8 +96,6 @@ pub use crate::wayland_ext::{
 };
 #[cfg(feature = "output-power")]
 pub use crate::wayland_ext::{OutputPower, OutputPowerEvent, OutputPowerMode};
-#[cfg(feature = "screencopy")]
-pub use crate::wayland_ext::{ScreencopyFrame, ScreencopyTarget};
 #[cfg(feature = "session-lock")]
 pub use crate::wayland_ext::{SessionLock, SessionLockEvent};
 

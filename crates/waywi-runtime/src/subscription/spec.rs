@@ -8,6 +8,16 @@ use crate::arena::{FrameSharedFn, FrameVec};
 
 use super::key::SubscriptionKey;
 
+/// Boxed payload for [`SubscriptionSpec::ScreencopyStream`] so the enum stays compact.
+#[cfg(feature = "screencopy")]
+#[derive(Clone)]
+pub(crate) struct ScreencopyStreamSpec<M> {
+    pub(crate) key: SubscriptionKey,
+    pub(crate) target: crate::wayland_ext::ScreencopyTarget,
+    pub(crate) config: crate::wayland_ext::CaptureStreamConfig,
+    pub(crate) map: FrameSharedFn<crate::wayland_ext::CaptureStreamEvent, M>,
+}
+
 /// Boxed payload for [`SubscriptionSpec::AudioCapture`] so the enum stays compact.
 #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
 #[derive(Clone)]
@@ -181,6 +191,8 @@ pub(crate) enum SubscriptionSpec<M> {
     SessionLock {
         map: FrameSharedFn<crate::wayland_ext::SessionLockEvent, M>,
     },
+    #[cfg(feature = "screencopy")]
+    ScreencopyStream(Box<ScreencopyStreamSpec<M>>),
     #[cfg(feature = "output-power")]
     OutputPower {
         map: FrameSharedFn<crate::wayland_ext::OutputPowerEvent, M>,
@@ -580,6 +592,21 @@ impl<M: 'static> Subscription<M> {
                         SubscriptionSpec::PamAuth(Box::new(PamAuthSpec {
                             options,
                             initial_response,
+                            map: compose(mapper, map),
+                        }))
+                    }
+                    #[cfg(feature = "screencopy")]
+                    SubscriptionSpec::ScreencopyStream(spec) => {
+                        let ScreencopyStreamSpec {
+                            key,
+                            target,
+                            config,
+                            map,
+                        } = *spec;
+                        SubscriptionSpec::ScreencopyStream(Box::new(ScreencopyStreamSpec {
+                            key,
+                            target,
+                            config,
                             map: compose(mapper, map),
                         }))
                     }

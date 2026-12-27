@@ -35,6 +35,52 @@ pub(crate) fn collect_sources<M: Clone + 'static>(
         }
     }
 
+    #[cfg(feature = "screencopy")]
+    {
+        rt.capture_streams.tick_rate_limits(now, wl, &rt.qh);
+        let mut completions = Vec::new();
+        rt.capture_streams
+            .decode_worker
+            .drain_completions(&mut completions);
+        if !completions.is_empty() {
+            let mut guard = rt.inbox.borrow_mut();
+            for item in completions {
+                match item {
+                    crate::app::capture_stream::DecodeCompletion::OneShot { request_id, frame } => {
+                        if let Some(cb) = rt.pending_screencopy_callbacks.remove(&request_id) {
+                            guard.messages.push_back(cb(Ok(frame)));
+                        }
+                    }
+                    crate::app::capture_stream::DecodeCompletion::StreamFrame {
+                        stream_id,
+                        slot_id,
+                        decoded,
+                        transform,
+                        damage,
+                        presentation_time_ns,
+                        output_mode,
+                    } => {
+                        rt.capture_streams.on_shm_decoded(
+                            stream_id,
+                            slot_id,
+                            decoded,
+                            transform,
+                            damage,
+                            presentation_time_ns,
+                            output_mode,
+                            wl,
+                            &rt.qh,
+                            &mut rt.core.renderer,
+                            &mut rt.core.assets,
+                            &mut rt.core.reconciler,
+                            &mut guard.messages,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let mut guard = rt.inbox.borrow_mut();
     let LoopInbox {
         messages,

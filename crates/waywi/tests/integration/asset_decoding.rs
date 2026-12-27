@@ -227,10 +227,13 @@ fn raw_rgb_and_rgba_images_support_rowstride_and_premultiplication() {
                 200, 100, 50, 128, 255, 255, 255, 255, 0, 0, // row 0 + pad
                 10, 20, 30, 0, 40, 80, 120, 255, 0, 0, // row 1 + optional pad
             ];
-            let rgba_ok = Some(ctx.load_rgba_image(2, 2, 10, true, &padded_rgba)?);
+            let rgba_ok =
+                Some(ctx.load_raw_image(2, 2, 10, RawPixelFormat::Rgba8Straight, &padded_rgba)?);
             let rgb = vec![10, 20, 30, 40, 50, 60];
-            let rgb_ok = Some(ctx.load_rgba_image(2, 1, 6, false, &rgb)?);
-            let short_err = ctx.load_rgba_image(4, 4, 16, true, &[0u8; 8]).err();
+            let rgb_ok = Some(ctx.load_raw_image(2, 1, 6, RawPixelFormat::Rgb8, &rgb)?);
+            let short_err = ctx
+                .load_raw_image(4, 4, 16, RawPixelFormat::Rgba8Straight, &[0u8; 8])
+                .err();
             Ok(RawState {
                 rgba_ok,
                 rgb_ok,
@@ -366,7 +369,13 @@ fn reclaim_after_present_file_and_bytes_redecode_on_resize_and_reload() {
                 Some(AssetRetention::ReclaimAfterPresent)
             );
 
-            let raw = ctx.load_rgba_image(1, 1, 4, true, &[255, 255, 255, 255])?;
+            let raw = ctx.load_raw_image(
+                1,
+                1,
+                4,
+                RawPixelFormat::Rgba8Straight,
+                &[255, 255, 255, 255],
+            )?;
             let raw_reclaim_rejected =
                 !ctx.set_image_retention(raw, AssetRetention::ReclaimAfterPresent);
             let raw_evict_rejected = !ctx.evict_image_pixels(raw);
@@ -671,5 +680,308 @@ fn reclaim_after_present_sized_svg_preserves_scaled_dimensions() {
     assert_eq!(buf.len(), 64 * 48 * 4);
     assert_eq!(&buf[0..4], &[255, 0, 0, 255]);
     assert!(!rt.asset_pixels_resident(svg));
+    assert_eq!(rt.decoded_asset_bytes(), 0);
+}
+
+#[cfg(feature = "renderer-software")]
+#[test]
+fn dynamic_image_lifecycle_updates_in_place_supports_subrect_and_does_not_deduplicate() {
+    struct DynApp;
+    struct DynState {
+        live_a: ImageAsset,
+        live_b: ImageAsset,
+    }
+    #[derive(Clone)]
+    enum Msg {
+        UpdateFullBlue,
+        UpdateSubrectGreen,
+        Resize4x4White,
+    }
+
+    impl Application for DynApp {
+        type State = DynState;
+        type Message = Msg;
+
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            let red = [255u8, 0, 0, 255].repeat(4);
+            let live_a = ctx.create_dynamic_image(2, 2, 8, RawPixelFormat::Rgba8Straight, &red)?;
+            // Regression check: identical pixel content for a second dynamic image MUST get a
+            // distinct AssetId so mutating one stream never aliases another.
+            let live_b = ctx.create_dynamic_image(2, 2, 8, RawPixelFormat::Rgba8Straight, &red)?;
+            Ok(DynState { live_a, live_b })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::UpdateFullBlue => {
+                    let blue = [0u8, 0, 255, 255].repeat(4);
+                    state.live_a = ctx.update_dynamic_image(
+                        state.live_a,
+                        2,
+                        2,
+                        8,
+                        RawPixelFormat::Rgba8Straight,
+                        &blue,
+                    )?;
+                }
+                Msg::UpdateSubrectGreen => {
+                    let green_px = [0u8, 255, 0, 255];
+                    ctx.update_dynamic_image_region(
+                        state.live_a,
+                        BufferRect {
+                            x: 1,
+                            y: 0,
+                            width: 1,
+                            height: 1,
+                        },
+                        4,
+                        RawPixelFormat::Rgba8Straight,
+                        &green_px,
+                    )?;
+                }
+                Msg::Resize4x4White => {
+                    let white = [255u8, 255, 255, 255].repeat(16);
+                    state.live_a = ctx.update_dynamic_image(
+                        state.live_a,
+                        4,
+                        4,
+                        16,
+                        RawPixelFormat::Rgba8Straight,
+                        &white,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut out = Surfaces::new();
+            out.push(
+                Surface::window("dyn-win")
+                    .size((20.logical_px(), 10.logical_px()))
+                    .child(
+                        row()
+                            .size(Size::fill())
+                            .child(container().width(8.logical_px()).height(10.logical_px()))
+                            .child(
+                                Image::new(state.live_a)
+                                    .width(2.logical_px())
+                                    .height(2.logical_px())
+                                    .fit(ImageFit::Fill),
+                            ),
+                    ),
+            );
+            out
+        }
+    }
+
+    let mut rt = HeadlessRuntime::<DynApp>::new_with_renderer(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+        RendererPreference::Software,
+    )
+    .unwrap();
+
+    let id_a = rt.state().live_a.id;
+    let id_b = rt.state().live_b.id;
+    assert_ne!(id_a, id_b, "dynamic images must never deduplicate by hash");
+
+    // Helper: read BGRA pixel at (x, y) in 20x10 window.
+    let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 20 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+
+    // Initial render: red at (8, 0) -> BGRA [0, 0, 255, 255].
+    let buf0 = rt.rendered_buffer("dyn-win").unwrap();
+    assert_eq!(px_at(buf0, 8, 0), [0, 0, 255, 255]);
+
+    // Full in-place update to blue -> same AssetId, localized dirty rect around (8, 0, 2, 2).
+    rt.enqueue(Msg::UpdateFullBlue);
+    rt.step().unwrap();
+    assert_eq!(rt.state().live_a.id, id_a);
+    let dirty = rt.surface_last_dirty_rects("dyn-win");
+    assert!(!dirty.is_empty());
+    assert!(
+        dirty.iter().all(|r| r.x.0 >= 7.5 && r.width.0 <= 2.5),
+        "expected localized dirty rect on Image bounds only, got {dirty:?}"
+    );
+    let buf1 = rt.rendered_buffer("dyn-win").unwrap();
+    assert_eq!(px_at(buf1, 8, 0), [255, 0, 0, 255]);
+    assert_eq!(px_at(buf1, 9, 0), [255, 0, 0, 255]);
+
+    // Sub-rect update at (1, 0) to green -> pixel (9, 0) turns green while (8, 0) stays blue!
+    rt.enqueue(Msg::UpdateSubrectGreen);
+    rt.step().unwrap();
+    let buf2 = rt.rendered_buffer("dyn-win").unwrap();
+    assert_eq!(px_at(buf2, 8, 0), [255, 0, 0, 255]);
+    assert_eq!(px_at(buf2, 9, 0), [0, 255, 0, 255]);
+
+    // Resize to 4x4 white -> stable AssetId, updated dimensions, rendered white.
+    rt.enqueue(Msg::Resize4x4White);
+    rt.step().unwrap();
+    assert_eq!(rt.state().live_a.id, id_a);
+    assert_eq!((rt.state().live_a.width, rt.state().live_a.height), (4, 4));
+    let buf3 = rt.rendered_buffer("dyn-win").unwrap();
+    assert_eq!(px_at(buf3, 8, 0), [255, 255, 255, 255]);
+}
+
+#[cfg(all(feature = "screencopy", feature = "renderer-software"))]
+#[test]
+fn headless_capture_stream_live_image_updates_and_cleans_up_on_unsubscribe() {
+    struct StreamApp;
+    struct StreamState {
+        streaming: bool,
+        live_asset: Option<ImageAsset>,
+        frames_seen: usize,
+        last_transport: Option<CaptureTransport>,
+    }
+    #[derive(Clone)]
+    enum Msg {
+        Stream(CaptureStreamEvent),
+        StopStream,
+    }
+
+    impl Application for StreamApp {
+        type State = StreamState;
+        type Message = Msg;
+
+        fn init(_: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            Ok(StreamState {
+                streaming: true,
+                live_asset: None,
+                frames_seen: 0,
+                last_transport: None,
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            _: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::Stream(CaptureStreamEvent::Frame(frame)) => {
+                    state.live_asset = frame.asset;
+                    state.frames_seen += 1;
+                    state.last_transport = Some(frame.meta.transport);
+                }
+                Msg::Stream(_) => {}
+                Msg::StopStream => {
+                    state.streaming = false;
+                    state.live_asset = None;
+                }
+            }
+            Ok(())
+        }
+
+        fn subscriptions(state: &Self::State) -> Subscriptions<Self::Message> {
+            let mut s = Subscriptions::new();
+            if state.streaming {
+                s.push(Screencopy::stream(
+                    "preview",
+                    ScreencopyTarget::Output(Output::primary()),
+                    CaptureStreamConfig::new(),
+                    Msg::Stream,
+                ));
+            }
+            s
+        }
+
+        fn view(state: &Self::State) -> Surfaces<Self::Message> {
+            let mut out = Surfaces::new();
+            let mut root = row()
+                .size(Size::fill())
+                .child(container().width(6.logical_px()).height(8.logical_px()));
+            if let Some(asset) = state.live_asset {
+                root = root.child(
+                    Image::new(asset)
+                        .width(2.logical_px())
+                        .height(2.logical_px())
+                        .fit(ImageFit::Fill),
+                );
+            }
+            out.push(
+                Surface::window("stream-win")
+                    .size((16.logical_px(), 8.logical_px()))
+                    .child(root),
+            );
+            out
+        }
+    }
+
+    let mut rt = HeadlessRuntime::<StreamApp>::new_with_renderer(
+        Capabilities::from_compile_features(),
+        vec![OutputInfo::default()],
+        RendererPreference::Software,
+    )
+    .unwrap();
+    assert_eq!(rt.active_capture_streams().len(), 1);
+
+    let red = [255u8, 0, 0, 255].repeat(4);
+    let a1 = rt
+        .push_capture_stream_pixels(
+            "preview",
+            2,
+            2,
+            RawPixelFormat::Rgba8Straight,
+            &red,
+            vec![BufferRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            }],
+        )
+        .unwrap()
+        .expect("stream active");
+    rt.step().unwrap();
+    assert_eq!(rt.state().frames_seen, 1);
+    assert_eq!(rt.state().live_asset.map(|a| a.id), Some(a1.id));
+    assert_eq!(rt.state().last_transport, Some(CaptureTransport::Shm));
+
+    let px_at = |buf: &[u8], x: usize, y: usize| -> [u8; 4] {
+        let i = (y * 16 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    assert_eq!(
+        px_at(rt.rendered_buffer("stream-win").unwrap(), 6, 0),
+        [0, 0, 255, 255]
+    );
+
+    // Second frame reuses the exact same AssetId and dirties only the Image bounds.
+    let green = [0u8, 255, 0, 255].repeat(4);
+    let a2 = rt
+        .push_capture_stream_pixels(
+            "preview",
+            2,
+            2,
+            RawPixelFormat::Rgba8Straight,
+            &green,
+            vec![BufferRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            }],
+        )
+        .unwrap()
+        .expect("stream active");
+    assert_eq!(a2.id, a1.id);
+    rt.step().unwrap();
+    assert_eq!(rt.state().frames_seen, 2);
+    assert_eq!(
+        px_at(rt.rendered_buffer("stream-win").unwrap(), 6, 0),
+        [0, 255, 0, 255]
+    );
+
+    // Unsubscribing clears the active stream and frees its live asset from RAM.
+    rt.enqueue(Msg::StopStream);
+    rt.step().unwrap();
+    assert!(rt.active_capture_streams().is_empty());
     assert_eq!(rt.decoded_asset_bytes(), 0);
 }

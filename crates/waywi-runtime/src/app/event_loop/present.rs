@@ -222,6 +222,15 @@ fn sync_view_and_subscriptions<A: Application>(
             #[cfg(feature = "output-power")]
             let _ =
                 wl.sync_output_power_subscription(!rt.sub_mgr.output_power_subs.is_empty(), &rt.qh);
+            #[cfg(feature = "screencopy")]
+            rt.capture_streams.sync(
+                &rt.sub_mgr.capture_stream_subs,
+                wl,
+                &rt.qh,
+                &mut rt.core.renderer,
+                &mut rt.core.assets,
+                &mut rt.inbox.borrow_mut().messages,
+            );
             #[cfg(feature = "input-method")]
             wl.sync_input_method_subscription(!rt.sub_mgr.input_method_subs.is_empty(), &rt.qh);
             #[cfg(feature = "clipboard")]
@@ -552,9 +561,16 @@ pub(crate) fn compute_wakeup_timeout<M: Clone + 'static>(
         return Some(Duration::ZERO);
     }
     let now_sleep = Instant::now();
-    rt.core
-        .next_core_deadline(now_sleep)
-        .map(|dl| dl.saturating_duration_since(now_sleep))
+    let core_dl = rt.core.next_core_deadline(now_sleep);
+    #[cfg(feature = "screencopy")]
+    let earliest = match (core_dl, rt.capture_streams.earliest_resume_deadline()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    #[cfg(not(feature = "screencopy"))]
+    let earliest = core_dl;
+    earliest.map(|dl| dl.saturating_duration_since(now_sleep))
 }
 
 /// Graceful teardown: destroy all mapped surfaces (popups first), clean up subscriptions, and flush Wayland.
@@ -567,6 +583,9 @@ pub(crate) fn shutdown_surfaces<M: Clone + 'static>(
     for rk in order_keys_children_first(wl, &active_keys) {
         teardown_surface(rt, wl, rk, true);
     }
+    #[cfg(feature = "screencopy")]
+    rt.capture_streams
+        .cleanup_all(wl, &mut rt.core.renderer, &mut rt.core.assets);
     wl.cleanup_loop_sources();
     rt.sub_mgr.cleanup(&rt.loop_handle);
     rt.core.system_samplers.stop_worker();

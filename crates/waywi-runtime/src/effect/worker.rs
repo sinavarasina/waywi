@@ -214,9 +214,13 @@ impl AsyncAssetWorker {
                                     };
                                     decode_image_bytes_sized(bytes, format, eff, revision)
                                 }
-                                AssetSource::RawPixels => Err(WaywiError::asset_decode(format!(
-                                    "raw pixel asset {asset_id:?} cannot be re-decoded"
-                                ))),
+                                AssetSource::RawPixels
+                                | AssetSource::DynamicRgba
+                                | AssetSource::GpuExternal => {
+                                    Err(WaywiError::asset_decode(format!(
+                                        "live/raw pixel asset {asset_id:?} cannot be re-decoded"
+                                    )))
+                                }
                             };
                             AsyncAssetCompletion::Redecoded { asset_id, decoded }
                         }

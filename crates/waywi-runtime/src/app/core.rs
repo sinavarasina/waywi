@@ -51,9 +51,10 @@ pub(crate) struct EffectPostWork<M> {
     #[cfg(feature = "screencopy")]
     pub(crate) screencopy_requests: Vec<(
         crate::wayland_ext::ScreencopyTarget,
-        bool,
+        crate::wayland_ext::ScreencopyOptions,
         ScreencopyCallback<M>,
     )>,
+    pub(crate) dynamic_dirty_surfaces: Vec<RetainedSurfaceKey>,
     #[cfg(feature = "foreign-toplevel")]
     pub(crate) toplevel_actions: Vec<ForeignToplevelAction>,
     #[cfg(feature = "ext-workspace")]
@@ -236,7 +237,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
         let mut pending_after: Vec<(Duration, M)> = Vec::new();
         let mut pending_asset_jobs = Vec::new();
         let mut pending_blocking_tasks = Vec::new();
-        let mut reloaded_assets: Vec<(AssetId, u64)> = Vec::new();
+        let mut reloaded_assets: Vec<crate::effect::context::ReloadedAssetUpdate> = Vec::new();
+        let mut dynamic_asset_updates: Vec<crate::effect::context::DynamicAssetUpdate> = Vec::new();
         let mut evicted_assets: Vec<AssetId> = Vec::new();
         let mut activation_requests = Vec::new();
         let mut surface_activations = Vec::new();
@@ -285,6 +287,7 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 system: &mut self.system,
                 pending_after: &mut pending_after,
                 reloaded_assets: &mut reloaded_assets,
+                dynamic_asset_updates: &mut dynamic_asset_updates,
                 evicted_assets: &mut evicted_assets,
                 pending_activation_requests: &mut activation_requests,
                 pending_surface_activations: &mut surface_activations,
@@ -356,8 +359,27 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 self.task_worker.submit(job_id, job);
             }
         }
-        for (aid, rev) in reloaded_assets {
-            self.reconciler.invalidate_asset(aid, rev);
+        for (aid, rev, new_dims) in reloaded_assets {
+            self.reconciler.invalidate_asset(aid, rev, new_dims);
+        }
+        let mut dynamic_dirty_surfaces = Vec::new();
+        for (aid, rev, new_dims, damage) in dynamic_asset_updates {
+            if let Some(img) = self.assets.get(aid) {
+                self.renderer.sync_dynamic_rgba(
+                    aid,
+                    img.width,
+                    img.height,
+                    img.pixels.as_ref(),
+                    damage,
+                    crate::image::ImageFilter::Bilinear,
+                );
+            }
+            self.reconciler.invalidate_asset_in_place(
+                aid,
+                rev,
+                new_dims,
+                &mut dynamic_dirty_surfaces,
+            );
         }
         for aid in evicted_assets {
             self.renderer.evict_asset(aid);
@@ -388,6 +410,7 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 surface_activations,
                 #[cfg(feature = "screencopy")]
                 screencopy_requests,
+                dynamic_dirty_surfaces,
                 #[cfg(feature = "foreign-toplevel")]
                 toplevel_actions,
                 #[cfg(feature = "ext-workspace")]

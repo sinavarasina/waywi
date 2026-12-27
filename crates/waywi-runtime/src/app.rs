@@ -1,3 +1,5 @@
+#[cfg(feature = "screencopy")]
+pub(crate) mod capture_stream;
 pub(crate) mod core;
 pub(crate) mod event_loop;
 pub mod headless;
