@@ -270,6 +270,7 @@ pub(crate) fn update_asset_rev_in_list<M>(
     list: ChildList,
     asset_id: AssetId,
     new_rev: u64,
+    new_dims: Option<(u32, u32)>,
 ) -> bool {
     let mut hit = false;
     let mut cur = list.first;
@@ -282,6 +283,10 @@ pub(crate) fn update_asset_rev_in_list<M>(
                 ..
             }) if asset.id == asset_id => {
                 *asset_revision = new_rev;
+                if let Some((w, h)) = new_dims {
+                    asset.width = w;
+                    asset.height = h;
+                }
                 hit = true;
             }
             Some(RetainedVisual::Sprite {
@@ -290,12 +295,18 @@ pub(crate) fn update_asset_rev_in_list<M>(
                 ..
             }) if sheet.asset.id == asset_id => {
                 *asset_revision = new_rev;
+                if let Some((w, h)) = new_dims {
+                    sheet.asset.width = w;
+                    sheet.asset.height = h;
+                }
                 hit = true;
             }
             _ => {}
         }
         let children = arena.child_list(link);
-        if !children.is_empty() && update_asset_rev_in_list(arena, children, asset_id, new_rev) {
+        if !children.is_empty()
+            && update_asset_rev_in_list(arena, children, asset_id, new_rev, new_dims)
+        {
             hit = true;
         }
         cur = arena.next_sibling(link);

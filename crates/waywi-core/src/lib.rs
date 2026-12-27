@@ -7,6 +7,7 @@
 pub mod arena;
 pub mod asset;
 pub mod capabilities;
+pub mod capture;
 pub mod color;
 pub mod desktop_app;
 pub mod display;
@@ -25,8 +26,12 @@ pub mod sync;
 pub mod timer_math;
 pub mod uri;
 
-pub use asset::{AssetId, ImageAsset, ImageFilter, ImageFit, SourceRect};
+pub use asset::{AssetId, ImageAsset, ImageFilter, ImageFit, RawPixelFormat, SourceRect};
 pub use capabilities::{Capabilities, Capability};
+pub use capture::{
+    CaptureAlpha, CaptureFrameMeta, CaptureOutputMode, CaptureTransport,
+    CaptureTransportPreference, DmabufBufferSpec, DmabufPlane,
+};
 pub use color::{Color, NormalizedPoint, Oklab};
 pub use desktop_app::DbusActivatableApp;
 pub use display::{
@@ -62,7 +67,14 @@ const _: () = {
     assert_send_sync::<SubscriptionKey>();
     assert_send_sync::<AssetId>();
     assert_send_sync::<ImageAsset>();
+    assert_send_sync::<RawPixelFormat>();
     assert_send_sync::<SourceRect>();
+    assert_send_sync::<CaptureTransport>();
+    assert_send_sync::<CaptureTransportPreference>();
+    assert_send_sync::<CaptureAlpha>();
+    assert_send_sync::<CaptureOutputMode>();
+    assert_send_sync::<CaptureFrameMeta>();
+    assert_send_sync::<DmabufBufferSpec>();
     assert_send_sync::<SoundId>();
     assert_send_sync::<SoundAsset>();
     assert_send_sync::<SoundPlay>();

@@ -82,6 +82,8 @@ pub enum Capability {
     SessionLock,
     /// Wayland screen/output pixel capture (`ext_image_copy_capture_v1` or `zwlr_screencopy_manager_v1`, `screencopy` feature).
     Screencopy,
+    /// Zero-copy GPU DMA-BUF screen capture (`screencopy` + `renderer-gpu` + Vulkan DMA-BUF import + `zwp_linux_dmabuf_v1` + `libgbm`).
+    ScreencopyDmabuf,
     /// Wayland per-window pixel capture (`ext_image_copy_capture_v1` +
     /// `ext_foreign_toplevel_image_capture_source_manager_v1` + `ext_foreign_toplevel_list_v1`,
     /// requiring both `screencopy` and `foreign-toplevel` features).

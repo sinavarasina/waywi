@@ -68,6 +68,30 @@ impl From<(u32, u32, u32, u32)> for SourceRect {
     }
 }
 
+/// Pixel layout and alpha encoding for raw uncompressed image uploads.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RawPixelFormat {
+    /// Packed 24-bit RGB (`[R, G, B]`, 3 bytes per pixel, opaque).
+    Rgb8,
+    /// Straight (unpremultiplied) 32-bit RGBA (`[R, G, B, A]`, 4 bytes per pixel).
+    Rgba8Straight,
+    /// Premultiplied 32-bit RGBA (`[R*A, G*A, B*A, A]`, 4 bytes per pixel).
+    Rgba8Premultiplied,
+}
+
+impl RawPixelFormat {
+    /// Returns the number of bytes per pixel for this raw pixel layout.
+    #[inline]
+    #[must_use]
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgb8 => 3,
+            Self::Rgba8Straight | Self::Rgba8Premultiplied => 4,
+        }
+    }
+}
+
 /// Resampling filter used when scaling or transforming an image or sprite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ImageFilter {

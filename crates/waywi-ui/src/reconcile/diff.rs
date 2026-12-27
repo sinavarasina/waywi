@@ -828,13 +828,72 @@ impl<M: Clone + 'static> Reconciler<M> {
         }
     }
 
-    /// Marks every surface referencing `asset_id` for a full redraw (used after `ctx.reload_asset`).
-    pub fn invalidate_asset(&mut self, asset_id: AssetId, new_rev: u64) {
+    /// Updates cached revisions/dimensions for `asset_id` in place and dirties only the
+    /// `world_bounds` of referencing `Image` nodes (without forcing `full_redraw` or rebuilding
+    /// `hit_nodes` when dimensions are unchanged).
+    ///
+    /// Appends every affected [`RetainedSurfaceKey`] to `out_dirty_surfaces` so live Wayland
+    /// hosts can forward localized buffer damage immediately.
+    pub fn invalidate_asset_in_place(
+        &mut self,
+        asset_id: AssetId,
+        new_rev: u64,
+        new_dims: Option<(u32, u32)>,
+        out_dirty_surfaces: &mut Vec<RetainedSurfaceKey>,
+    ) {
+        let Self {
+            surfaces, arena, ..
+        } = self;
+        for (&rk, surface) in surfaces {
+            if !update_asset_rev_in_list(arena, surface.roots, asset_id, new_rev, new_dims) {
+                continue;
+            }
+            let mut matched_cmd = false;
+            for cmd in &mut surface.commands {
+                if let PaintPayload::Image {
+                    asset,
+                    asset_revision,
+                    ..
+                } = &mut cmd.payload
+                    && asset.id == asset_id
+                {
+                    *asset_revision = new_rev;
+                    if let Some((w, h)) = new_dims {
+                        asset.width = w;
+                        asset.height = h;
+                    }
+                    surface.dirty_logical_rects.push(cmd.world_bounds);
+                    matched_cmd = true;
+                }
+            }
+            if matched_cmd {
+                surface.needs_redraw = true;
+                if !out_dirty_surfaces.contains(&rk) {
+                    out_dirty_surfaces.push(rk);
+                }
+            }
+        }
+    }
+
+    /// Marks every surface referencing `asset_id` for redraw (used after `ctx.reload_image`),
+    /// propagating updated dimensions and falling back to localized dirty bounds when the asset
+    /// dimensions did not change.
+    pub fn invalidate_asset(
+        &mut self,
+        asset_id: AssetId,
+        new_rev: u64,
+        new_dims: Option<(u32, u32)>,
+    ) {
+        if new_dims.is_none() {
+            let mut dirty = Vec::new();
+            self.invalidate_asset_in_place(asset_id, new_rev, None, &mut dirty);
+            return;
+        }
         let Self {
             surfaces, arena, ..
         } = self;
         for surface in surfaces.values_mut() {
-            if update_asset_rev_in_list(arena, surface.roots, asset_id, new_rev) {
+            if update_asset_rev_in_list(arena, surface.roots, asset_id, new_rev, new_dims) {
                 surface.commands.clear();
                 surface.hit_nodes.clear();
                 surface.has_custom_cursors = collect_draw_and_hit(

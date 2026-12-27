@@ -349,3 +349,61 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn invalidate_asset_in_place_dirties_only_image_bounds_without_full_redraw_or_hit_rebuild() {
+    use waywi_core::asset::{AssetId, ImageAsset};
+    use waywi_ui::elements::image;
+
+    let outputs = default_outputs();
+    let mut reconciler = Reconciler::<&'static str>::new();
+    let mut memo_store = MemoStore::default();
+    let live = ImageAsset {
+        id: AssetId(77),
+        width: 32,
+        height: 24,
+    };
+
+    let report = reconcile_once(&mut reconciler, &mut memo_store, &outputs, || {
+        Surfaces::one(
+            WindowSurface::new("preview-win")
+                .size((px(200.0), px(120.0)))
+                .child(
+                    row()
+                        .size(Size::fill())
+                        .child(container().width(px(40.0)).height(px(24.0)))
+                        .child(image(live).width(px(32.0)).height(px(24.0))),
+                ),
+        )
+    });
+
+    let rk = report.created_surfaces[0];
+    let hit_seq_before = {
+        let surf = reconciler.surfaces.get_mut(&rk).expect("surface present");
+        surf.dirty_logical_rects.clear();
+        surf.full_redraw = false;
+        surf.needs_redraw = false;
+        surf.hit_layout_seq
+    };
+
+    let mut dirty_surfaces = Vec::new();
+    reconciler.invalidate_asset_in_place(live.id, 9, None, &mut dirty_surfaces);
+    assert_eq!(dirty_surfaces, vec![rk]);
+
+    let surf = &reconciler.surfaces[&rk];
+    assert!(surf.needs_redraw);
+    assert!(
+        !surf.full_redraw,
+        "in-place same-size asset update must not trigger full_redraw"
+    );
+    assert_eq!(
+        surf.hit_layout_seq, hit_seq_before,
+        "in-place same-size asset update must not rebuild hit_nodes"
+    );
+    assert_eq!(surf.dirty_logical_rects.len(), 1);
+    let dirty = surf.dirty_logical_rects[0];
+    assert!((dirty.x.0 - 40.0).abs() < 0.01);
+    assert!((dirty.y.0 - 0.0).abs() < 0.01);
+    assert!((dirty.width.0 - 32.0).abs() < 0.01);
+    assert!((dirty.height.0 - 24.0).abs() < 0.01);
+}
