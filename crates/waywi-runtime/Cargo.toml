@@ -44,12 +44,14 @@ pointer-constraints = ["waywi-wayland/pointer-constraints"]
 background-effect = ["waywi-wayland/background-effect"]
 toplevel-icon = ["waywi-wayland/toplevel-icon"]
 gamma-control = ["waywi-wayland/gamma-control"]
+output-power = ["waywi-wayland/output-power"]
 color-management = ["waywi-wayland/color-management"]
 control-ipc = ["dep:waywi-control", "calloop/signals"]
 hyprland-ipc = ["dep:waywi-compositor", "waywi-compositor/hyprland-ipc"]
 sway-ipc = ["dep:waywi-compositor", "waywi-compositor/sway-ipc"]
 dbus = ["dep:waywi-dbus"]
 global-shortcuts = ["dbus", "waywi-dbus/global-shortcuts"]
+pam = ["dep:waywi-pam"]
 accessibility = ["dep:waywi-accessibility"]
 accessibility-raw = ["accessibility", "waywi-accessibility/accessibility-raw"]
 pipewire = ["dep:waywi-audio", "waywi-audio/pipewire"]
@@ -73,6 +75,7 @@ waywi-audio = { workspace = true, default-features = false, optional = true }
 waywi-control = { workspace = true, optional = true }
 waywi-compositor = { workspace = true, default-features = false, optional = true }
 waywi-dbus = { workspace = true, default-features = false, optional = true }
+waywi-pam = { workspace = true, optional = true }
 waywi-accessibility = { workspace = true, optional = true }
 
 [dev-dependencies]

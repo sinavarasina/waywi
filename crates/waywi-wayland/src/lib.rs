@@ -33,6 +33,8 @@ pub mod input_method;
 pub mod keyboard_layout;
 pub mod layer_shell;
 pub mod output;
+#[cfg(feature = "output-power")]
+pub mod output_power;
 pub mod pipe_io;
 #[cfg(feature = "pointer-constraints")]
 pub mod pointer_constraints;
@@ -61,6 +63,8 @@ pub use self::actions::ExtWorkspaceAction;
 pub use self::actions::ForeignToplevelAction;
 #[cfg(feature = "gamma-control")]
 pub use self::actions::GammaAction;
+#[cfg(feature = "output-power")]
+pub use self::actions::OutputPowerAction;
 #[cfg(feature = "virtual-keyboard")]
 pub use self::actions::VirtualKeyboardAction;
 pub use self::connection::WaylandState;

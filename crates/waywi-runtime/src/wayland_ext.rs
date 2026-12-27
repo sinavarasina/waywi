@@ -4,6 +4,7 @@
     feature = "session-lock",
     feature = "foreign-toplevel",
     feature = "ext-workspace",
+    feature = "output-power",
     feature = "input-method"
 ))]
 use crate::arena::FrameSharedFn;
@@ -11,6 +12,7 @@ use crate::arena::FrameSharedFn;
     feature = "session-lock",
     feature = "foreign-toplevel",
     feature = "ext-workspace",
+    feature = "output-power",
     feature = "input-method"
 ))]
 use crate::subscription::{Subscription, SubscriptionSpec};
@@ -32,6 +34,8 @@ pub use waywi_wayland::ext::{GammaRamp, kelvin_to_rgb_multipliers};
 pub use waywi_wayland::ext::{
     InputMethodEvent, InputMethodState, InputMethodTextChangeCause, InputMethodUpdate,
 };
+#[cfg(feature = "output-power")]
+pub use waywi_wayland::ext::{OutputPowerEvent, OutputPowerMode};
 #[cfg(feature = "screencopy")]
 pub use waywi_wayland::ext::{ScreencopyFrame, ScreencopyTarget};
 
@@ -85,6 +89,23 @@ impl ExtWorkspace {
     ) -> Subscription<M> {
         Subscription {
             spec: SubscriptionSpec::ExtWorkspace {
+                map: FrameSharedFn::new(map),
+            },
+        }
+    }
+}
+
+/// Subscription factory for `zwlr_output_power_management_v1` display DPMS state changes.
+#[cfg(feature = "output-power")]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutputPower;
+
+#[cfg(feature = "output-power")]
+impl OutputPower {
+    /// Subscribes to per-output [`OutputPowerEvent`] notifications (`ModeChanged` / `Failed`).
+    pub fn subscribe<M: 'static>(map: impl Fn(OutputPowerEvent) -> M + 'static) -> Subscription<M> {
+        Subscription {
+            spec: SubscriptionSpec::OutputPower {
                 map: FrameSharedFn::new(map),
             },
         }

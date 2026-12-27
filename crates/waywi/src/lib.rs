@@ -41,12 +41,15 @@ pub use waywi_runtime::control;
 pub use waywi_runtime::dbus;
 #[cfg(feature = "idle-notify")]
 pub use waywi_runtime::idle;
+#[cfg(feature = "pam")]
+pub use waywi_runtime::pam;
 #[cfg(any(
     feature = "session-lock",
     feature = "screencopy",
     feature = "foreign-toplevel",
     feature = "ext-workspace",
     feature = "gamma-control",
+    feature = "output-power",
     feature = "input-method"
 ))]
 pub use waywi_runtime::wayland_ext;

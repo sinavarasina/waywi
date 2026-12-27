@@ -83,6 +83,15 @@ pub(crate) struct DbusFprintEnrollSpec<M> {
     pub(crate) map: FrameSharedFn<crate::dbus::FprintEnrollEvent, M>,
 }
 
+/// Boxed payload for [`SubscriptionSpec::PamAuth`] so the enum stays compact.
+#[cfg(feature = "pam")]
+#[derive(Clone)]
+pub(crate) struct PamAuthSpec<M> {
+    pub(crate) options: crate::pam::PamAuthOptions,
+    pub(crate) initial_response: Option<waywi_core::SecretString>,
+    pub(crate) map: FrameSharedFn<crate::pam::PamEvent, M>,
+}
+
 /// Internal subscription descriptor kinds reconciled by the runtime.
 #[derive(Clone)]
 pub(crate) enum SubscriptionSpec<M> {
@@ -171,6 +180,10 @@ pub(crate) enum SubscriptionSpec<M> {
     #[cfg(feature = "session-lock")]
     SessionLock {
         map: FrameSharedFn<crate::wayland_ext::SessionLockEvent, M>,
+    },
+    #[cfg(feature = "output-power")]
+    OutputPower {
+        map: FrameSharedFn<crate::wayland_ext::OutputPowerEvent, M>,
     },
     #[cfg(feature = "foreign-toplevel")]
     ForeignToplevel {
@@ -284,6 +297,10 @@ pub(crate) enum SubscriptionSpec<M> {
         map: FrameSharedFn<crate::dbus::ScreenSaverSnapshot, M>,
     },
     #[cfg(feature = "dbus")]
+    DbusScreenSaverServer {
+        map: FrameSharedFn<crate::dbus::ScreenSaverServerEvent, M>,
+    },
+    #[cfg(feature = "dbus")]
     DbusGeoClue {
         map: FrameSharedFn<crate::dbus::GeoClueSnapshot, M>,
     },
@@ -364,6 +381,8 @@ pub(crate) enum SubscriptionSpec<M> {
     },
     #[cfg(feature = "global-shortcuts")]
     GlobalShortcuts(Box<GlobalShortcutsSpec<M>>),
+    #[cfg(feature = "pam")]
+    PamAuth(Box<PamAuthSpec<M>>),
     #[cfg(feature = "control-ipc")]
     ControlSignal {
         key: SubscriptionKey,
@@ -551,6 +570,19 @@ impl<M: 'static> Subscription<M> {
                             map: compose(mapper, map),
                         }))
                     }
+                    #[cfg(feature = "pam")]
+                    SubscriptionSpec::PamAuth(spec) => {
+                        let PamAuthSpec {
+                            options,
+                            initial_response,
+                            map,
+                        } = *spec;
+                        SubscriptionSpec::PamAuth(Box::new(PamAuthSpec {
+                            options,
+                            initial_response,
+                            map: compose(mapper, map),
+                        }))
+                    }
                     $(
                         $(#[$meta])*
                         SubscriptionSpec::$variant { $($field,)* map } => SubscriptionSpec::$variant {
@@ -580,6 +612,8 @@ impl<M: 'static> Subscription<M> {
             KeyboardLayout {},
             #[cfg(feature = "session-lock")]
             SessionLock {},
+            #[cfg(feature = "output-power")]
+            OutputPower {},
             #[cfg(feature = "foreign-toplevel")]
             ForeignToplevel {},
             #[cfg(feature = "ext-workspace")]
@@ -624,6 +658,8 @@ impl<M: 'static> Subscription<M> {
             DbusModem {},
             #[cfg(feature = "dbus")]
             DbusScreenSaver {},
+            #[cfg(feature = "dbus")]
+            DbusScreenSaverServer {},
             #[cfg(feature = "dbus")]
             DbusGeoClue {},
             #[cfg(feature = "dbus")]

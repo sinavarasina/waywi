@@ -47,6 +47,8 @@ pub mod geometry;
 pub mod idle;
 pub mod image;
 pub mod input;
+#[cfg(feature = "pam")]
+pub mod pam;
 pub mod render;
 pub mod sprite;
 pub mod subscription;
@@ -60,6 +62,7 @@ pub mod timer;
     feature = "foreign-toplevel",
     feature = "ext-workspace",
     feature = "gamma-control",
+    feature = "output-power",
     feature = "input-method"
 ))]
 pub mod wayland_ext;

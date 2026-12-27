@@ -370,4 +370,27 @@ impl WaylandState {
         self.gamma_control
             .apply_action(action, &self.outputs, &self.output_handles, qh)
     }
+
+    /// Applies an imperative `zwlr_output_power_management_v1` DPMS action.
+    #[cfg(feature = "output-power")]
+    pub fn apply_output_power_action(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        action: &crate::actions::OutputPowerAction,
+    ) -> bool {
+        self.output_power
+            .apply_action(action, &self.outputs, &self.output_handles, qh)
+    }
+
+    /// Lazily binds or releases per-output `zwlr_output_power_v1` observers according to
+    /// subscription state.
+    #[cfg(feature = "output-power")]
+    pub fn sync_output_power_subscription(
+        &mut self,
+        subscribed: bool,
+        qh: &QueueHandle<Self>,
+    ) -> bool {
+        self.output_power
+            .sync_subscription(subscribed, &self.output_handles, qh)
+    }
 }

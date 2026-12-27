@@ -156,6 +156,7 @@ pub(crate) fn collect_sources<M: Clone + 'static>(
         rt.sub_mgr.dbus_bluetooth_agent.drain_into(messages);
         rt.sub_mgr.dbus_modem.drain_into(messages);
         rt.sub_mgr.dbus_screensaver.drain_into(messages);
+        rt.sub_mgr.dbus_screensaver_server.drain_into(messages);
         rt.sub_mgr.dbus_geoclue.drain_into(messages);
         rt.sub_mgr.dbus_portal_settings.drain_into(messages);
         rt.sub_mgr.dbus_memory_monitor.drain_into(messages);
@@ -182,6 +183,9 @@ pub(crate) fn collect_sources<M: Clone + 'static>(
         rt.sub_mgr.dbus_kdeconnect.drain_into(messages);
         rt.sub_mgr.dbus_colord.drain_into(messages);
     }
+
+    #[cfg(feature = "pam")]
+    rt.sub_mgr.pam_auth.drain_into(messages);
 
     #[cfg(feature = "global-shortcuts")]
     {

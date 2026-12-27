@@ -132,6 +132,11 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
         match ev {
             WaylandEvent::OutputsChanged => {
                 wl.refresh_outputs();
+                #[cfg(feature = "output-power")]
+                let _ = wl.sync_output_power_subscription(
+                    !rt.sub_mgr.output_power_subs.is_empty(),
+                    &rt.qh,
+                );
                 wl.clear_frame_pending_all();
                 if rt.sub_mgr.capabilities_subs.is_empty() {
                     wl.refresh_wayland_capabilities(&mut rt.core.capabilities);
@@ -437,6 +442,14 @@ pub(crate) fn drain_wayland_events<M: Clone + 'static>(
                 fanout_event(
                     sl_ev,
                     &rt.sub_mgr.session_lock_subs,
+                    &mut rt.inbox.borrow_mut().messages,
+                );
+            }
+            #[cfg(feature = "output-power")]
+            WaylandEvent::OutputPower(op_ev) => {
+                fanout_event(
+                    op_ev,
+                    &rt.sub_mgr.output_power_subs,
                     &mut rt.inbox.borrow_mut().messages,
                 );
             }

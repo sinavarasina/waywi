@@ -49,6 +49,7 @@ impl CapabilitiesExt for Capabilities {
             )),
         );
         caps.set(Capability::Dbus, cfg!(feature = "dbus"));
+        caps.set(Capability::Pam, cfg!(feature = "pam"));
         caps.set(Capability::Accessibility, cfg!(feature = "accessibility"));
         caps
     }

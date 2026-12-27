@@ -90,6 +90,8 @@ pub struct WaylandState {
     pub(crate) toplevel_icon: crate::toplevel_icon::WaylandToplevelIconState,
     #[cfg(feature = "gamma-control")]
     pub(crate) gamma_control: crate::gamma_control::WaylandGammaControlState,
+    #[cfg(feature = "output-power")]
+    pub(crate) output_power: crate::output_power::WaylandOutputPowerState,
     #[cfg(feature = "color-management")]
     pub(crate) color_management: crate::color_management::WaylandColorManagementState,
 
@@ -150,6 +152,8 @@ impl Drop for WaylandState {
         self.toplevel_icon.clear_all();
         #[cfg(feature = "gamma-control")]
         self.gamma_control.clear_all();
+        #[cfg(feature = "output-power")]
+        self.output_power.clear_all();
         #[cfg(feature = "color-management")]
         self.color_management.clear_all();
         // 2. Drop all live surfaces (including ext_session_lock_surface_v1 + wl_surface)
@@ -253,6 +257,8 @@ impl WaylandState {
         let toplevel_icon = crate::toplevel_icon::WaylandToplevelIconState::bind(&globals, &qh);
         #[cfg(feature = "gamma-control")]
         let gamma_control = crate::gamma_control::WaylandGammaControlState::bind(&globals, &qh);
+        #[cfg(feature = "output-power")]
+        let output_power = crate::output_power::WaylandOutputPowerState::bind(&globals, &qh);
         #[cfg(feature = "color-management")]
         let color_management =
             crate::color_management::WaylandColorManagementState::bind(&globals, &qh);
@@ -310,6 +316,8 @@ impl WaylandState {
             toplevel_icon,
             #[cfg(feature = "gamma-control")]
             gamma_control,
+            #[cfg(feature = "output-power")]
+            output_power,
             #[cfg(feature = "color-management")]
             color_management,
             outputs: Vec::new(),
@@ -386,6 +394,8 @@ impl WaylandState {
         self.output_handles = map;
         #[cfg(feature = "gamma-control")]
         self.gamma_control.prune_outputs(&self.output_handles);
+        #[cfg(feature = "output-power")]
+        self.output_power.prune_outputs(&self.output_handles);
     }
 
     /// Clears `frame_pending` across all live surfaces (used on `OutputsChanged` so output mode,

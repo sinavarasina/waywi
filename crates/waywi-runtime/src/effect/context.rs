@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use crate::asset::{AssetCache, AssetId, AssetRetention};
 use crate::capabilities::{Capabilities, Capability};
-#[cfg(feature = "gamma-control")]
+#[cfg(any(feature = "gamma-control", feature = "output-power"))]
 use crate::display::Output;
 #[cfg(feature = "foreign-toplevel")]
 use crate::display::OutputId;
@@ -20,6 +20,8 @@ use crate::system::SystemProviders;
 use crate::wayland_ext::ForeignToplevelId;
 #[cfg(feature = "gamma-control")]
 use crate::wayland_ext::GammaRamp;
+#[cfg(feature = "output-power")]
+use crate::wayland_ext::OutputPowerMode;
 #[cfg(feature = "ext-workspace")]
 use crate::wayland_ext::{ExtWorkspaceGroupId, ExtWorkspaceId};
 #[cfg(feature = "screencopy")]
@@ -32,6 +34,8 @@ use super::ExtWorkspaceAction;
 use super::ForeignToplevelAction;
 #[cfg(feature = "gamma-control")]
 use super::GammaAction;
+#[cfg(feature = "output-power")]
+use super::OutputPowerAction;
 #[cfg(feature = "virtual-keyboard")]
 use super::VirtualKeyboardAction;
 #[cfg(feature = "screencopy")]
@@ -84,6 +88,8 @@ pub struct EffectCtx<'a, M> {
     pub(crate) pending_focus_actions: &'a mut Vec<FocusAction>,
     #[cfg(feature = "gamma-control")]
     pub(crate) pending_gamma_actions: &'a mut Vec<GammaAction>,
+    #[cfg(feature = "output-power")]
+    pub(crate) pending_output_power_actions: &'a mut Vec<OutputPowerAction>,
 
     #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
     pub(crate) audio: &'a crate::audio::AudioClient,
@@ -100,6 +106,8 @@ pub struct EffectCtx<'a, M> {
     pub(crate) sway: Option<&'a crate::compositor::sway::SwayClient>,
     #[cfg(feature = "dbus")]
     pub(crate) dbus: &'a crate::dbus::DbusClient,
+    #[cfg(feature = "pam")]
+    pub(crate) pam: &'a crate::pam::PamClient,
     #[cfg(feature = "clipboard")]
     pub(crate) clipboard_writer: Option<ClipboardSetter<'a>>,
     #[cfg(feature = "text")]
@@ -439,6 +447,16 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
         Ok(())
     }
 
+    /// Sets the display power management (DPMS) mode for matching Wayland output(s) via
+    /// `zwlr_output_power_management_v1`.
+    #[cfg(feature = "output-power")]
+    pub fn set_output_power(&mut self, output: Output, mode: OutputPowerMode) -> Result<()> {
+        self.capabilities.require(Capability::OutputPower)?;
+        self.pending_output_power_actions
+            .push(OutputPowerAction { output, mode });
+        Ok(())
+    }
+
     /// Minimizes or unminimizes a foreign toplevel window (`zwlr_foreign_toplevel_management_v1`).
     #[cfg(feature = "foreign-toplevel")]
     pub fn set_toplevel_minimized(&mut self, id: ForeignToplevelId, minimized: bool) -> Result<()> {
@@ -698,6 +716,14 @@ impl<'a, M: 'static> EffectCtx<'a, M> {
     pub fn dbus(&self) -> Result<&crate::dbus::DbusClient> {
         self.capabilities.require(Capability::Dbus)?;
         Ok(self.dbus)
+    }
+
+    /// Accesses the Linux-PAM client handle for submitting responses to or cancelling an active
+    /// `Pam::authenticate` conversation.
+    #[cfg(feature = "pam")]
+    pub fn pam(&self) -> Result<&crate::pam::PamClient> {
+        self.capabilities.require(Capability::Pam)?;
+        Ok(self.pam)
     }
 
     /// Accesses the audio SFX player (`load_file`, `load_bytes`, `load_preset`, `load_system_sound`,

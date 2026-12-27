@@ -10,6 +10,8 @@ pub use waywi_wayland::ExtWorkspaceAction;
 pub use waywi_wayland::ForeignToplevelAction;
 #[cfg(feature = "gamma-control")]
 pub use waywi_wayland::GammaAction;
+#[cfg(feature = "output-power")]
+pub use waywi_wayland::OutputPowerAction;
 #[cfg(feature = "virtual-keyboard")]
 pub use waywi_wayland::VirtualKeyboardAction;
 #[cfg(feature = "screencopy")]

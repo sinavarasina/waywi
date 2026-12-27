@@ -11,6 +11,8 @@ pub use crate::effect::ExtWorkspaceAction as HeadlessExtWorkspaceAction;
 pub use crate::effect::ForeignToplevelAction as HeadlessToplevelAction;
 #[cfg(feature = "gamma-control")]
 pub use crate::effect::GammaAction as HeadlessGammaAction;
+#[cfg(feature = "output-power")]
+pub use crate::effect::OutputPowerAction as HeadlessOutputPowerAction;
 #[cfg(feature = "virtual-keyboard")]
 pub use crate::effect::VirtualKeyboardAction as HeadlessVirtualKeyboardAction;
 use crate::error::{Result, WaywiError};
@@ -103,6 +105,11 @@ pub struct HeadlessRuntime<A: Application> {
     recorded_drag_starts: Vec<HeadlessDragStart>,
     #[cfg(feature = "gamma-control")]
     recorded_gamma_actions: Vec<HeadlessGammaAction>,
+    #[cfg(feature = "output-power")]
+    recorded_output_power_actions: Vec<HeadlessOutputPowerAction>,
+    #[cfg(feature = "output-power")]
+    output_power_subs:
+        Vec<crate::arena::FrameSharedFn<crate::wayland_ext::OutputPowerEvent, A::Message>>,
     capabilities_subs: Vec<crate::arena::FrameSharedFn<Capabilities, A::Message>>,
     #[cfg(feature = "accessibility")]
     a11y_tree_state: crate::accessibility::AccessibilityTreeState,
@@ -197,6 +204,10 @@ impl<A: Application> HeadlessRuntime<A> {
             recorded_drag_starts: Vec::new(),
             #[cfg(feature = "gamma-control")]
             recorded_gamma_actions: Vec::new(),
+            #[cfg(feature = "output-power")]
+            recorded_output_power_actions: Vec::new(),
+            #[cfg(feature = "output-power")]
+            output_power_subs: Vec::new(),
             capabilities_subs: Vec::new(),
             #[cfg(feature = "accessibility")]
             a11y_tree_state: crate::accessibility::AccessibilityTreeState::default(),
@@ -283,6 +294,12 @@ impl<A: Application> HeadlessRuntime<A> {
         #[cfg(feature = "gamma-control")]
         if self.core.capabilities.has(Capability::GammaControl) {
             self.recorded_gamma_actions.extend(post.gamma_actions);
+        }
+
+        #[cfg(feature = "output-power")]
+        if self.core.capabilities.has(Capability::OutputPower) {
+            self.recorded_output_power_actions
+                .extend(post.output_power_actions);
         }
     }
 
@@ -375,6 +392,8 @@ impl<A: Application> HeadlessRuntime<A> {
                         .reconcile(flat.iter().copied(), &mut self.core.system);
                     let had_caps_subs = !self.capabilities_subs.is_empty();
                     self.capabilities_subs.clear();
+                    #[cfg(feature = "output-power")]
+                    self.output_power_subs.clear();
                     #[cfg(feature = "input-method")]
                     self.input_method_subs.clear();
                     for spec in &flat {
@@ -386,6 +405,10 @@ impl<A: Application> HeadlessRuntime<A> {
                             }
                             crate::subscription::SubscriptionSpec::Capabilities { map } => {
                                 self.capabilities_subs.push(map.clone());
+                            }
+                            #[cfg(feature = "output-power")]
+                            crate::subscription::SubscriptionSpec::OutputPower { map } => {
+                                self.output_power_subs.push(map.clone());
                             }
                             #[cfg(feature = "input-method")]
                             crate::subscription::SubscriptionSpec::InputMethod { map } => {
@@ -1102,6 +1125,25 @@ impl<A: Application> HeadlessRuntime<A> {
     #[must_use]
     pub fn recorded_drag_starts(&self) -> &[HeadlessDragStart] {
         &self.recorded_drag_starts
+    }
+
+    /// Returns all `zwlr_output_power_management_v1` DPMS actions recorded via
+    /// [`EffectCtx::set_output_power`](crate::effect::EffectCtx::set_output_power) when
+    /// [`Capability::OutputPower`] is enabled.
+    #[cfg(feature = "output-power")]
+    #[must_use]
+    pub fn recorded_output_power_actions(&self) -> &[HeadlessOutputPowerAction] {
+        &self.recorded_output_power_actions
+    }
+
+    /// Dispatches a synthetic `zwlr_output_power_management_v1`
+    /// [`OutputPowerEvent`](crate::wayland_ext::OutputPowerEvent) directly to active
+    /// [`OutputPower::subscribe`](crate::wayland_ext::OutputPower::subscribe) subscribers.
+    #[cfg(feature = "output-power")]
+    pub fn push_output_power_event(&mut self, event: crate::wayland_ext::OutputPowerEvent) {
+        for sub in &self.output_power_subs {
+            self.inbox.push_back(sub.call(event));
+        }
     }
 
     /// Simulates a compositor `configure` event updating `configured_sizes` for a surface.

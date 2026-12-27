@@ -88,6 +88,8 @@ pub use crate::wayland_ext::{
 pub use crate::wayland_ext::{
     InputMethod, InputMethodEvent, InputMethodState, InputMethodTextChangeCause, InputMethodUpdate,
 };
+#[cfg(feature = "output-power")]
+pub use crate::wayland_ext::{OutputPower, OutputPowerEvent, OutputPowerMode};
 #[cfg(feature = "screencopy")]
 pub use crate::wayland_ext::{ScreencopyFrame, ScreencopyTarget};
 #[cfg(feature = "session-lock")]
@@ -153,13 +155,18 @@ pub use crate::dbus::{
     PortalScreenCastOptions, PortalScreenCastResult, PortalScreenCastSourceType,
     PortalScreenCastStream, PortalScreenshotOptions, PortalSettingsSnapshot, PowerAction,
     PowerActionSupport, PowerProfileKind, PowerProfileSnapshot, PowerProfilesClient,
-    ScheduledShutdownAction, ScheduledShutdownInfo, ScreenSaverClient, ScreenSaverSnapshot,
-    SecretsClient, SensorOrientation, SensorProxySnapshot, SensorsClient, SystemdClient,
-    SystemdUnitsSnapshot, TimedateClient, TimedateSnapshot, TrayClient, TrayEvent,
-    TrayItemSnapshot, TrayMenuItem, TrayMenuLayout, UDisksClient, UDisksFormatOptions,
-    UDisksMountOptions, UDisksSmartHealth, UDisksSnapshot, UPowerBatteryLevel,
-    UPowerChargeThresholdSettings, UPowerClient, UPowerKbdBacklight, UPowerSnapshot,
-    UPowerWarningLevel, UserAccount, WifiConnectOptions, WifiEnterpriseOptions,
+    ScheduledShutdownAction, ScheduledShutdownInfo, ScreenSaverClient, ScreenSaverInhibitor,
+    ScreenSaverServerEvent, ScreenSaverSnapshot, SecretsClient, SensorOrientation,
+    SensorProxySnapshot, SensorsClient, SystemdClient, SystemdUnitsSnapshot, TimedateClient,
+    TimedateSnapshot, TrayClient, TrayEvent, TrayItemSnapshot, TrayMenuItem, TrayMenuLayout,
+    UDisksClient, UDisksFormatOptions, UDisksMountOptions, UDisksSmartHealth, UDisksSnapshot,
+    UPowerBatteryLevel, UPowerChargeThresholdSettings, UPowerClient, UPowerKbdBacklight,
+    UPowerSnapshot, UPowerWarningLevel, UserAccount, WifiConnectOptions, WifiEnterpriseOptions,
 };
 #[cfg(feature = "global-shortcuts")]
 pub use crate::dbus::{BoundGlobalShortcut, GlobalShortcutDescriptor, GlobalShortcutEvent};
+
+#[cfg(feature = "pam")]
+pub use crate::pam::{
+    Pam, PamAuthOptions, PamAuthOutcome, PamClient, PamEvent, PamStatus, SecretBytes, SecretString,
+};

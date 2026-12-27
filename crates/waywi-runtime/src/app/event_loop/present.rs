@@ -166,6 +166,8 @@ fn sync_view_and_subscriptions<A: Application>(
                     sway: rt.core.sway_client.as_ref(),
                     #[cfg(feature = "dbus")]
                     dbus: &rt.core.dbus_client,
+                    #[cfg(feature = "pam")]
+                    pam: &rt.core.pam_client,
                     #[cfg(feature = "control-ipc")]
                     control_socket_override: rt.control_socket_override.as_deref(),
                     #[cfg(feature = "control-ipc")]
@@ -217,6 +219,9 @@ fn sync_view_and_subscriptions<A: Application>(
             }
             #[cfg(feature = "idle-notify")]
             wl.sync_idle_watches(&rt.sub_mgr.idle_watches, &rt.qh);
+            #[cfg(feature = "output-power")]
+            let _ =
+                wl.sync_output_power_subscription(!rt.sub_mgr.output_power_subs.is_empty(), &rt.qh);
             #[cfg(feature = "input-method")]
             wl.sync_input_method_subscription(!rt.sub_mgr.input_method_subs.is_empty(), &rt.qh);
             #[cfg(feature = "clipboard")]

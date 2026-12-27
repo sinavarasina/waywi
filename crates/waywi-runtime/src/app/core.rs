@@ -13,6 +13,8 @@ use crate::effect::ExtWorkspaceAction;
 use crate::effect::ForeignToplevelAction;
 #[cfg(feature = "gamma-control")]
 use crate::effect::GammaAction;
+#[cfg(feature = "output-power")]
+use crate::effect::OutputPowerAction;
 #[cfg(feature = "screencopy")]
 use crate::effect::ScreencopyCallback;
 #[cfg(feature = "virtual-keyboard")]
@@ -63,6 +65,8 @@ pub(crate) struct EffectPostWork<M> {
     pub(crate) drag_starts: Vec<DragStartRequest>,
     #[cfg(feature = "gamma-control")]
     pub(crate) gamma_actions: Vec<GammaAction>,
+    #[cfg(feature = "output-power")]
+    pub(crate) output_power_actions: Vec<OutputPowerAction>,
     pub(crate) inline_messages: Vec<M>,
     #[cfg(feature = "accessibility")]
     pub(crate) focus_changed: bool,
@@ -116,6 +120,8 @@ pub(crate) struct CoreEngine<M: Clone + 'static> {
     pub(crate) sway_client: Option<crate::compositor::sway::SwayClient>,
     #[cfg(feature = "dbus")]
     pub(crate) dbus_client: crate::dbus::DbusClient,
+    #[cfg(feature = "pam")]
+    pub(crate) pam_client: crate::pam::PamClient,
 }
 
 impl<M: Clone + 'static> CoreEngine<M> {
@@ -212,6 +218,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
             sway_client,
             #[cfg(feature = "dbus")]
             dbus_client,
+            #[cfg(feature = "pam")]
+            pam_client: crate::pam::PamClient::new(),
             memory,
             app_name,
         })
@@ -246,6 +254,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
         let mut focus_actions = Vec::new();
         #[cfg(feature = "gamma-control")]
         let mut gamma_actions = Vec::new();
+        #[cfg(feature = "output-power")]
+        let mut output_power_actions = Vec::new();
 
         #[cfg(feature = "clipboard")]
         let has_clipboard = clipboard_writer.is_some();
@@ -292,6 +302,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 pending_focus_actions: &mut focus_actions,
                 #[cfg(feature = "gamma-control")]
                 pending_gamma_actions: &mut gamma_actions,
+                #[cfg(feature = "output-power")]
+                pending_output_power_actions: &mut output_power_actions,
                 #[cfg(any(feature = "pipewire", feature = "pulseaudio", feature = "alsa"))]
                 audio: &self.audio_client,
                 #[cfg(any(
@@ -307,6 +319,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 sway: self.sway_client.as_ref(),
                 #[cfg(feature = "dbus")]
                 dbus: &self.dbus_client,
+                #[cfg(feature = "pam")]
+                pam: &self.pam_client,
                 #[cfg(feature = "clipboard")]
                 clipboard_writer: if has_clipboard {
                     Some(&mut clip_forward)
@@ -385,6 +399,8 @@ impl<M: Clone + 'static> CoreEngine<M> {
                 drag_starts,
                 #[cfg(feature = "gamma-control")]
                 gamma_actions,
+                #[cfg(feature = "output-power")]
+                output_power_actions,
                 inline_messages,
                 #[cfg(feature = "accessibility")]
                 focus_changed,

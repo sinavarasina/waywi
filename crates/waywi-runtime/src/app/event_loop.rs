@@ -245,6 +245,12 @@ impl<M: Clone + 'static> LoopRuntime<M> {
                 flush_wayland = true;
             }
         }
+        #[cfg(feature = "output-power")]
+        for action in post.output_power_actions {
+            if wl.apply_output_power_action(&self.qh, &action) {
+                flush_wayland = true;
+            }
+        }
         if flush_wayland {
             let _ = self.conn.flush();
         }
@@ -402,6 +408,10 @@ fn compose_live_capabilities(wl: &WaylandState) -> crate::capabilities::Capabili
         Capability::Dbus,
         cfg!(feature = "dbus") && dbus_socket_available(),
     );
+    #[cfg(feature = "pam")]
+    caps.set(Capability::Pam, crate::pam::is_pam_available());
+    #[cfg(not(feature = "pam"))]
+    caps.set(Capability::Pam, false);
     caps
 }
 

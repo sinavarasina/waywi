@@ -242,6 +242,8 @@ pub enum WaylandEvent {
     },
     #[cfg(feature = "session-lock")]
     SessionLock(crate::ext::SessionLockEvent),
+    #[cfg(feature = "output-power")]
+    OutputPower(crate::ext::OutputPowerEvent),
     #[cfg(feature = "input-method")]
     InputMethod(crate::ext::InputMethodEvent),
     #[cfg(feature = "screencopy")]

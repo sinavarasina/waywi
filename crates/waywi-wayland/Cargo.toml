@@ -32,6 +32,7 @@ pointer-constraints = ["dep:wayland-protocols"]
 background-effect = ["dep:wayland-protocols"]
 toplevel-icon = ["dep:wayland-protocols"]
 gamma-control = ["dep:wayland-protocols-wlr"]
+output-power = ["dep:wayland-protocols-wlr"]
 color-management = ["dep:wayland-protocols"]
 
 [dependencies]

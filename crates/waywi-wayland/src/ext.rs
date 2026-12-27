@@ -4,6 +4,7 @@
 //! - `zwlr_foreign_toplevel_management_v1` / `ext_foreign_toplevel_list_v1` (`foreign-toplevel`)
 //! - `ext_workspace_v1` (`ext-workspace`)
 //! - `zwlr_gamma_control_manager_v1` (`gamma-control`)
+//! - `zwlr_output_power_management_v1` (`output-power`)
 //! - `zwp_input_method_v2` (`input-method`)
 
 #[cfg(any(feature = "foreign-toplevel", feature = "ext-workspace"))]
@@ -13,7 +14,11 @@ use bitflags::bitflags;
 use waywi_core::color::Color;
 #[cfg(feature = "screencopy")]
 use waywi_core::display::Output;
-#[cfg(any(feature = "foreign-toplevel", feature = "ext-workspace"))]
+#[cfg(any(
+    feature = "foreign-toplevel",
+    feature = "ext-workspace",
+    feature = "output-power"
+))]
 use waywi_core::display::OutputId;
 #[cfg(feature = "gamma-control")]
 use waywi_core::error::{Error as WaywiError, Result};
@@ -31,6 +36,32 @@ pub enum SessionLockEvent {
     /// The compositor rejected or terminated the lock session (e.g., another client already holds
     /// the lock). Applications should remove their lock surfaces or exit.
     Finished,
+}
+
+/// Power management (DPMS) mode for a Wayland output via `zwlr_output_power_management_v1`.
+#[cfg(feature = "output-power")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutputPowerMode {
+    /// Output is powered off (DPMS standby/off).
+    Off,
+    /// Output is powered on and active.
+    On,
+}
+
+/// Lifecycle and state events emitted by `zwlr_output_power_management_v1`.
+#[cfg(feature = "output-power")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OutputPowerEvent {
+    /// The compositor reported or applied a power mode transition for `output`.
+    ModeChanged {
+        output: OutputId,
+        mode: OutputPowerMode,
+    },
+    /// Power management failed or became invalid for `output` (for example after hotplug removal
+    /// or unsupported hardware mode).
+    Failed { output: OutputId },
 }
 
 /// Target area requested for screen capture (`screencopy`).

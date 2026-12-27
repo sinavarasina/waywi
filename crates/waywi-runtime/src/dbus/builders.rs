@@ -12,9 +12,9 @@ use waywi_dbus::{
     IwdAgentEvent, IwdSnapshot, KdeConnectSnapshot, LocaleSnapshot, LogindEvent, LowMemoryEvent,
     ModemSnapshot, MprisEvent, NetworkManagerSnapshot, NetworkdSnapshot, NmSecretAgentEvent,
     NotificationCapabilities, NotificationEvent, PolkitAgentEvent, PolkitAgentOptions,
-    PolkitAuthoritySnapshot, PortalSettingsSnapshot, PowerProfileSnapshot, ScreenSaverSnapshot,
-    SensorProxySnapshot, SystemdUnitsSnapshot, TimedateSnapshot, TrayEvent, UDisksSnapshot,
-    UPowerSnapshot,
+    PolkitAuthoritySnapshot, PortalSettingsSnapshot, PowerProfileSnapshot, ScreenSaverServerEvent,
+    ScreenSaverSnapshot, SensorProxySnapshot, SystemdUnitsSnapshot, TimedateSnapshot, TrayEvent,
+    UDisksSnapshot, UPowerSnapshot,
 };
 #[cfg(feature = "global-shortcuts")]
 use waywi_dbus::{GlobalShortcutDescriptor, GlobalShortcutEvent};
@@ -180,6 +180,19 @@ impl Dbus {
     ) -> Subscription<M> {
         Subscription {
             spec: SubscriptionSpec::DbusScreenSaver {
+                map: FrameSharedFn::new(map),
+            },
+        }
+    }
+
+    /// Hosts an `org.freedesktop.ScreenSaver` D-Bus service on the session bus (at both
+    /// `/org/freedesktop/ScreenSaver` and `/ScreenSaver`), streaming lock requests, activity
+    /// notifications, and client inhibit lifecycles.
+    pub fn screensaver_server<M: 'static>(
+        map: impl Fn(ScreenSaverServerEvent) -> M + 'static,
+    ) -> Subscription<M> {
+        Subscription {
+            spec: SubscriptionSpec::DbusScreenSaverServer {
                 map: FrameSharedFn::new(map),
             },
         }

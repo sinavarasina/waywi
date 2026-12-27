@@ -42,12 +42,14 @@ features = [
     "background-effect",
     "toplevel-icon",
     "gamma-control",
+    "output-power",
     "color-management",
     "control-ipc",
     "hyprland-ipc",
     "sway-ipc",
     "dbus",
     "global-shortcuts",
+    "pam",
     "accessibility",
     "accessibility-raw",
     "audio-playback",
@@ -87,12 +89,14 @@ pointer-constraints = ["waywi-runtime/pointer-constraints"]
 background-effect = ["waywi-runtime/background-effect"]
 toplevel-icon = ["waywi-runtime/toplevel-icon"]
 gamma-control = ["waywi-runtime/gamma-control"]
+output-power = ["waywi-runtime/output-power"]
 color-management = ["waywi-runtime/color-management"]
 control-ipc = ["waywi-runtime/control-ipc"]
 hyprland-ipc = ["waywi-runtime/hyprland-ipc"]
 sway-ipc = ["waywi-runtime/sway-ipc"]
 dbus = ["waywi-runtime/dbus"]
 global-shortcuts = ["dbus", "waywi-runtime/global-shortcuts"]
+pam = ["waywi-runtime/pam"]
 accessibility = ["waywi-runtime/accessibility"]
 accessibility-raw = ["accessibility", "waywi-runtime/accessibility-raw"]
 pipewire = ["waywi-runtime/pipewire"]

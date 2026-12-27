@@ -143,6 +143,10 @@ impl WaylandState {
         caps.set(Capability::GammaControl, self.gamma_control.is_supported());
         #[cfg(not(feature = "gamma-control"))]
         caps.set(Capability::GammaControl, false);
+        #[cfg(feature = "output-power")]
+        caps.set(Capability::OutputPower, self.output_power.is_supported());
+        #[cfg(not(feature = "output-power"))]
+        caps.set(Capability::OutputPower, false);
         #[cfg(feature = "color-management")]
         caps.set(
             Capability::ColorManagement,

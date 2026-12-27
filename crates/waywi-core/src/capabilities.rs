@@ -116,6 +116,10 @@ pub enum Capability {
     GammaControl,
     /// Wayland `wp_color_management_v1` surface/output color spaces and HDR metadata (`color-management` feature + compositor support).
     ColorManagement,
+    /// Wayland `zwlr_output_power_management_v1` per-output DPMS observation and control (`output-power` feature + compositor support).
+    OutputPower,
+    /// Linux-PAM user authentication (`pam` feature + runtime `libpam.so.0` availability).
+    Pam,
 }
 
 /// Snapshot of runtime and compile-time capabilities exposed by the runtime and `EffectCtx`.
@@ -158,7 +162,7 @@ impl Capabilities {
     /// Updates Wayland protocol and seat capabilities from a live [`Capabilities`] snapshot
     /// without clobbering runtime-probed IPC, GPU, audio, or accessibility flags.
     pub fn refresh_wayland_from(&mut self, wl_caps: &Self) {
-        const WAYLAND_CAPS: [Capability; 33] = [
+        const WAYLAND_CAPS: [Capability; 34] = [
             Capability::Wayland,
             Capability::LayerShell,
             Capability::XdgShell,
@@ -192,6 +196,7 @@ impl Capabilities {
             Capability::ToplevelIcon,
             Capability::GammaControl,
             Capability::ColorManagement,
+            Capability::OutputPower,
         ];
         for cap in WAYLAND_CAPS {
             self.set(cap, wl_caps.has(cap));

@@ -28,6 +28,7 @@ use calloop::LoopHandle;
     feature = "hyprland-ipc",
     feature = "sway-ipc",
     feature = "dbus",
+    feature = "pam",
     feature = "pipewire",
     feature = "pulseaudio",
     feature = "alsa"
@@ -92,14 +93,14 @@ pub(crate) fn fanout_event<E: Clone, M: 'static>(
 
 /// Generic singleton broadcast subscription slot owning its subscribers, event queue, and
 /// background worker + `calloop` registration token.
-#[cfg(feature = "dbus")]
+#[cfg(any(feature = "dbus", feature = "pam"))]
 pub(crate) struct BroadcastSlot<Ev, W, M> {
     pub(crate) subs: Vec<FrameSharedFn<Ev, M>>,
     queue: Rc<RefCell<VecDeque<Ev>>>,
     worker: Option<(W, calloop::RegistrationToken)>,
 }
 
-#[cfg(feature = "dbus")]
+#[cfg(any(feature = "dbus", feature = "pam"))]
 impl<Ev, W, M> BroadcastSlot<Ev, W, M> {
     pub(crate) fn new() -> Self {
         Self {
@@ -150,6 +151,7 @@ impl<Ev, W, M> BroadcastSlot<Ev, W, M> {
         }
     }
 
+    #[cfg(feature = "dbus")]
     pub(crate) fn sync_shared_worker_lazy<F, OnEv, Spawn>(
         &mut self,
         loop_handle: &LoopHandle<'static, WaylandState>,
@@ -243,6 +245,8 @@ pub(crate) struct SubscriptionClients<'a> {
     pub(crate) sway: Option<&'a crate::compositor::sway::SwayClient>,
     #[cfg(feature = "dbus")]
     pub(crate) dbus: &'a crate::dbus::DbusClient,
+    #[cfg(feature = "pam")]
+    pub(crate) pam: &'a crate::pam::PamClient,
     #[cfg(feature = "control-ipc")]
     pub(crate) control_socket_override: Option<&'a std::path::Path>,
     #[cfg(feature = "control-ipc")]
@@ -315,6 +319,8 @@ pub(crate) struct SubscriptionManager<M> {
     last_watched_paths: Vec<PathBuf>,
     #[cfg(feature = "session-lock")]
     pub(crate) session_lock_subs: Vec<FrameSharedFn<crate::wayland_ext::SessionLockEvent, M>>,
+    #[cfg(feature = "output-power")]
+    pub(crate) output_power_subs: Vec<FrameSharedFn<crate::wayland_ext::OutputPowerEvent, M>>,
     #[cfg(feature = "foreign-toplevel")]
     pub(crate) foreign_toplevel_subs:
         Vec<FrameSharedFn<crate::wayland_ext::ForeignToplevelSnapshot, M>>,
@@ -423,6 +429,9 @@ pub(crate) struct SubscriptionManager<M> {
     pub(crate) dbus_screensaver:
         BroadcastSlot<crate::dbus::ScreenSaverSnapshot, crate::dbus::ServiceWatchWorker, M>,
     #[cfg(feature = "dbus")]
+    pub(crate) dbus_screensaver_server:
+        BroadcastSlot<crate::dbus::ScreenSaverServerEvent, crate::dbus::ScreenSaverServerWorker, M>,
+    #[cfg(feature = "dbus")]
     pub(crate) dbus_geoclue:
         BroadcastSlot<crate::dbus::GeoClueSnapshot, crate::dbus::ServiceWatchWorker, M>,
     #[cfg(feature = "dbus")]
@@ -514,6 +523,13 @@ pub(crate) struct SubscriptionManager<M> {
     #[cfg(feature = "global-shortcuts")]
     global_shortcut_workers: HashMap<SubscriptionKey, GlobalShortcutWorkerEntry>,
 
+    #[cfg(feature = "pam")]
+    pub(crate) pam_auth: BroadcastSlot<crate::pam::PamEvent, crate::pam::PamAuthWorker, M>,
+    #[cfg(feature = "pam")]
+    pam_auth_desired: Option<(crate::pam::PamAuthOptions, Option<waywi_core::SecretString>)>,
+    #[cfg(feature = "pam")]
+    pam_auth_active: Option<crate::pam::PamAuthOptions>,
+
     #[cfg(feature = "control-ipc")]
     pub(crate) control_signal_subs: Vec<(crate::control::Signal, M)>,
     #[cfg(feature = "control-ipc")]
@@ -536,6 +552,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             last_watched_paths: Vec::new(),
             #[cfg(feature = "session-lock")]
             session_lock_subs: Vec::new(),
+            #[cfg(feature = "output-power")]
+            output_power_subs: Vec::new(),
             #[cfg(feature = "foreign-toplevel")]
             foreign_toplevel_subs: Vec::new(),
             #[cfg(feature = "ext-workspace")]
@@ -600,6 +618,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             dbus_modem: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
             dbus_screensaver: BroadcastSlot::new(),
+            #[cfg(feature = "dbus")]
+            dbus_screensaver_server: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
             dbus_geoclue: BroadcastSlot::new(),
             #[cfg(feature = "dbus")]
@@ -666,6 +686,12 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             global_shortcut_subs: Vec::new(),
             #[cfg(feature = "global-shortcuts")]
             global_shortcut_workers: HashMap::new(),
+            #[cfg(feature = "pam")]
+            pam_auth: BroadcastSlot::new(),
+            #[cfg(feature = "pam")]
+            pam_auth_desired: None,
+            #[cfg(feature = "pam")]
+            pam_auth_active: None,
             #[cfg(feature = "control-ipc")]
             control_signal_subs: Vec::new(),
             #[cfg(feature = "control-ipc")]
@@ -693,6 +719,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         let sway_client = clients.sway;
         #[cfg(feature = "dbus")]
         let dbus_client = clients.dbus;
+        #[cfg(feature = "pam")]
+        let pam_client = clients.pam;
 
         self.animation_frame_subs.clear();
         self.capabilities_subs.clear();
@@ -700,6 +728,8 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         self.file_watch_subs.clear();
         #[cfg(feature = "session-lock")]
         self.session_lock_subs.clear();
+        #[cfg(feature = "output-power")]
+        self.output_power_subs.clear();
         #[cfg(feature = "foreign-toplevel")]
         self.foreign_toplevel_subs.clear();
         #[cfg(feature = "ext-workspace")]
@@ -741,6 +771,7 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             self.dbus_bluetooth_agent.clear_subs();
             self.dbus_modem.clear_subs();
             self.dbus_screensaver.clear_subs();
+            self.dbus_screensaver_server.clear_subs();
             self.dbus_geoclue.clear_subs();
             self.dbus_portal_settings.clear_subs();
             self.dbus_memory_monitor.clear_subs();
@@ -772,6 +803,11 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
         }
         #[cfg(feature = "global-shortcuts")]
         self.global_shortcut_subs.clear();
+        #[cfg(feature = "pam")]
+        {
+            self.pam_auth.clear_subs();
+            self.pam_auth_desired = None;
+        }
         #[cfg(feature = "control-ipc")]
         {
             self.control_signal_subs.clear();
@@ -795,6 +831,10 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 #[cfg(feature = "session-lock")]
                 SubscriptionSpec::SessionLock { map } => {
                     self.session_lock_subs.push(map.clone());
+                }
+                #[cfg(feature = "output-power")]
+                SubscriptionSpec::OutputPower { map } => {
+                    self.output_power_subs.push(map.clone());
                 }
                 #[cfg(feature = "foreign-toplevel")]
                 SubscriptionSpec::ForeignToplevel { map } => {
@@ -929,6 +969,10 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                     self.dbus_screensaver.subs.push(map.clone());
                 }
                 #[cfg(feature = "dbus")]
+                SubscriptionSpec::DbusScreenSaverServer { map } => {
+                    self.dbus_screensaver_server.subs.push(map.clone());
+                }
+                #[cfg(feature = "dbus")]
                 SubscriptionSpec::DbusGeoClue { map } => {
                     self.dbus_geoclue.subs.push(map.clone());
                 }
@@ -1042,6 +1086,14 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                         spec.shortcuts.clone(),
                         spec.map.clone(),
                     ));
+                }
+                #[cfg(feature = "pam")]
+                SubscriptionSpec::PamAuth(spec) => {
+                    if self.pam_auth_desired.is_none() {
+                        self.pam_auth_desired =
+                            Some((spec.options.clone(), spec.initial_response.clone()));
+                    }
+                    self.pam_auth.subs.push(spec.map.clone());
                 }
                 #[cfg(feature = "control-ipc")]
                 SubscriptionSpec::ControlSignal { signal, msg, .. } => {
@@ -1202,6 +1254,26 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
 
         #[cfg(feature = "dbus")]
         self.sync_dbus(loop_handle, inbox, dbus_client);
+
+        #[cfg(feature = "pam")]
+        {
+            let desired_opts = self.pam_auth_desired.as_ref().map(|(o, _)| o.clone());
+            if self.pam_auth_active != desired_opts {
+                self.pam_auth.cleanup(loop_handle);
+                self.pam_auth_active = None;
+            }
+            if let Some((opts, initial_resp)) = self.pam_auth_desired.take() {
+                let active_opts = opts.clone();
+                self.pam_auth.sync_worker_lazy(
+                    loop_handle,
+                    || |_| {},
+                    |tx| pam_client.spawn_auth_worker(opts, initial_resp, tx),
+                );
+                self.pam_auth_active = Some(active_opts);
+            } else {
+                self.pam_auth.cleanup(loop_handle);
+            }
+        }
 
         #[cfg(feature = "global-shortcuts")]
         if !self.global_shortcut_subs.is_empty() || !self.global_shortcut_workers.is_empty() {
@@ -1564,6 +1636,11 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             screensaver,
             crate::dbus::spawn_screensaver_worker
         );
+        self.dbus_screensaver_server.sync_worker_lazy(
+            loop_handle,
+            || |_| {},
+            |tx| dbus_client.spawn_screensaver_server_worker(tx),
+        );
         sync_cached_shared!(
             self.dbus_geoclue,
             sys_bus,
@@ -1864,6 +1941,7 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
             self.dbus_bluetooth_agent.cleanup(loop_handle);
             self.dbus_modem.cleanup(loop_handle);
             self.dbus_screensaver.cleanup(loop_handle);
+            self.dbus_screensaver_server.cleanup(loop_handle);
             self.dbus_geoclue.cleanup(loop_handle);
             self.dbus_portal_settings.cleanup(loop_handle);
             self.dbus_memory_monitor.cleanup(loop_handle);
@@ -1899,6 +1977,12 @@ impl<M: Clone + 'static> SubscriptionManager<M> {
                 drop(entry.worker);
                 loop_handle.remove(entry.token);
             }
+        }
+        #[cfg(feature = "pam")]
+        {
+            self.pam_auth.cleanup(loop_handle);
+            self.pam_auth_active = None;
+            self.pam_auth_desired = None;
         }
         #[cfg(feature = "control-ipc")]
         {

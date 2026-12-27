@@ -103,6 +103,10 @@ use wayland_protocols_wlr::gamma_control::v1::server::{
     zwlr_gamma_control_manager_v1, zwlr_gamma_control_v1,
 };
 use wayland_protocols_wlr::layer_shell::v1::server::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
+#[cfg(feature = "output-power")]
+use wayland_protocols_wlr::output_power_management::v1::server::{
+    zwlr_output_power_manager_v1, zwlr_output_power_v1,
+};
 #[cfg(feature = "screencopy")]
 use wayland_protocols_wlr::screencopy::v1::server::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
@@ -162,6 +166,8 @@ struct ExtServerCfg {
     enable_toplevel_icon: bool,
     #[cfg(feature = "gamma-control")]
     enable_gamma_control: bool,
+    #[cfg(feature = "output-power")]
+    enable_output_power: bool,
     #[cfg(feature = "color-management")]
     enable_color_management: bool,
 }
@@ -211,6 +217,9 @@ struct ExtTrace {
     gamma_controls_created: usize,
     gamma_table_bytes: Vec<usize>,
     gamma_controls_destroyed: usize,
+    output_powers_created: usize,
+    output_power_modes_set: Vec<u32>,
+    output_powers_destroyed: usize,
     color_surfaces_created: usize,
     color_descs_applied: usize,
     color_surfaces_destroyed: usize,
@@ -1598,6 +1607,60 @@ impl Dispatch<zwlr_gamma_control_v1::ZwlrGammaControlV1, ()> for ExtMockComposit
     }
 }
 
+#[cfg(feature = "output-power")]
+impl_simple_global!(
+    ExtMockCompositor,
+    zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1
+);
+#[cfg(feature = "output-power")]
+impl Dispatch<zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1, ()> for ExtMockCompositor {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        _: &zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1,
+        req: zwlr_output_power_manager_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        di: &mut DataInit<'_, Self>,
+    ) {
+        if let zwlr_output_power_manager_v1::Request::GetOutputPower { id, .. } = req {
+            let pwr = di.init(id, ());
+            state.trace.lock().unwrap().output_powers_created += 1;
+            pwr.mode(zwlr_output_power_v1::Mode::On);
+        }
+    }
+}
+#[cfg(feature = "output-power")]
+impl Dispatch<zwlr_output_power_v1::ZwlrOutputPowerV1, ()> for ExtMockCompositor {
+    fn request(
+        state: &mut Self,
+        _: &Client,
+        res: &zwlr_output_power_v1::ZwlrOutputPowerV1,
+        req: zwlr_output_power_v1::Request,
+        _: &(),
+        _: &DisplayHandle,
+        _: &mut DataInit<'_, Self>,
+    ) {
+        match req {
+            zwlr_output_power_v1::Request::SetMode {
+                mode: WEnum::Value(m),
+            } => {
+                state
+                    .trace
+                    .lock()
+                    .unwrap()
+                    .output_power_modes_set
+                    .push(u32::from(m));
+                res.mode(m);
+            }
+            zwlr_output_power_v1::Request::Destroy => {
+                state.trace.lock().unwrap().output_powers_destroyed += 1;
+            }
+            _ => {}
+        }
+    }
+}
+
 #[cfg(feature = "color-management")]
 impl GlobalDispatch<wp_color_manager_v1::WpColorManagerV1, ()> for ExtMockCompositor {
     fn bind(
@@ -1766,6 +1829,10 @@ fn spawn_ext_mock(
         #[cfg(feature = "gamma-control")]
         if cfg.enable_gamma_control {
             dh.create_global::<ExtMockCompositor, zwlr_gamma_control_manager_v1::ZwlrGammaControlManagerV1, _>(1, ());
+        }
+        #[cfg(feature = "output-power")]
+        if cfg.enable_output_power {
+            dh.create_global::<ExtMockCompositor, zwlr_output_power_manager_v1::ZwlrOutputPowerManagerV1, _>(1, ());
         }
         #[cfg(feature = "color-management")]
         if cfg.enable_color_management {
@@ -2917,4 +2984,95 @@ fn toplevel_screencopy_dual_wlr_ext_and_buffer_constraints_retry() {
         .unwrap();
     stop2.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = srv2.join();
+}
+
+#[cfg(feature = "output-power")]
+#[test]
+fn output_power_management_protocol_roundtrips_dpms_modes_and_cleans_up() {
+    #[derive(Default)]
+    struct State {
+        subscribed: bool,
+        seen: Vec<OutputPowerMode>,
+    }
+
+    #[derive(Clone)]
+    enum Msg {
+        Power(OutputPowerEvent),
+        Done,
+    }
+
+    struct PowerApp;
+    impl Application for PowerApp {
+        type State = State;
+        type Message = Msg;
+
+        fn init(ctx: &mut EffectCtx<'_, Self::Message>) -> Result<Self::State> {
+            assert!(ctx.capabilities().has(Capability::OutputPower));
+            Ok(State {
+                subscribed: true,
+                seen: Vec::new(),
+            })
+        }
+
+        fn update(
+            state: &mut Self::State,
+            msg: Self::Message,
+            ctx: &mut EffectCtx<'_, Self::Message>,
+        ) -> Result<()> {
+            match msg {
+                Msg::Power(OutputPowerEvent::ModeChanged { mode, .. }) => {
+                    state.seen.push(mode);
+                    match state.seen.len() {
+                        1 => {
+                            assert_eq!(mode, OutputPowerMode::On);
+                            ctx.set_output_power(Output::All, OutputPowerMode::Off)?;
+                        }
+                        2 => {
+                            assert_eq!(mode, OutputPowerMode::Off);
+                            ctx.set_output_power(Output::All, OutputPowerMode::On)?;
+                        }
+                        3 => {
+                            assert_eq!(mode, OutputPowerMode::On);
+                            state.subscribed = false;
+                            ctx.after(Duration::from_millis(20), Msg::Done);
+                        }
+                        _ => {}
+                    }
+                }
+                Msg::Power(_) => {}
+                Msg::Done => {
+                    ctx.quit();
+                }
+            }
+            Ok(())
+        }
+
+        fn subscriptions(state: &Self::State) -> Subscriptions<Self::Message> {
+            let mut s = Subscriptions::new();
+            if state.subscribed {
+                s.push(OutputPower::subscribe(Msg::Power));
+            }
+            s
+        }
+
+        fn view(_: &Self::State) -> Surfaces<Self::Message> {
+            Surfaces::new()
+        }
+    }
+
+    let (conn, trace, stop, srv) = spawn_ext_mock(ExtServerCfg {
+        enable_output_power: true,
+        ..Default::default()
+    });
+    App::new()
+        .renderer(RendererPreference::Software)
+        .run_on_connection::<PowerApp>(conn)
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = srv.join();
+
+    let tr = trace.lock().unwrap();
+    assert_eq!(tr.output_powers_created, 1);
+    assert_eq!(tr.output_power_modes_set, vec![0, 1]);
+    assert_eq!(tr.output_powers_destroyed, 1);
 }

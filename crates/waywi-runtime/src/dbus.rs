@@ -8,8 +8,8 @@ pub use builders::Dbus;
 pub use waywi_dbus::global_shortcuts;
 pub use waywi_dbus::{
     accounts, bluetooth, client, file_manager, fprint, gamemode, geoclue, idle_privacy, logind,
-    modem, mpris, network, notifications, polkit, portal, power_profiles, secrets, sensors,
-    services, systemd, tray, types, udisks, updates, upower, worker,
+    modem, mpris, network, notifications, polkit, portal, power_profiles, screensaver_server,
+    secrets, sensors, services, systemd, tray, types, udisks, updates, upower, worker,
 };
 
 pub use waywi_dbus::{
@@ -55,13 +55,14 @@ pub use waywi_dbus::{
     PortalWallpaperOptions, PortalWallpaperTarget, PowerAction, PowerActionSupport,
     PowerProfileHold, PowerProfileKind, PowerProfileSnapshot, PowerProfilesClient,
     PowerProfilesWorker, PrimaryLinkBackend, PrimaryWifiBackend, ScheduledShutdownAction,
-    ScheduledShutdownInfo, ScreenSaverClient, ScreenSaverSnapshot, SecretItemInfo, SecretsClient,
-    SensorOrientation, SensorProxySnapshot, SensorsClient, SensorsWorker, ServiceWatchWorker,
-    SystemdClient, SystemdUnitInfo, SystemdUnitsSnapshot, SystemdUnitsWorker, TimedateClient,
-    TimedateSnapshot, TrayCategory, TrayClient, TrayEvent, TrayIconPixmap, TrayItemSnapshot,
-    TrayMenuItem, TrayMenuLayout, TrayStatus, TrayToolTip, TrayWorker, UDisksBlockDevice,
-    UDisksClient, UDisksDrive, UDisksFormatOptions, UDisksMountOptions, UDisksSmartHealth,
-    UDisksSnapshot, UPowerBatteryLevel, UPowerChargeThresholdSettings, UPowerClient, UPowerDevice,
+    ScheduledShutdownInfo, ScreenSaverClient, ScreenSaverInhibitor, ScreenSaverServerEvent,
+    ScreenSaverServerWorker, ScreenSaverSnapshot, SecretItemInfo, SecretsClient, SensorOrientation,
+    SensorProxySnapshot, SensorsClient, SensorsWorker, ServiceWatchWorker, SystemdClient,
+    SystemdUnitInfo, SystemdUnitsSnapshot, SystemdUnitsWorker, TimedateClient, TimedateSnapshot,
+    TrayCategory, TrayClient, TrayEvent, TrayIconPixmap, TrayItemSnapshot, TrayMenuItem,
+    TrayMenuLayout, TrayStatus, TrayToolTip, TrayWorker, UDisksBlockDevice, UDisksClient,
+    UDisksDrive, UDisksFormatOptions, UDisksMountOptions, UDisksSmartHealth, UDisksSnapshot,
+    UPowerBatteryLevel, UPowerChargeThresholdSettings, UPowerClient, UPowerDevice,
     UPowerDeviceKind, UPowerDeviceState, UPowerKbdBacklight, UPowerSnapshot, UPowerWarningLevel,
     UserAccount, WifiConnectOptions, WifiEnterpriseOptions, spawn_accounts_worker,
     spawn_bluetooth_worker, spawn_colord_worker, spawn_fwupd_worker, spawn_gamemode_worker,

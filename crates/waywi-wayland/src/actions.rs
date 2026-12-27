@@ -73,3 +73,11 @@ pub enum GammaAction {
         output: waywi_core::display::Output,
     },
 }
+
+/// Imperative `zwlr_output_power_management_v1` DPMS action.
+#[cfg(feature = "output-power")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputPowerAction {
+    pub output: waywi_core::display::Output,
+    pub mode: crate::ext::OutputPowerMode,
+}
