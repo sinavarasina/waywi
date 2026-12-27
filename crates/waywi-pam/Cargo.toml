@@ -1,0 +1,18 @@
+[package]
+name = "waywi-pam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Neutral Linux-PAM interactive and one-shot user authentication for waywi"
+repository.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+waywi-core.workspace = true
+calloop.workspace = true
+libc.workspace = true
+tracing.workspace = true

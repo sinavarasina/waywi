@@ -26,6 +26,7 @@ waywi-compositor = { version = "0.4.2", path = "crates/waywi-compositor" }
 waywi-system = { version = "0.4.2", path = "crates/waywi-system" }
 waywi-audio = { version = "0.4.2", path = "crates/waywi-audio" }
 waywi-dbus = { version = "0.4.2", path = "crates/waywi-dbus" }
+waywi-pam = { version = "0.4.2", path = "crates/waywi-pam" }
 waywi-runtime = { version = "0.4.2", path = "crates/waywi-runtime" }
 
 bitflags = "2.11"
