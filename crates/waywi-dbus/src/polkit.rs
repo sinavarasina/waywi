@@ -36,6 +36,7 @@ pub(crate) fn resolve_polkit_cancellation_id(explicit: &str) -> String {
 pub(crate) use agent::PolkitAgentSharedState;
 pub use agent::PolkitAgentWorker;
 pub use authority::spawn_polkit_authority_worker;
+pub(crate) use types::resolve_user_display_session;
 pub use types::{
     PolkitActionDescription, PolkitAgentEvent, PolkitAgentOptions, PolkitAgentReply,
     PolkitAuthRequest, PolkitAuthResult, PolkitAuthorityFeatures, PolkitAuthoritySnapshot,

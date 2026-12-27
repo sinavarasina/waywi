@@ -11,6 +11,7 @@ use crate::worker::{
     parse_name_owner_changed, query_name_owner, race_stop, send_no_reply,
     subscribe_name_owner_changed,
 };
+use waywi_core::SecretString;
 use waywi_core::error::{Result, WaywiError};
 
 use super::helper::{
@@ -64,6 +65,7 @@ impl PolkitAgentSharedState {
     }
 
     pub(crate) fn submit_response(&self, cookie: &str, response: String) -> Result<()> {
+        let secret = SecretString::new(response);
         let ch = self
             .responses
             .lock()
@@ -75,7 +77,7 @@ impl PolkitAgentSharedState {
                     "no active Polkit PAM helper session for cookie `{cookie}`"
                 ))
             })?;
-        if !ch.send(response) {
+        if !ch.send(secret) {
             return Err(WaywiError::dbus(format!(
                 "Polkit PAM helper session for cookie `{cookie}` already closed"
             )));
@@ -270,7 +272,12 @@ impl PolkitAgentIface {
                 }
                 PolkitAgentReply::Authenticate { user, response } => {
                     match self
-                        .run_helper_attempt(&user, &cookie, Some(response), &cancel_sig)
+                        .run_helper_attempt(
+                            &user,
+                            &cookie,
+                            Some(SecretString::new(response)),
+                            &cancel_sig,
+                        )
                         .await
                     {
                         HelperOutcome::Success => {
@@ -323,7 +330,7 @@ impl PolkitAgentIface {
         &self,
         user: &str,
         cookie: &str,
-        initial_response: Option<String>,
+        initial_response: Option<SecretString>,
         cancel_sig: &AsyncStopSignal,
     ) -> HelperOutcome {
         let done_slot = AsyncReplySlot::<HelperOutcome>::new();

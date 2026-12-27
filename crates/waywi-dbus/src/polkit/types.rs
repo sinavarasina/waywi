@@ -358,7 +358,7 @@ impl PolkitAgentOptions {
 }
 
 /// Application reply to a pending [`PolkitAuthRequest`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PolkitAgentReply {
     /// Authenticate `user` with an initial `response` (password/PIN) via `polkit-agent-helper-1`.
     /// If PAM requests additional interactive prompts (e.g. 2FA/OTP), follow up with
@@ -372,6 +372,23 @@ pub enum PolkitAgentReply {
     Complete,
     /// User cancelled or dismissed the prompt (returns `org.freedesktop.PolicyKit1.Error.Cancelled`).
     Cancel,
+}
+
+impl std::fmt::Debug for PolkitAgentReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Authenticate { user, response: _ } => f
+                .debug_struct("Authenticate")
+                .field("user", user)
+                .field("response", &"<redacted>")
+                .finish(),
+            Self::StartSession { user } => {
+                f.debug_struct("StartSession").field("user", user).finish()
+            }
+            Self::Complete => f.write_str("Complete"),
+            Self::Cancel => f.write_str("Cancel"),
+        }
+    }
 }
 
 /// Events emitted by `Dbus::polkit_agent` and
@@ -456,13 +473,73 @@ pub(crate) fn read_process_start_time(pid: u32) -> Option<u64> {
     after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
 }
 
+/// Parses an `org.freedesktop.login1.User.Display` `(so)` D-Bus property value into
+/// `(session_id, session_object_path)`.
+pub(crate) fn parse_login1_user_display(val: &OwnedValue) -> Option<(String, String)> {
+    let Value::Structure(structure) = crate::zvariant_helpers::unwrap_value(val) else {
+        return None;
+    };
+    let fields = structure.fields();
+    if fields.len() < 2 {
+        return None;
+    }
+    let Value::Str(sid) = crate::zvariant_helpers::unwrap_value(&fields[0]) else {
+        return None;
+    };
+    let path = match crate::zvariant_helpers::unwrap_value(&fields[1]) {
+        Value::ObjectPath(p) => p.as_str(),
+        Value::Str(p) => p.as_str(),
+        _ => return None,
+    };
+    let sid = sid.trim();
+    let path = path.trim();
+    if sid.is_empty() || path.is_empty() || path == "/" {
+        return None;
+    }
+    Some((sid.to_owned(), path.to_owned()))
+}
+
+/// Resolves the calling user's primary graphical display `(session_id, session_object_path)` via
+/// `org.freedesktop.login1.Manager.GetUser(uid)` -> `User.Display`.
+///
+/// Works even when the caller runs inside a `systemd --user` service outside the login session
+/// cgroup where `GetSessionByPID` fails.
+pub(crate) async fn resolve_user_display_session(
+    conn: &zbus::Connection,
+) -> Option<(String, String)> {
+    let uid = rustix::process::getuid().as_raw();
+    let user_reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            "/org/freedesktop/login1",
+            Some("org.freedesktop.login1.Manager"),
+            "GetUser",
+            &(uid,),
+        )
+        .await
+        .ok()?;
+    let user_path: zbus::zvariant::OwnedObjectPath = user_reply.body().deserialize().ok()?;
+    let disp_reply = conn
+        .call_method(
+            Some("org.freedesktop.login1"),
+            user_path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &("org.freedesktop.login1.User", "Display"),
+        )
+        .await
+        .ok()?;
+    let val: OwnedValue = disp_reply.body().deserialize().ok()?;
+    parse_login1_user_display(&val)
+}
+
 pub(crate) async fn resolve_current_session_id(conn: &zbus::Connection) -> Option<String> {
     if let Ok(sid) = std::env::var("XDG_SESSION_ID")
         && !sid.trim().is_empty()
     {
         return Some(sid);
     }
-    let reply = conn
+    if let Ok(reply) = conn
         .call_method(
             Some("org.freedesktop.login1"),
             "/org/freedesktop/login1",
@@ -471,23 +548,25 @@ pub(crate) async fn resolve_current_session_id(conn: &zbus::Connection) -> Optio
             &(std::process::id(),),
         )
         .await
-        .ok()?;
-    let path: zbus::zvariant::OwnedObjectPath = reply.body().deserialize().ok()?;
-    let id_reply = conn
-        .call_method(
-            Some("org.freedesktop.login1"),
-            path.as_str(),
-            Some("org.freedesktop.DBus.Properties"),
-            "Get",
-            &("org.freedesktop.login1.Session", "Id"),
-        )
-        .await
-        .ok()?;
-    let val: OwnedValue = id_reply.body().deserialize().ok()?;
-    match crate::zvariant_helpers::unwrap_value(&val) {
-        Value::Str(s) if !s.is_empty() => Some(s.to_string()),
-        _ => None,
+        && let Ok(path) = reply
+            .body()
+            .deserialize::<zbus::zvariant::OwnedObjectPath>()
+        && let Ok(id_reply) = conn
+            .call_method(
+                Some("org.freedesktop.login1"),
+                path.as_str(),
+                Some("org.freedesktop.DBus.Properties"),
+                "Get",
+                &("org.freedesktop.login1.Session", "Id"),
+            )
+            .await
+        && let Ok(val) = id_reply.body().deserialize::<OwnedValue>()
+        && let Value::Str(s) = crate::zvariant_helpers::unwrap_value(&val)
+        && !s.is_empty()
+    {
+        return Some(s.to_string());
     }
+    resolve_user_display_session(conn).await.map(|(sid, _)| sid)
 }
 
 /// Resolves the default subject for authority/agent operations: current login1 `unix-session`
@@ -639,5 +718,31 @@ mod tests {
         assert!(res.is_dismissed());
         assert!(res.is_temporary());
         assert_eq!(res.temporary_authorization_id(), Some("tmpauth1"));
+    }
+
+    #[test]
+    fn polkit_agent_reply_redacts_response_in_debug_and_parses_user_display() {
+        let reply = PolkitAgentReply::Authenticate {
+            user: "alice".into(),
+            response: "top-secret-password".into(),
+        };
+        let dbg = format!("{reply:?}");
+        assert!(dbg.contains("alice"));
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("top-secret-password"));
+
+        let path =
+            zbus::zvariant::ObjectPath::try_from("/org/freedesktop/login1/session/_32").unwrap();
+        let display_struct: zbus::zvariant::Structure<'_> = ("2", path).into();
+        let val = OwnedValue::try_from(Value::Structure(display_struct)).unwrap();
+        assert_eq!(
+            parse_login1_user_display(&val),
+            Some(("2".into(), "/org/freedesktop/login1/session/_32".into()))
+        );
+
+        let empty_path = zbus::zvariant::ObjectPath::try_from("/").unwrap();
+        let empty_struct: zbus::zvariant::Structure<'_> = ("", empty_path).into();
+        let empty_val = OwnedValue::try_from(Value::Structure(empty_struct)).unwrap();
+        assert_eq!(parse_login1_user_display(&empty_val), None);
     }
 }
