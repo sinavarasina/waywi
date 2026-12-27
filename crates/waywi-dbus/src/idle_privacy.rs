@@ -4,6 +4,10 @@
 use waywi_core::error::{Result, WaywiError};
 
 use super::client::{DbusActionLane, DbusClient, DbusSharedBus, LaneActionSpec};
+use super::screensaver_server::{
+    SCREENSAVER_LEGACY_PATH, SCREENSAVER_PATH as SCREENSAVER_SERVER_PATH, ScreenSaverIface,
+    ScreenSaverInhibitor,
+};
 use super::types::DbusBus;
 use super::worker::ServiceWatchWorker;
 use super::zvariant_helpers::{dict_bool, get_all};
@@ -105,6 +109,68 @@ impl ScreenSaverClient<'_> {
                 Ok(())
             },
         )
+    }
+
+    /// Updates the authoritative active/locked state exposed by the local
+    /// `org.freedesktop.ScreenSaver` server (`Dbus::screensaver_server`), emitting
+    /// `ActiveChanged(active)` on both `/org/freedesktop/ScreenSaver` and `/ScreenSaver` when the
+    /// state transitions.
+    pub fn set_server_active(&self, active: bool) -> Result<()> {
+        let changed = self.0.screensaver_server_state.set_active(active);
+        if !changed {
+            return Ok(());
+        }
+        let Some(conn) = self.0.screensaver_server_state.connection() else {
+            return Ok(());
+        };
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::Desktop,
+                DbusBus::Session,
+                "ScreenSaver.ActiveChanged",
+                SCREENSAVER_SERVER_PATH,
+            )
+            .with_coalesce("screensaver:active_changed"),
+            move |_| async move {
+                for path in [SCREENSAVER_SERVER_PATH, SCREENSAVER_LEGACY_PATH] {
+                    if let Ok(iface) = conn
+                        .object_server()
+                        .interface::<_, ScreenSaverIface>(path)
+                        .await
+                    {
+                        ScreenSaverIface::active_changed(iface.signal_emitter(), active)
+                            .await
+                            .map_err(|e| {
+                                WaywiError::dbus(format!(
+                                    "ScreenSaver.ActiveChanged on {path} failed: {e}"
+                                ))
+                            })?;
+                    }
+                }
+                Ok(())
+            },
+        )
+    }
+
+    /// Updates the idle state reported by the local `org.freedesktop.ScreenSaver` server's
+    /// `GetSessionIdleTime` method (for example fed from Wayland `ext-idle-notify-v1` or
+    /// `systemd-logind`).
+    pub fn set_server_idle(&self, idle: bool) {
+        self.0.screensaver_server_state.set_idle(idle);
+    }
+
+    /// Returns all currently active inhibit holds registered on the local
+    /// `org.freedesktop.ScreenSaver` server in deterministic cookie order.
+    #[must_use]
+    pub fn server_inhibitors(&self) -> Vec<ScreenSaverInhibitor> {
+        self.0.screensaver_server_state.inhibitors()
+    }
+
+    /// Returns `true` when at least one D-Bus client currently holds an active `Inhibit` lock on
+    /// the local `org.freedesktop.ScreenSaver` server.
+    #[must_use]
+    pub fn is_server_inhibited(&self) -> bool {
+        self.0.screensaver_server_state.is_inhibited()
     }
 }
 

@@ -970,6 +970,7 @@ pub struct DbusClient {
     /// Shared snapshot cache updated by active subscription workers.
     pub cache: Arc<DbusSnapshotCache>,
     pub(crate) notifications_state: Arc<super::notifications::NotificationServerState>,
+    pub(crate) screensaver_server_state: Arc<super::screensaver_server::ScreenSaverServerState>,
     pub(crate) bluetooth_agent_pending: super::bluetooth::PendingAgentMap,
     pub(crate) nm_secret_agent_pending: super::network::PendingNmSecretMap,
     pub(crate) iwd_agent_pending: super::network::PendingIwdAgentMap,
@@ -1013,6 +1014,9 @@ impl DbusClient {
             action_outbox,
             cache: Arc::new(DbusSnapshotCache::default()),
             notifications_state: Arc::new(super::notifications::NotificationServerState::default()),
+            screensaver_server_state: Arc::new(
+                super::screensaver_server::ScreenSaverServerState::default(),
+            ),
             bluetooth_agent_pending: Arc::new(Mutex::new(HashMap::new())),
             nm_secret_agent_pending: Arc::new(Mutex::new(HashMap::new())),
             iwd_agent_pending: Arc::new(Mutex::new(HashMap::new())),
@@ -1037,6 +1041,18 @@ impl DbusClient {
         super::notifications::NotificationServerWorker::spawn(
             sender,
             Arc::clone(&self.notifications_state),
+        )
+    }
+
+    /// Spawns the `org.freedesktop.ScreenSaver` server worker bound to this client's state.
+    #[must_use]
+    pub fn spawn_screensaver_server_worker(
+        &self,
+        sender: calloop::channel::Sender<super::screensaver_server::ScreenSaverServerEvent>,
+    ) -> super::screensaver_server::ScreenSaverServerWorker {
+        super::screensaver_server::ScreenSaverServerWorker::spawn(
+            sender,
+            Arc::clone(&self.screensaver_server_state),
         )
     }
 

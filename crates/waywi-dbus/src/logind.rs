@@ -387,6 +387,22 @@ impl LogindClient<'_> {
         self.call_session_action(session_id, "Terminate", "terminate")
     }
 
+    /// Updates `org.freedesktop.login1.Session.LockedHint` (`None` targets the active session).
+    ///
+    /// Uses latest-wins coalescing on [`DbusActionLane::Desktop`] so rapid lock/unlock
+    /// transitions always deliver the most recent state to `systemd-logind`.
+    pub fn set_locked_hint(&self, session_id: Option<&str>, locked: bool) -> Result<()> {
+        self.call_session_bool_hint(session_id, "SetLockedHint", "locked_hint", locked)
+    }
+
+    /// Updates `org.freedesktop.login1.Session.IdleHint` (`None` targets the active session).
+    ///
+    /// Uses latest-wins coalescing on [`DbusActionLane::Desktop`] so rapid idle/resume
+    /// transitions always deliver the most recent state to `systemd-logind`.
+    pub fn set_idle_hint(&self, session_id: Option<&str>, idle: bool) -> Result<()> {
+        self.call_session_bool_hint(session_id, "SetIdleHint", "idle_hint", idle)
+    }
+
     /// Sets device brightness via `org.freedesktop.login1.Session.SetBrightness` without root.
     pub fn set_brightness(&self, subsystem: &str, name: &str, brightness: u32) -> Result<()> {
         let sub = subsystem.to_owned();
@@ -459,20 +475,7 @@ impl LogindClient<'_> {
         method: &'static str,
         dedup_tag: &'static str,
     ) -> Result<()> {
-        let explicit = match session_id {
-            Some(sid) => {
-                let trimmed = sid.trim();
-                if trimmed.is_empty() {
-                    return Err(WaywiError::dbus("empty logind session_id"));
-                }
-                if trimmed.starts_with('/') {
-                    Some(validate_object_path(trimmed, "logind session path")?)
-                } else {
-                    Some(trimmed.to_owned())
-                }
-            }
-            None => None,
-        };
+        let explicit = parse_optional_session_id(session_id)?;
         let target = explicit
             .clone()
             .unwrap_or_else(|| LOGIN1_SESSION_AUTO.to_owned());
@@ -504,6 +507,64 @@ impl LogindClient<'_> {
                 Ok(())
             },
         )
+    }
+
+    fn call_session_bool_hint(
+        self,
+        session_id: Option<&str>,
+        method: &'static str,
+        coalesce_tag: &'static str,
+        value: bool,
+    ) -> Result<()> {
+        let explicit = parse_optional_session_id(session_id)?;
+        let target = explicit
+            .clone()
+            .unwrap_or_else(|| LOGIN1_SESSION_AUTO.to_owned());
+        let coalesce = format!("logind:{coalesce_tag}:{target}");
+        self.0.submit_lane_action(
+            LaneActionSpec::fast(
+                DbusActionLane::Desktop,
+                DbusBus::System,
+                format!("Session.{method}"),
+                target,
+            )
+            .with_coalesce(coalesce),
+            move |conn| async move {
+                let path = match explicit.as_deref() {
+                    Some(sid) => resolve_session_path(&conn, Some(sid)).await?,
+                    None => resolve_session_path(&conn, None)
+                        .await
+                        .unwrap_or_else(|_| LOGIN1_SESSION_AUTO.to_owned()),
+                };
+                conn.call_method(
+                    Some(LOGIN1_DEST),
+                    path.as_str(),
+                    Some(LOGIN1_SESSION_IFACE),
+                    method,
+                    &(value,),
+                )
+                .await
+                .map_err(|e| WaywiError::dbus(format!("Session.{method} failed: {e}")))?;
+                Ok(())
+            },
+        )
+    }
+}
+
+fn parse_optional_session_id(session_id: Option<&str>) -> Result<Option<String>> {
+    match session_id {
+        Some(sid) => {
+            let trimmed = sid.trim();
+            if trimmed.is_empty() {
+                return Err(WaywiError::dbus("empty logind session_id"));
+            }
+            if trimmed.starts_with('/') {
+                Ok(Some(validate_object_path(trimmed, "logind session path")?))
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        None => Ok(None),
     }
 }
 
@@ -752,7 +813,7 @@ async fn resolve_session_path(
     {
         return Ok(p.to_string());
     }
-    let reply = conn
+    if let Ok(reply) = conn
         .call_method(
             Some(LOGIN1_DEST),
             LOGIN1_MANAGER_PATH,
@@ -761,12 +822,16 @@ async fn resolve_session_path(
             &(std::process::id(),),
         )
         .await
-        .map_err(|e| WaywiError::dbus(format!("Manager.GetSessionByPID failed: {e}")))?;
-    let p: OwnedObjectPath = reply
-        .body()
-        .deserialize()
-        .map_err(|e| WaywiError::dbus(e.to_string()))?;
-    Ok(p.to_string())
+        && let Ok(p) = reply.body().deserialize::<OwnedObjectPath>()
+    {
+        return Ok(p.to_string());
+    }
+    if let Some((_, display_path)) = super::polkit::resolve_user_display_session(conn).await {
+        return Ok(display_path);
+    }
+    Err(WaywiError::dbus(
+        "failed to resolve active logind session path via GetSessionByPID or User.Display",
+    ))
 }
 
 async fn query_can(conn: &zbus::Connection, method: &'static str) -> PowerActionSupport {
@@ -864,5 +929,26 @@ async fn read_logind_snapshot(
 impl std::fmt::Debug for LogindWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LogindWorker").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_optional_session_id_for_hints_and_session_actions() {
+        assert_eq!(parse_optional_session_id(None).unwrap(), None);
+        assert_eq!(
+            parse_optional_session_id(Some("  c2  ")).unwrap(),
+            Some("c2".to_owned())
+        );
+        assert_eq!(
+            parse_optional_session_id(Some("/org/freedesktop/login1/session/_32")).unwrap(),
+            Some("/org/freedesktop/login1/session/_32".to_owned())
+        );
+        assert!(parse_optional_session_id(Some("")).is_err());
+        assert!(parse_optional_session_id(Some("   ")).is_err());
+        assert!(parse_optional_session_id(Some("/invalid/path//double")).is_err());
     }
 }

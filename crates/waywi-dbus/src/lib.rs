@@ -21,6 +21,7 @@ pub mod notifications;
 pub mod polkit;
 pub mod portal;
 pub mod power_profiles;
+pub mod screensaver_server;
 pub mod secrets;
 pub mod sensors;
 pub mod services;
@@ -110,6 +111,9 @@ pub use self::portal::{
 pub use self::power_profiles::{
     PowerProfileHold, PowerProfileKind, PowerProfileSnapshot, PowerProfilesClient,
     PowerProfilesWorker,
+};
+pub use self::screensaver_server::{
+    ScreenSaverInhibitor, ScreenSaverServerEvent, ScreenSaverServerWorker,
 };
 pub use self::secrets::{SecretItemInfo, SecretsClient};
 pub use self::sensors::{
