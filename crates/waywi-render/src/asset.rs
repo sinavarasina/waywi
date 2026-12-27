@@ -10,7 +10,7 @@ pub use self::decode::{
     decode_image_bytes, decode_image_bytes_sized, detect_format, hash_bytes, read_bounded_file,
 };
 pub use self::types::{AssetSource, DecodedImage, ImageFormat};
-pub use waywi_core::asset::{AssetId, ImageAsset};
+pub use waywi_core::asset::{AssetId, ImageAsset, RawPixelFormat};
 pub use waywi_core::memory::AssetRetention;
 
 impl waywi_ui::traits::AssetMetadata for AssetCache {

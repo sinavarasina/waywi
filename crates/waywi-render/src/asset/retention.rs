@@ -101,9 +101,9 @@ impl AssetCache {
                 };
                 decode_image_bytes_sized(bytes, *format, effective_svg_px, entry.revision)?
             }
-            AssetSource::RawPixels => {
+            AssetSource::RawPixels | AssetSource::DynamicRgba | AssetSource::GpuExternal => {
                 return Err(WaywiError::asset_decode(format!(
-                    "raw pixel asset {id:?} has no re-decodable backing source"
+                    "asset {id:?} has no re-decodable backing source"
                 )));
             }
         };
@@ -206,7 +206,11 @@ impl AssetCache {
                 continue;
             };
             let id = asset.id;
-            if self.entries.get(&id).is_some_and(|e| e.image.is_none()) {
+            if self
+                .entries
+                .get(&id)
+                .is_some_and(|e| e.image.is_none() && !e.source.is_gpu_external())
+            {
                 if let Err(err) = self.ensure_decoded(id) {
                     tracing::debug!(?id, error = %err, "on-demand asset redecode failed");
                 }

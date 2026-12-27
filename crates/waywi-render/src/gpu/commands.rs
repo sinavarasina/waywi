@@ -15,6 +15,7 @@ use waywi_ui::traits::CanvasOp;
 #[cfg(feature = "text")]
 use waywi_ui::traits::TextMeasureStyle;
 
+use super::live::LiveTextureStore;
 use super::textures::GpuTextureCache;
 
 #[inline]
@@ -124,6 +125,7 @@ fn to_femto_transform(affine: Affine2D, scale: f32) -> Transform2D {
 pub(crate) fn encode_commands(
     canvas: &mut Canvas<WGPURenderer>,
     textures: &mut GpuTextureCache,
+    live: &mut LiveTextureStore,
     #[cfg(feature = "text")] text_engine: &mut TextEngine,
     scene: FrameScene<'_>,
 ) {
@@ -220,6 +222,46 @@ pub(crate) fn encode_commands(
                 filter,
                 source_rect,
             } => {
+                if live.get(asset.id).is_none()
+                    && assets.is_dynamic(asset.id)
+                    && let Some(decoded) = assets.get(asset.id)
+                {
+                    live.sync_dynamic_rgba(
+                        canvas,
+                        asset.id,
+                        super::live::DynamicRgbaUpload {
+                            width: decoded.width,
+                            height: decoded.height,
+                            rgba: decoded.pixels.as_ref(),
+                            damage: None,
+                            filter: *filter,
+                        },
+                    );
+                }
+                if let Some(live_img) = live.get(asset.id) {
+                    if let Some(sr) = source_rect {
+                        draw_textured_subrect(
+                            canvas,
+                            cmd,
+                            scale_f,
+                            live_img.id,
+                            (live_img.width, live_img.height),
+                            sr.as_tuple(),
+                            *fit,
+                        );
+                    } else {
+                        draw_textured_rect(
+                            canvas,
+                            cmd,
+                            scale_f,
+                            live_img.id,
+                            live_img.width,
+                            live_img.height,
+                            *fit,
+                        );
+                    }
+                    continue;
+                }
                 if let Some(sr) = source_rect
                     && *filter == ImageFilter::Nearest
                 {

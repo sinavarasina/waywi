@@ -58,7 +58,13 @@ fn corrupt_and_oversized_asset_inputs_fail_honestly() {
 fn raw_rgba_asset_roundtrip_and_retention() {
     let mut cache = AssetCache::new();
     let asset = cache
-        .insert_raw_pixels(2, 1, 8, true, &[200, 0, 0, 128, 0, 255, 0, 255])
+        .insert_raw_pixels(
+            2,
+            1,
+            8,
+            waywi_render::RawPixelFormat::Rgba8Straight,
+            &[200, 0, 0, 128, 0, 255, 0, 255],
+        )
         .expect("load raw RGBA");
     assert_eq!(asset.width, 2);
     assert_eq!(asset.height, 1);

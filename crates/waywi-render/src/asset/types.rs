@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use waywi_core::asset::{AssetId, ImageAsset};
+pub use waywi_core::asset::{AssetId, ImageAsset, RawPixelFormat};
 pub use waywi_core::memory::AssetRetention;
 
 /// Decoded RGBA8 premultiplied bitmap stored once in the shared cache.
@@ -43,13 +43,33 @@ pub enum AssetSource {
         min_svg_px: u32,
     },
     RawPixels,
+    /// Mutable in-place CPU RGBA8 asset owned by a unique `AssetId` (not content-deduplicated).
+    DynamicRgba,
+    /// GPU-resident external texture (for example an imported DMA-BUF capture stream) with no CPU
+    /// pixel copy stored in `AssetCache`.
+    GpuExternal,
 }
 
 impl AssetSource {
     #[inline]
     #[must_use]
     pub const fn is_reclaimable(&self) -> bool {
-        !matches!(self, Self::RawPixels)
+        !matches!(
+            self,
+            Self::RawPixels | Self::DynamicRgba | Self::GpuExternal
+        )
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_dynamic(&self) -> bool {
+        matches!(self, Self::DynamicRgba)
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_gpu_external(&self) -> bool {
+        matches!(self, Self::GpuExternal)
     }
 }
 

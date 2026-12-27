@@ -1,8 +1,9 @@
 //! Unified runtime renderer owning one shared [`TextEngine`] (when `text` is enabled) and
 //! dispatching between software (`tiny-skia`) and hardware GPU (`femtovg` + `wgpu`) backends.
 
-use waywi_core::asset::AssetId;
+use waywi_core::asset::{AssetId, ImageFilter};
 use waywi_core::capabilities::Capability;
+use waywi_core::capture::DmabufBufferSpec;
 use waywi_core::display::RetainedSurfaceKey;
 use waywi_core::error::{Error, Result};
 #[cfg(not(feature = "text"))]
@@ -15,7 +16,8 @@ use waywi_ui::input::NodeId;
 use waywi_ui::traits::{TextMeasureStyle, TextMeasurer};
 
 use crate::backend::{
-    FrameScene, RenderBackend, RendererPreference, WaylandPresentOutcome, WaylandPresentTarget,
+    DmabufPresentParams, FrameScene, RenderBackend, RendererPreference, WaylandPresentOutcome,
+    WaylandPresentTarget,
 };
 #[cfg(feature = "renderer-gpu")]
 use crate::gpu::GpuRenderer;
@@ -149,6 +151,87 @@ impl TextMeasurer for ActiveRenderer {
 }
 
 impl RenderBackend for ActiveRenderer {
+    fn supports_dmabuf_import(&self) -> bool {
+        #[cfg(feature = "renderer-gpu")]
+        if let ActiveBackend::Gpu(r) = &self.backend {
+            return r.supports_dmabuf_import();
+        }
+        false
+    }
+
+    fn register_dmabuf_slots(
+        &mut self,
+        stream_id: u64,
+        slots: Vec<(u32, DmabufBufferSpec)>,
+    ) -> Result<()> {
+        #[cfg(feature = "renderer-gpu")]
+        if let ActiveBackend::Gpu(r) = &mut self.backend {
+            return r.register_dmabuf_slots(stream_id, slots);
+        }
+        let _unused = (stream_id, slots);
+        Err(Error::render(
+            "active renderer does not support DMA-BUF import",
+        ))
+    }
+
+    fn drop_dmabuf_slots(&mut self, stream_id: u64) {
+        #[cfg(feature = "renderer-gpu")]
+        if let ActiveBackend::Gpu(r) = &mut self.backend {
+            r.drop_dmabuf_slots(stream_id);
+        }
+        #[cfg(not(feature = "renderer-gpu"))]
+        {
+            let _unused = stream_id;
+        }
+    }
+
+    fn present_dmabuf_slot(
+        &mut self,
+        stream_id: u64,
+        slot_id: u32,
+        asset_id: AssetId,
+        params: DmabufPresentParams,
+    ) -> Result<()> {
+        #[cfg(feature = "renderer-gpu")]
+        if let ActiveBackend::Gpu(r) = &mut self.backend {
+            return r.present_dmabuf_slot(stream_id, slot_id, asset_id, params);
+        }
+        let _unused = (stream_id, slot_id, asset_id, params);
+        Err(Error::render(
+            "active renderer does not support DMA-BUF import",
+        ))
+    }
+
+    fn sync_dynamic_rgba(
+        &mut self,
+        asset_id: AssetId,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        damage: Option<BufferRect>,
+        filter: ImageFilter,
+    ) {
+        #[cfg(feature = "renderer-gpu")]
+        if let ActiveBackend::Gpu(r) = &mut self.backend {
+            r.sync_dynamic_rgba(asset_id, width, height, rgba, damage, filter);
+        }
+        #[cfg(not(feature = "renderer-gpu"))]
+        {
+            let _unused = (asset_id, width, height, rgba, damage, filter);
+        }
+    }
+
+    fn drop_live_texture(&mut self, asset_id: AssetId) {
+        #[cfg(feature = "renderer-gpu")]
+        if let ActiveBackend::Gpu(r) = &mut self.backend {
+            r.drop_live_texture(asset_id);
+        }
+        #[cfg(not(feature = "renderer-gpu"))]
+        {
+            let _unused = asset_id;
+        }
+    }
+
     fn drop_canvas_cache_for(&mut self, node_ids: &[NodeId]) {
         match &mut self.backend {
             ActiveBackend::Software(r) => r.drop_canvas_cache_for(node_ids),

@@ -12,9 +12,10 @@ pub mod software;
 pub mod text;
 
 pub use self::active::ActiveRenderer;
-pub use self::asset::{AssetCache, AssetSource, DecodedImage, ImageFormat};
+pub use self::asset::{AssetCache, AssetSource, DecodedImage, ImageFormat, RawPixelFormat};
 pub use self::backend::{
-    FrameScene, RenderBackend, RendererPreference, WaylandPresentOutcome, WaylandPresentTarget,
+    DmabufPresentParams, FrameScene, RenderBackend, RendererPreference, WaylandPresentOutcome,
+    WaylandPresentTarget,
 };
 #[cfg(feature = "renderer-gpu")]
 pub use self::gpu::GpuRenderer;

@@ -3,10 +3,11 @@
 //!
 //! Decoupled from `wayland-client` via [`RawWaylandSurface`] and [`RawWaylandDisplayOwner`](waywi_core::raw_wayland::RawWaylandDisplayOwner).
 
-use waywi_core::asset::AssetId;
+use waywi_core::asset::{AssetId, ImageFilter};
+use waywi_core::capture::DmabufBufferSpec;
 use waywi_core::color::Color;
-use waywi_core::display::RetainedSurfaceKey;
-use waywi_core::error::Result;
+use waywi_core::display::{OutputTransform, RetainedSurfaceKey};
+use waywi_core::error::{Error, Result};
 use waywi_core::geometry::{BufferPx, BufferRect, LogicalSize, ScaleFactor};
 pub use waywi_core::present::WaylandPresentOutcome;
 use waywi_core::raw_wayland::RawWaylandSurface;
@@ -48,8 +49,65 @@ pub struct WaylandPresentTarget {
     pub logical_size: LogicalSize,
 }
 
+/// Parameters for normalizing an imported DMA-BUF slot into a GPU live display texture.
+#[derive(Debug, Clone, Copy)]
+pub struct DmabufPresentParams {
+    pub dst_width: u32,
+    pub dst_height: u32,
+    pub transform: OutputTransform,
+    /// Normalized `[x0, y0, width, height]` crop region in upright `[0.0, 1.0]` UV space.
+    pub crop_uv: [f32; 4],
+}
+
 /// Unified renderer interface consumed by the Wayland/headless presentation loops.
 pub trait RenderBackend {
+    /// Returns `true` when the active renderer supports zero-copy Vulkan DMA-BUF texture import.
+    fn supports_dmabuf_import(&self) -> bool {
+        false
+    }
+
+    /// Imports DMA-BUF ring slots for a persistent capture stream.
+    fn register_dmabuf_slots(
+        &mut self,
+        _stream_id: u64,
+        _slots: Vec<(u32, DmabufBufferSpec)>,
+    ) -> Result<()> {
+        Err(Error::render(
+            "active renderer does not support DMA-BUF import",
+        ))
+    }
+
+    /// Releases imported DMA-BUF ring slots for `stream_id`.
+    fn drop_dmabuf_slots(&mut self, _stream_id: u64) {}
+
+    /// Normalizes a ready DMA-BUF slot into the live display texture bound to `asset_id`.
+    fn present_dmabuf_slot(
+        &mut self,
+        _stream_id: u64,
+        _slot_id: u32,
+        _asset_id: AssetId,
+        _params: DmabufPresentParams,
+    ) -> Result<()> {
+        Err(Error::render(
+            "active renderer does not support DMA-BUF import",
+        ))
+    }
+
+    /// Updates a dynamic CPU RGBA8 asset's GPU live texture in place (optional partial damage).
+    fn sync_dynamic_rgba(
+        &mut self,
+        _asset_id: AssetId,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+        _damage: Option<BufferRect>,
+        _filter: ImageFilter,
+    ) {
+    }
+
+    /// Releases any dedicated live texture associated with `asset_id`.
+    fn drop_live_texture(&mut self, _asset_id: AssetId) {}
+
     /// Drops cached intermediate pixmaps/textures owned by retired canvas/text nodes.
     fn drop_canvas_cache_for(&mut self, node_ids: &[NodeId]);
 

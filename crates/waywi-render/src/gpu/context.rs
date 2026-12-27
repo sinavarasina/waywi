@@ -92,9 +92,17 @@ impl GpuContext {
         }))
         .ok()?;
 
+        let mut required_features = wgpu::Features::empty();
+        if adapter
+            .features()
+            .contains(wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF)
+        {
+            required_features |= wgpu::Features::VULKAN_EXTERNAL_MEMORY_DMA_BUF;
+        }
+
         let (device, queue) = block_on_ready(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("waywi-gpu-device"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             memory_hints: Self::memory_hints_for(memory_policy),
             ..Default::default()
@@ -125,6 +133,11 @@ impl GpuContext {
             instance,
             offscreen_format,
         })
+    }
+
+    #[must_use]
+    pub(crate) fn supports_dmabuf_import(&self) -> bool {
+        super::dmabuf::is_vulkan_dmabuf_supported(&self.device)
     }
 
     pub(crate) fn begin_frame(&mut self, width: u32, height: u32, bg: FemtoColor) {
