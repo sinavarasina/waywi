@@ -1,13 +1,16 @@
 //! Wayland screen/output and per-window pixel capture backend supporting:
-//! 1. `ext_image_copy_capture_v1` + `ext_output_image_capture_source_manager_v1` (preferred for outputs)
+//! 1. `ext_image_copy_capture_v1` + `ext_output_image_capture_source_manager_v1` (one-shot and persistent damage-tracked streams)
 //! 2. `ext_image_copy_capture_v1` + `ext_foreign_toplevel_image_capture_source_manager_v1` (per-window toplevel capture)
-//! 3. `zwlr_screencopy_manager_v1` (fallback & native sub-region capture)
+//! 3. Zero-copy GPU DMA-BUF capture via `zwp_linux_dmabuf_v1` + runtime `libgbm.so.1`
+//! 4. `zwlr_screencopy_manager_v1` (fallback & native sub-region capture with v2 `copy_with_damage`)
 
 mod decode;
 mod ext;
+pub(crate) mod gbm;
+pub(crate) mod stream;
 mod wlr;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use memmap2::Mmap;
 use wayland_client::QueueHandle;
@@ -26,27 +29,62 @@ use wayland_protocols::ext::image_copy_capture::v1::client::{
     ext_image_copy_capture_manager_v1::{ExtImageCopyCaptureManagerV1, Options},
     ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1,
 };
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1;
 use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1::ZwlrScreencopyFrameV1,
     zwlr_screencopy_manager_v1::ZwlrScreencopyManagerV1,
 };
 
 use waywi_core::capabilities::Capability;
+use waywi_core::display::OutputId;
 use waywi_core::error::{Error as WaywiError, Result};
 use waywi_core::geometry::{Bounds, LogicalSize};
 
-use self::decode::decode_raw_shm_to_rgba;
+use self::decode::{decode_raw_shm_to_rgba, sanitize_capture_region};
+use self::stream::{CaptureStreamSession, ExtConstraintBatch, start_wlr_stream_frame};
 use crate::connection::WaylandState;
-use crate::ext::ScreencopyFrame;
+use crate::ext::{CaptureStreamConfig, ScreencopyFrame, ScreencopyOptions};
+use crate::surface_state::WaylandEvent;
+
+pub use self::stream::RawShmStreamFrame;
 
 pub(super) const MAX_CAPTURE_BYTES: usize = 128 * 1024 * 1024;
 
-/// User data tagging a temporary `wl_buffer` created solely for one screencopy capture.
+/// User data tagging a temporary or ring `wl_buffer` created for screencopy.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScreencopyBufferData;
 
-/// Detached read-only SHM mapping and metadata handed off to `AsyncTaskWorker` so 4K pixel
-/// swizzling, flipping, rotation, and cropping never stall the Wayland UI thread.
+/// User data tagging `ext_image_copy_capture_session_v1` as either one-shot or persistent stream.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ExtSessionData {
+    OneShot(u64),
+    Stream(u64),
+}
+
+/// User data tagging `ext_image_copy_capture_frame_v1` as either one-shot or persistent stream.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ExtFrameData {
+    OneShot(u64),
+    Stream(u64),
+}
+
+/// User data tagging `zwlr_screencopy_frame_v1` as either one-shot or persistent stream.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum WlrFrameData {
+    OneShot(u64),
+    Stream(u64),
+}
+
+/// User data tagging an async `zwp_linux_buffer_params_v1` import for a stream ring slot.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DmabufParamsData {
+    pub(crate) stream_id: u64,
+    pub(crate) slot_id: u32,
+    pub(crate) generation: u64,
+}
+
+/// Detached read-only SHM mapping and metadata handed off to a background worker so 4K pixel
+/// swizzling, flipping, rotation, cropping, and downscaling never stall the Wayland UI thread.
 #[derive(Debug)]
 pub struct RawScreencopyBuffer {
     pub(super) mmap: Mmap,
@@ -56,6 +94,7 @@ pub struct RawScreencopyBuffer {
     pub(super) stride: u32,
     pub(super) transform: wl_output::Transform,
     pub(super) crop: Option<(u32, u32, u32, u32)>,
+    pub(super) max_size: Option<(u32, u32)>,
 }
 
 impl RawScreencopyBuffer {
@@ -70,6 +109,7 @@ impl RawScreencopyBuffer {
             self.stride,
             self.transform,
             self.crop,
+            self.max_size,
         )
     }
 }
@@ -92,6 +132,7 @@ impl TempShmBuffer {
         mut self,
         transform: wl_output::Transform,
         crop: Option<(u32, u32, u32, u32)>,
+        max_size: Option<(u32, u32)>,
     ) -> Option<RawScreencopyBuffer> {
         let mmap = self.mmap.take()?;
         let raw = RawScreencopyBuffer {
@@ -102,6 +143,7 @@ impl TempShmBuffer {
             stride: self.stride,
             transform,
             crop,
+            max_size,
         };
         drop(self);
         Some(raw)
@@ -116,11 +158,13 @@ impl Drop for TempShmBuffer {
 }
 
 pub(super) struct WlrPending {
+    pub(super) output_id: OutputId,
     pub(super) frame: ZwlrScreencopyFrameV1,
     pub(super) chosen_format: Option<(wl_shm::Format, u32, u32, u32)>,
     pub(super) shm: Option<TempShmBuffer>,
     pub(super) y_invert: bool,
     pub(super) copied: bool,
+    pub(super) max_size: Option<(u32, u32)>,
 }
 
 impl Drop for WlrPending {
@@ -130,16 +174,18 @@ impl Drop for WlrPending {
 }
 
 pub(super) struct ExtPending {
+    pub(super) output_id: Option<OutputId>,
     pub(super) source: ExtImageCaptureSourceV1,
     pub(super) session: ExtImageCopyCaptureSessionV1,
     pub(super) frame: Option<ExtImageCopyCaptureFrameV1>,
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) chosen_format: Option<wl_shm::Format>,
+    pub(super) receiving_constraints: bool,
+    pub(super) pending_batch: ExtConstraintBatch,
+    pub(super) active_constraints: ExtConstraintBatch,
     pub(super) shm: Option<TempShmBuffer>,
     pub(super) transform: wl_output::Transform,
     pub(super) crop: Option<Bounds>,
     pub(super) output_logical_size: LogicalSize,
+    pub(super) max_size: Option<(u32, u32)>,
     pub(super) constraints_dirty: bool,
     pub(super) retried_constraints: bool,
 }
@@ -154,10 +200,12 @@ impl Drop for ExtPending {
     }
 }
 
-/// Manages asynchronous non-blocking screencopy requests across `ext` and `wlr` backends.
+/// Manages asynchronous non-blocking screencopy requests and persistent capture streams across
+/// `ext`, `wlr`, and `zwp_linux_dmabuf_v1` backends.
 pub(crate) struct WaylandScreencopyState {
     // DROP ORDER MATTERS:
-    // Pending capture sessions/frames MUST drop before manager globals.
+    // Active streams and pending capture sessions/frames MUST drop before manager globals.
+    pub(super) streams: HashMap<u64, CaptureStreamSession>,
     pub(super) wlr_pending: HashMap<u64, WlrPending>,
     pub(super) ext_pending: HashMap<u64, ExtPending>,
     pub(super) ext_mgr: Option<ExtImageCopyCaptureManagerV1>,
@@ -165,12 +213,17 @@ pub(crate) struct WaylandScreencopyState {
     #[cfg(feature = "foreign-toplevel")]
     pub(super) ext_toplevel_src_mgr: Option<ExtForeignToplevelImageCaptureSourceManagerV1>,
     pub(super) wlr_mgr: Option<ZwlrScreencopyManagerV1>,
+    pub(super) dmabuf: Option<ZwpLinuxDmabufV1>,
 }
 
 impl Drop for WaylandScreencopyState {
     fn drop(&mut self) {
+        self.streams.clear();
         self.wlr_pending.clear();
         self.ext_pending.clear();
+        if let Some(m) = self.dmabuf.take() {
+            m.destroy();
+        }
         if let Some(m) = self.ext_mgr.take() {
             m.destroy();
         }
@@ -202,14 +255,17 @@ impl WaylandScreencopyState {
         let wlr_mgr = globals
             .bind::<ZwlrScreencopyManagerV1, _, _>(qh, 1..=3, ())
             .ok();
+        let dmabuf = globals.bind::<ZwpLinuxDmabufV1, _, _>(qh, 1..=5, ()).ok();
         Self {
+            streams: HashMap::new(),
+            wlr_pending: HashMap::new(),
+            ext_pending: HashMap::new(),
             ext_mgr,
             ext_output_src_mgr,
             #[cfg(feature = "foreign-toplevel")]
             ext_toplevel_src_mgr,
             wlr_mgr,
-            wlr_pending: HashMap::new(),
-            ext_pending: HashMap::new(),
+            dmabuf,
         }
     }
 
@@ -218,27 +274,101 @@ impl WaylandScreencopyState {
         (self.ext_mgr.is_some() && self.ext_output_src_mgr.is_some()) || self.wlr_mgr.is_some()
     }
 
+    #[must_use]
+    pub(crate) fn supports_dmabuf_capture(&self) -> bool {
+        self.ext_mgr.is_some()
+            && self.ext_output_src_mgr.is_some()
+            && self.dmabuf.is_some()
+            && gbm::is_gbm_available()
+    }
+
     #[cfg(feature = "foreign-toplevel")]
     #[must_use]
     pub(crate) fn supports_toplevel_capture(&self) -> bool {
         self.ext_mgr.is_some() && self.ext_toplevel_src_mgr.is_some()
     }
 
+    /// Fails any pending one-shot captures or stops persistent streams whose target `wl_output`
+    /// disappeared on hot-unplug so callbacks and resources never leak.
+    pub(crate) fn prune_outputs(
+        &mut self,
+        live_outputs: &HashMap<OutputId, wl_output::WlOutput>,
+        events: &mut VecDeque<WaylandEvent>,
+    ) {
+        let stale_wlr: Vec<u64> = self
+            .wlr_pending
+            .iter()
+            .filter(|(_, p)| !live_outputs.contains_key(&p.output_id))
+            .map(|(&id, _)| id)
+            .collect();
+        for req_id in stale_wlr {
+            if self.wlr_pending.remove(&req_id).is_some() {
+                events.push_back(WaylandEvent::ScreencopyDone {
+                    request_id: req_id,
+                    result: Err(WaywiError::surface(
+                        "screencopy target output was removed before completion",
+                    )),
+                });
+            }
+        }
+
+        let stale_ext: Vec<u64> = self
+            .ext_pending
+            .iter()
+            .filter(|(_, p)| {
+                p.output_id
+                    .is_some_and(|oid| !live_outputs.contains_key(&oid))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for req_id in stale_ext {
+            if self.ext_pending.remove(&req_id).is_some() {
+                events.push_back(WaylandEvent::ScreencopyDone {
+                    request_id: req_id,
+                    result: Err(WaywiError::surface(
+                        "screencopy target output was removed before completion",
+                    )),
+                });
+            }
+        }
+
+        let stale_streams: Vec<u64> = self
+            .streams
+            .iter()
+            .filter(|(_, s)| {
+                s.output_id
+                    .is_some_and(|oid| !live_outputs.contains_key(&oid))
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for stream_id in stale_streams {
+            if self.streams.remove(&stream_id).is_some() {
+                events.push_back(WaylandEvent::CaptureStreamStopped { stream_id });
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal helper initializing one-shot ext_image_copy_capture_v1 state"
+    )]
     fn begin_ext_session(
         &mut self,
         request_id: u64,
+        output_id: Option<OutputId>,
         ext_mgr: &ExtImageCopyCaptureManagerV1,
         source: ExtImageCaptureSourceV1,
         crop: Option<(Bounds, LogicalSize)>,
-        overlay_cursor: bool,
+        options: ScreencopyOptions,
         qh: &QueueHandle<WaylandState>,
     ) {
-        let opts = if overlay_cursor {
+        let opts = if options.overlay_cursor {
             Options::PaintCursors
         } else {
             Options::empty()
         };
-        let session = ext_mgr.create_session(&source, opts, qh, request_id);
+        let session =
+            ext_mgr.create_session(&source, opts, qh, ExtSessionData::OneShot(request_id));
         let (crop_bounds, output_logical_size) = match crop {
             Some((b, sz)) => (Some(b), sz),
             None => (None, LogicalSize::ZERO),
@@ -246,32 +376,44 @@ impl WaylandScreencopyState {
         self.ext_pending.insert(
             request_id,
             ExtPending {
+                output_id,
                 source,
                 session,
                 frame: None,
-                width: 0,
-                height: 0,
-                chosen_format: None,
+                receiving_constraints: false,
+                pending_batch: ExtConstraintBatch::default(),
+                active_constraints: ExtConstraintBatch::default(),
                 shm: None,
                 transform: wl_output::Transform::Normal,
                 crop: crop_bounds,
                 output_logical_size,
+                max_size: options.max_size,
                 constraints_dirty: false,
                 retried_constraints: false,
             },
         );
     }
 
-    /// Starts a non-blocking capture for `request_id` on `output` (optional logical `region`).
+    /// Starts a non-blocking one-shot capture for `request_id` on `output` (optional logical `region`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "coordinates output handle, region bounds, logical dimensions, options, and queue"
+    )]
     pub(crate) fn start_capture(
         &mut self,
         request_id: u64,
+        output_id: OutputId,
         output: &wl_output::WlOutput,
         region: Option<Bounds>,
         output_logical_size: LogicalSize,
-        overlay_cursor: bool,
+        options: ScreencopyOptions,
         qh: &QueueHandle<WaylandState>,
     ) -> Result<()> {
+        if let Some(b) = region {
+            // Validate finiteness upfront across both `ext` and `wlr` backends.
+            let _ = sanitize_capture_region(b)?;
+        }
+
         // Prefer `ext_image_copy_capture_v1` for full-output capture (or when `wlr` is absent).
         if let (Some(ext_mgr), Some(src_mgr)) = (self.ext_mgr.clone(), &self.ext_output_src_mgr)
             && (region.is_none() || self.wlr_mgr.is_none())
@@ -279,38 +421,44 @@ impl WaylandScreencopyState {
             let source = src_mgr.create_source(output, qh, ());
             self.begin_ext_session(
                 request_id,
+                Some(output_id),
                 &ext_mgr,
                 source,
                 region.map(|b| (b, output_logical_size)),
-                overlay_cursor,
+                options,
                 qh,
             );
             return Ok(());
         }
 
         if let Some(ref wlr) = self.wlr_mgr {
-            let oc = i32::from(overlay_cursor);
+            let oc = i32::from(options.overlay_cursor);
             let frame = match region {
-                Some(b) => wlr.capture_output_region(
-                    oc,
-                    output,
-                    b.x.0.floor() as i32,
-                    b.y.0.floor() as i32,
-                    b.width.0.ceil().max(1.0) as i32,
-                    b.height.0.ceil().max(1.0) as i32,
-                    qh,
-                    request_id,
-                ),
-                None => wlr.capture_output(oc, output, qh, request_id),
+                Some(b) => {
+                    let (x, y, w, h) = sanitize_capture_region(b)?;
+                    wlr.capture_output_region(
+                        oc,
+                        output,
+                        x,
+                        y,
+                        w,
+                        h,
+                        qh,
+                        WlrFrameData::OneShot(request_id),
+                    )
+                }
+                None => wlr.capture_output(oc, output, qh, WlrFrameData::OneShot(request_id)),
             };
             self.wlr_pending.insert(
                 request_id,
                 WlrPending {
+                    output_id,
                     frame,
                     chosen_format: None,
                     shm: None,
                     y_invert: false,
                     copied: false,
+                    max_size: options.max_size,
                 },
             );
             return Ok(());
@@ -319,14 +467,14 @@ impl WaylandScreencopyState {
         Err(WaywiError::unsupported_capability(Capability::Screencopy))
     }
 
-    /// Starts a non-blocking per-window capture for `request_id` targeting an
-    /// `ext_foreign_toplevel_handle_v1` via `ext_foreign_toplevel_image_capture_source_manager_v1`.
+    /// Starts a non-blocking one-shot per-window capture for `request_id` targeting an
+    /// `ext_foreign_toplevel_handle_v1`.
     #[cfg(feature = "foreign-toplevel")]
     pub(crate) fn start_toplevel_capture(
         &mut self,
         request_id: u64,
         toplevel: &ExtForeignToplevelHandleV1,
-        overlay_cursor: bool,
+        options: ScreencopyOptions,
         qh: &QueueHandle<WaylandState>,
     ) -> Result<()> {
         let (Some(ext_mgr), Some(src_mgr)) = (self.ext_mgr.clone(), &self.ext_toplevel_src_mgr)
@@ -336,7 +484,95 @@ impl WaylandScreencopyState {
             ));
         };
         let source = src_mgr.create_source(toplevel, qh, ());
-        self.begin_ext_session(request_id, &ext_mgr, source, None, overlay_cursor, qh);
+        self.begin_ext_session(request_id, None, &ext_mgr, source, None, options, qh);
         Ok(())
+    }
+
+    /// Starts a persistent damage-tracked capture stream targeting an output or output sub-region.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "initializes persistent output/region capture stream across ext or wlr backends"
+    )]
+    pub(crate) fn start_output_stream(
+        state: &mut WaylandState,
+        stream_id: u64,
+        output_id: OutputId,
+        output: &wl_output::WlOutput,
+        region: Option<Bounds>,
+        output_logical_size: LogicalSize,
+        config: CaptureStreamConfig,
+        dmabuf_allowed: bool,
+        qh: &QueueHandle<WaylandState>,
+    ) -> Result<()> {
+        if let Some(b) = region {
+            let _ = sanitize_capture_region(b)?;
+        }
+
+        if let (Some(ext_mgr), Some(src_mgr)) = (
+            state.screencopy.ext_mgr.clone(),
+            state.screencopy.ext_output_src_mgr.clone(),
+        ) {
+            let opts = if config.overlay_cursor {
+                Options::PaintCursors
+            } else {
+                Options::empty()
+            };
+            let source = src_mgr.create_source(output, qh, ());
+            let session =
+                ext_mgr.create_session(&source, opts, qh, ExtSessionData::Stream(stream_id));
+            let stream = CaptureStreamSession::new_ext(
+                Some(output_id),
+                source,
+                session,
+                config,
+                dmabuf_allowed,
+                region.map(|b| (b, output_logical_size)),
+            );
+            state.screencopy.streams.insert(stream_id, stream);
+            return Ok(());
+        }
+
+        if state.screencopy.wlr_mgr.is_some() {
+            let stream = CaptureStreamSession::new_wlr(output_id, output.clone(), region, config)?;
+            state.screencopy.streams.insert(stream_id, stream);
+            start_wlr_stream_frame(state, stream_id, qh);
+            return Ok(());
+        }
+
+        Err(WaywiError::unsupported_capability(Capability::Screencopy))
+    }
+
+    /// Starts a persistent damage-tracked per-window capture stream targeting a foreign toplevel.
+    #[cfg(feature = "foreign-toplevel")]
+    pub(crate) fn start_toplevel_stream(
+        &mut self,
+        stream_id: u64,
+        toplevel: &ExtForeignToplevelHandleV1,
+        config: CaptureStreamConfig,
+        dmabuf_allowed: bool,
+        qh: &QueueHandle<WaylandState>,
+    ) -> Result<()> {
+        let (Some(ext_mgr), Some(src_mgr)) = (self.ext_mgr.clone(), &self.ext_toplevel_src_mgr)
+        else {
+            return Err(WaywiError::unsupported_capability(
+                Capability::ToplevelScreencopy,
+            ));
+        };
+        let opts = if config.overlay_cursor {
+            Options::PaintCursors
+        } else {
+            Options::empty()
+        };
+        let source = src_mgr.create_source(toplevel, qh, ());
+        let session = ext_mgr.create_session(&source, opts, qh, ExtSessionData::Stream(stream_id));
+        let stream =
+            CaptureStreamSession::new_ext(None, source, session, config, dmabuf_allowed, None);
+        self.streams.insert(stream_id, stream);
+        Ok(())
+    }
+
+    /// Stops and immediately frees a persistent capture stream and all its buffers.
+    pub(crate) fn stop_stream(&mut self, stream_id: u64) -> bool {
+        self.streams.remove(&stream_id).is_some()
     }
 }

@@ -159,15 +159,23 @@ impl WaylandState {
         applied
     }
 
-    /// Starts an async screencopy request targeting an output, output sub-region, or foreign
-    /// toplevel window.
+    /// Returns `true` when Wayland DMA-BUF capture (`ext_image_copy_capture_v1` +
+    /// `zwp_linux_dmabuf_v1` + runtime `libgbm.so.1`) is available on this connection.
+    #[cfg(feature = "screencopy")]
+    #[must_use]
+    pub fn supports_dmabuf_capture(&self) -> bool {
+        self.screencopy.supports_dmabuf_capture()
+    }
+
+    /// Starts an async one-shot screencopy request targeting an output, output sub-region, or
+    /// foreign toplevel window.
     #[cfg(feature = "screencopy")]
     pub fn start_screencopy(
         &mut self,
         qh: &QueueHandle<Self>,
         request_id: u64,
         target: &crate::ext::ScreencopyTarget,
-        overlay_cursor: bool,
+        options: crate::ext::ScreencopyOptions,
     ) -> waywi_core::error::Result<()> {
         use waywi_core::error::Error as WaywiError;
 
@@ -192,12 +200,9 @@ impl WaylandState {
                             "screencopy: no ext_foreign_toplevel_handle_v1 matched for toplevel {id:?}"
                         ))
                     })?;
-                return self.screencopy.start_toplevel_capture(
-                    request_id,
-                    &handle,
-                    overlay_cursor,
-                    qh,
-                );
+                return self
+                    .screencopy
+                    .start_toplevel_capture(request_id, &handle, options, qh);
             }
             #[cfg(feature = "foreign-toplevel")]
             crate::ext::ScreencopyTarget::ToplevelIdentifier(ident) => {
@@ -217,12 +222,9 @@ impl WaylandState {
                             "screencopy: no ext_foreign_toplevel_handle_v1 found for identifier `{ident}`"
                         ))
                     })?;
-                return self.screencopy.start_toplevel_capture(
-                    request_id,
-                    &handle,
-                    overlay_cursor,
-                    qh,
-                );
+                return self
+                    .screencopy
+                    .start_toplevel_capture(request_id, &handle, options, qh);
             }
         };
         let resolved = waywi_core::display::resolve_outputs(out_sel, &self.outputs);
@@ -238,12 +240,152 @@ impl WaylandState {
             .ok_or_else(|| WaywiError::surface("screencopy: output handle missing"))?;
         self.screencopy.start_capture(
             request_id,
+            out_info.id,
             &wl_out,
             region,
             out_info.logical_size,
-            overlay_cursor,
+            options,
             qh,
         )
+    }
+
+    /// Starts a persistent damage-tracked capture stream targeting an output, output sub-region,
+    /// or foreign toplevel window.
+    #[cfg(feature = "screencopy")]
+    pub fn start_capture_stream(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        stream_id: u64,
+        target: &crate::ext::ScreencopyTarget,
+        config: crate::ext::CaptureStreamConfig,
+        dmabuf_allowed: bool,
+    ) -> waywi_core::error::Result<()> {
+        use waywi_core::error::Error as WaywiError;
+
+        let (out_sel, region) = match target {
+            crate::ext::ScreencopyTarget::Output(o) => (o, None),
+            crate::ext::ScreencopyTarget::Region { output, bounds } => (output, Some(*bounds)),
+            #[cfg(feature = "foreign-toplevel")]
+            crate::ext::ScreencopyTarget::Toplevel(id) => {
+                if !(self.screencopy.supports_toplevel_capture()
+                    && self.foreign_toplevel.has_ext_list())
+                {
+                    return Err(WaywiError::unsupported_capability(
+                        waywi_core::capabilities::Capability::ToplevelScreencopy,
+                    ));
+                }
+                let handle = self
+                    .foreign_toplevel
+                    .ext_handle_for_id(*id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        WaywiError::invalid_state(format!(
+                            "screencopy stream: no ext_foreign_toplevel_handle_v1 matched for toplevel {id:?}"
+                        ))
+                    })?;
+                return self.screencopy.start_toplevel_stream(
+                    stream_id,
+                    &handle,
+                    config,
+                    dmabuf_allowed,
+                    qh,
+                );
+            }
+            #[cfg(feature = "foreign-toplevel")]
+            crate::ext::ScreencopyTarget::ToplevelIdentifier(ident) => {
+                if !(self.screencopy.supports_toplevel_capture()
+                    && self.foreign_toplevel.has_ext_list())
+                {
+                    return Err(WaywiError::unsupported_capability(
+                        waywi_core::capabilities::Capability::ToplevelScreencopy,
+                    ));
+                }
+                let handle = self
+                    .foreign_toplevel
+                    .ext_handle_for_identifier(ident)
+                    .cloned()
+                    .ok_or_else(|| {
+                        WaywiError::invalid_state(format!(
+                            "screencopy stream: no ext_foreign_toplevel_handle_v1 found for identifier `{ident}`"
+                        ))
+                    })?;
+                return self.screencopy.start_toplevel_stream(
+                    stream_id,
+                    &handle,
+                    config,
+                    dmabuf_allowed,
+                    qh,
+                );
+            }
+        };
+        let resolved = waywi_core::display::resolve_outputs(out_sel, &self.outputs);
+        let out_info = resolved
+            .first()
+            .copied()
+            .or_else(|| self.outputs.first())
+            .ok_or_else(|| WaywiError::surface("screencopy stream: no Wayland output available"))?;
+        let wl_out = self
+            .output_handles
+            .get(&out_info.id)
+            .cloned()
+            .ok_or_else(|| WaywiError::surface("screencopy stream: output handle missing"))?;
+        crate::screencopy::WaylandScreencopyState::start_output_stream(
+            self,
+            stream_id,
+            out_info.id,
+            &wl_out,
+            region,
+            out_info.logical_size,
+            config,
+            dmabuf_allowed,
+            qh,
+        )
+    }
+
+    /// Stops and frees a persistent capture stream immediately.
+    #[cfg(feature = "screencopy")]
+    pub fn stop_capture_stream(&mut self, stream_id: u64) -> bool {
+        self.screencopy.stop_stream(stream_id)
+    }
+
+    /// Confirms that the GPU renderer imported the stream's DMA-BUF ring slots.
+    #[cfg(feature = "screencopy")]
+    pub fn confirm_capture_stream_dmabuf(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        stream_id: u64,
+        generation: u64,
+    ) {
+        crate::screencopy::stream::confirm_stream_dmabuf(self, stream_id, generation, qh);
+    }
+
+    /// Rejects the stream's DMA-BUF slots, retrying once with linear modifier before falling back
+    /// cleanly to persistent reusable SHM.
+    #[cfg(feature = "screencopy")]
+    pub fn reject_capture_stream_dmabuf(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        stream_id: u64,
+        generation: u64,
+    ) {
+        crate::screencopy::stream::reject_stream_dmabuf(self, stream_id, generation, qh);
+    }
+
+    /// Marks a capture stream ring slot idle after GPU blit or SHM decode completes.
+    #[cfg(feature = "screencopy")]
+    pub fn release_capture_stream_slot(
+        &mut self,
+        qh: &QueueHandle<Self>,
+        stream_id: u64,
+        slot_id: u32,
+    ) {
+        crate::screencopy::stream::release_stream_slot(self, stream_id, slot_id, qh);
+    }
+
+    /// Resumes a rate-limited capture stream after its `min_frame_interval` deadline fires.
+    #[cfg(feature = "screencopy")]
+    pub fn resume_capture_stream(&mut self, qh: &QueueHandle<Self>, stream_id: u64) {
+        crate::screencopy::stream::resume_rate_limited_stream(self, stream_id, qh);
     }
 
     /// Applies an imperative foreign-toplevel control action.

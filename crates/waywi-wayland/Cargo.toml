@@ -22,7 +22,7 @@ pointer-gestures = ["dep:wayland-protocols"]
 tablet = ["dep:wayland-protocols"]
 cursor-shape = ["dep:wayland-protocols"]
 session-lock = ["dep:wayland-protocols"]
-screencopy = ["dep:wayland-protocols", "dep:wayland-protocols-wlr"]
+screencopy = ["dep:wayland-protocols", "dep:wayland-protocols-wlr", "dep:libc"]
 foreign-toplevel = ["dep:wayland-protocols", "dep:wayland-protocols-wlr"]
 ext-workspace = ["dep:wayland-protocols"]
 idle-inhibit = ["dep:wayland-protocols"]
@@ -50,6 +50,7 @@ xkbcommon.workspace = true
 wayland-protocols = { workspace = true, optional = true }
 wayland-protocols-wlr = { workspace = true, optional = true }
 wayland-protocols-misc = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 wayland-protocols = { version = "0.32", features = [

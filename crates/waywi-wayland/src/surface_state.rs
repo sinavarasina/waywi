@@ -256,6 +256,38 @@ pub enum WaylandEvent {
         request_id: u64,
         result: waywi_core::error::Result<crate::ext::ScreencopyFrame>,
     },
+    #[cfg(feature = "screencopy")]
+    CaptureStreamDmabufSlots {
+        stream_id: u64,
+        generation: u64,
+        slots: Vec<(u32, waywi_core::capture::DmabufBufferSpec)>,
+    },
+    #[cfg(feature = "screencopy")]
+    CaptureStreamDmabufReady {
+        stream_id: u64,
+        slot_id: u32,
+        width: u32,
+        height: u32,
+        transform: waywi_core::display::OutputTransform,
+        crop_uv: [f32; 4],
+        damage: Vec<waywi_core::geometry::BufferRect>,
+        presentation_time_ns: Option<u64>,
+    },
+    #[cfg(feature = "screencopy")]
+    CaptureStreamShmReady {
+        stream_id: u64,
+        slot_id: u32,
+        frame: crate::screencopy::RawShmStreamFrame,
+    },
+    #[cfg(feature = "screencopy")]
+    CaptureStreamStopped {
+        stream_id: u64,
+    },
+    #[cfg(feature = "screencopy")]
+    CaptureStreamError {
+        stream_id: u64,
+        error: waywi_core::error::Error,
+    },
     #[cfg(feature = "pointer-constraints")]
     RelativePointer {
         key: RetainedSurfaceKey,

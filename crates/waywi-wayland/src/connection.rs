@@ -396,6 +396,9 @@ impl WaylandState {
         self.gamma_control.prune_outputs(&self.output_handles);
         #[cfg(feature = "output-power")]
         self.output_power.prune_outputs(&self.output_handles);
+        #[cfg(feature = "screencopy")]
+        self.screencopy
+            .prune_outputs(&self.output_handles, &mut self.events);
     }
 
     /// Clears `frame_pending` across all live surfaces (used on `OutputsChanged` so output mode,

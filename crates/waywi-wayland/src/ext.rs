@@ -7,9 +7,18 @@
 //! - `zwlr_output_power_management_v1` (`output-power`)
 //! - `zwp_input_method_v2` (`input-method`)
 
+#[cfg(feature = "screencopy")]
+use std::time::Duration;
+
 #[cfg(any(feature = "foreign-toplevel", feature = "ext-workspace"))]
 use bitflags::bitflags;
 
+#[cfg(feature = "screencopy")]
+use waywi_core::asset::RawPixelFormat;
+#[cfg(feature = "screencopy")]
+pub use waywi_core::capture::{
+    CaptureAlpha, CaptureFrameMeta, CaptureOutputMode, CaptureTransport, CaptureTransportPreference,
+};
 #[cfg(feature = "screencopy")]
 use waywi_core::color::Color;
 #[cfg(feature = "screencopy")]
@@ -82,22 +91,184 @@ pub enum ScreencopyTarget {
     ToplevelIdentifier(String),
 }
 
+/// Options controlling a one-shot Wayland screen capture.
+#[cfg(feature = "screencopy")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ScreencopyOptions {
+    /// Composite the hardware/software pointer cursor onto the captured frame.
+    pub overlay_cursor: bool,
+    /// Optional aspect-preserving maximum `(width, height)` bounding box for downscaling.
+    pub max_size: Option<(u32, u32)>,
+}
+
+#[cfg(feature = "screencopy")]
+impl ScreencopyOptions {
+    /// Creates default capture options (cursor omitted, native capture resolution).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            overlay_cursor: false,
+            max_size: None,
+        }
+    }
+
+    /// Controls whether the compositor paints the cursor onto the captured frame.
+    #[must_use]
+    pub const fn overlay_cursor(mut self, enabled: bool) -> Self {
+        self.overlay_cursor = enabled;
+        self
+    }
+
+    /// Sets an optional aspect-preserving maximum `(width, height)` bounding box for downscaling.
+    #[must_use]
+    pub const fn max_size(mut self, max_width: u32, max_height: u32) -> Self {
+        self.max_size = if max_width > 0 && max_height > 0 {
+            Some((max_width, max_height))
+        } else {
+            None
+        };
+        self
+    }
+}
+
+/// Configuration for a persistent damage-tracked screen capture stream (`Screencopy::stream`).
+#[cfg(feature = "screencopy")]
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct CaptureStreamConfig {
+    /// Composite the pointer cursor onto captured frames.
+    pub overlay_cursor: bool,
+    /// Deliver frames as a reusable live `ImageAsset` or as decoded CPU pixel buffers.
+    pub output_mode: CaptureOutputMode,
+    /// Preferred capture buffer transport (`Auto` prefers zero-copy DMA-BUF with SHM fallback).
+    pub transport: CaptureTransportPreference,
+    /// Optional aspect-preserving maximum `(width, height)` bounding box for GPU/CPU downscaling.
+    pub max_size: Option<(u32, u32)>,
+    /// Optional minimum interval between capture submissions (`None` = compositor damage-driven).
+    pub min_frame_interval: Option<Duration>,
+}
+
+#[cfg(feature = "screencopy")]
+impl CaptureStreamConfig {
+    /// Creates a default persistent capture stream configuration (`LiveImage`, `Auto` transport,
+    /// compositor damage-driven with no polling timer).
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            overlay_cursor: false,
+            output_mode: CaptureOutputMode::LiveImage,
+            transport: CaptureTransportPreference::Auto,
+            max_size: None,
+            min_frame_interval: None,
+        }
+    }
+
+    /// Controls whether the compositor paints the pointer cursor onto captured frames.
+    #[must_use]
+    pub const fn overlay_cursor(mut self, enabled: bool) -> Self {
+        self.overlay_cursor = enabled;
+        self
+    }
+
+    /// Selects whether captured frames update a reusable live `ImageAsset` or emit CPU pixels.
+    #[must_use]
+    pub const fn output_mode(mut self, mode: CaptureOutputMode) -> Self {
+        self.output_mode = mode;
+        self
+    }
+
+    /// Selects the buffer transport preference (`Auto`, `DmabufOnly`, or `ShmOnly`).
+    #[must_use]
+    pub const fn transport(mut self, transport: CaptureTransportPreference) -> Self {
+        self.transport = transport;
+        self
+    }
+
+    /// Sets an optional aspect-preserving maximum `(width, height)` bounding box for downscaling.
+    #[must_use]
+    pub const fn max_size(mut self, max_width: u32, max_height: u32) -> Self {
+        self.max_size = if max_width > 0 && max_height > 0 {
+            Some((max_width, max_height))
+        } else {
+            None
+        };
+        self
+    }
+
+    /// Sets an optional minimum interval between consecutive frame captures.
+    #[must_use]
+    pub const fn min_frame_interval(mut self, interval: Duration) -> Self {
+        self.min_frame_interval = if interval.is_zero() {
+            None
+        } else {
+            Some(interval)
+        };
+        self
+    }
+}
+
 /// Decoded RGBA8 screen capture frame returned asynchronously by Wayland screencopy.
 ///
-/// Pixels are always normalized to top-to-bottom straight RGBA8 (`4` bytes per pixel,
-/// `stride == width * 4`) regardless of compositor SHM format (`Xrgb8888`, `Argb8888`,
-/// `Xbgr8888`, `Abgr8888`) or `y_invert` flags.
+/// Pixels are normalized to top-to-bottom RGBA8 (`4` bytes per pixel, `stride == width * 4`)
+/// regardless of compositor SHM format (`Xrgb8888`, `Argb8888`, `Xbgr8888`, `Abgr8888`) or
+/// output transform. Inspect [`Self::alpha`] (or [`Self::raw_pixel_format`]) when uploading raw
+/// pixels so premultiplied alpha is never multiplied twice.
 #[cfg(feature = "screencopy")]
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScreencopyFrame {
     pub width: u32,
     pub height: u32,
     pub stride: u32,
+    pub alpha: CaptureAlpha,
     pub rgba: Vec<u8>,
 }
 
 #[cfg(feature = "screencopy")]
 impl ScreencopyFrame {
+    /// Constructs a [`ScreencopyFrame`] from top-to-bottom packed RGBA8 bytes (`stride = width * 4`).
+    #[must_use]
+    pub fn from_rgba(width: u32, height: u32, alpha: CaptureAlpha, rgba: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            stride: width.saturating_mul(4),
+            alpha,
+            rgba,
+        }
+    }
+
+    /// Returns the [`RawPixelFormat`] matching this frame's alpha encoding.
+    #[inline]
+    #[must_use]
+    pub const fn raw_pixel_format(&self) -> RawPixelFormat {
+        self.alpha.to_raw_pixel_format()
+    }
+
+    /// Converts this frame's pixel bytes into straight (unpremultiplied) RGBA8.
+    #[must_use]
+    pub fn to_straight_rgba(&self) -> Vec<u8> {
+        if matches!(self.alpha, CaptureAlpha::Straight | CaptureAlpha::Opaque) {
+            return self.rgba.clone();
+        }
+        let mut out = self.rgba.clone();
+        for px in out.as_chunks_mut::<4>().0 {
+            let a = px[3];
+            if a > 0 && a < 255 {
+                let aa = u16::from(a);
+                px[0] = ((u16::from(px[0]) * 255 + aa / 2) / aa).min(255) as u8;
+                px[1] = ((u16::from(px[1]) * 255 + aa / 2) / aa).min(255) as u8;
+                px[2] = ((u16::from(px[2]) * 255 + aa / 2) / aa).min(255) as u8;
+            } else if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            }
+        }
+        out
+    }
+
     /// Returns `[r, g, b, a]` at pixel coordinate `(x, y)`, or `None` if out of bounds.
     #[must_use]
     pub fn pixel_rgba(&self, x: u32, y: u32) -> Option<[u8; 4]> {
