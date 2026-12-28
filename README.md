@@ -81,7 +81,8 @@ Configure buffer retention and cache limits with `MemoryConfig::low_memory()`, `
 
 - Core: `libwayland-client`, `libxkbcommon`
 - `text`: `libfontconfig`
-- `renderer-gpu`: Vulkan or OpenGL ES driver (`libvulkan` / `libEGL`)
+- `renderer-gpu`: Vulkan or OpenGL ES driver (`libvulkan` / `libEGL`); optional runtime `libgbm.so.1` for zero-copy DMA-BUF `screencopy`
+- `pam`: runtime `libpam.so.0` (loaded dynamically; no C development headers required at build time)
 - Audio backends: `libpipewire-0.3` (`pipewire`), `libpulse` (`pulseaudio`), `alsa-lib` (`alsa`)
 
 See [Integrations](docs/integrations.md) for the complete list of Cargo features and Linux permission notes.
