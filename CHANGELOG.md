@@ -2,6 +2,39 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.3] - 2026-12-28
+
+### Breaking Changes
+- **Raw image pixel format & `ScreencopyOptions` (`core`, `render`, `wayland`, `runtime`)**:
+  - Replaced `EffectCtx::load_rgba_image` with `EffectCtx::load_raw_image(width, height, rowstride, format, data)` accepting `RawPixelFormat` (`Rgba8Straight`, `Rgba8Premultiplied`, `Bgra8Straight`, `Bgra8Premultiplied`, `Argb8888BigEndian`), and updated `EffectCtx::capture_screen` to take `ScreencopyOptions` (`max_size`) alongside `CaptureAlpha` on `ScreencopyFrame`.
+- **Extended `CanvasSink`, `CanvasOp`, `RetainedVisual`, & `PaintPayload` (`ui`, `render`)**:
+  - Generalized `CanvasSink::stroke_*` and `CanvasOp::Stroke*` from `Color` to `&Fill` / `Fill` (allowing solid colors and linear/radial gradients on all `Painter` stroke methods without duplicate APIs) and added `ClipRoundedRect`, `Translate`, `Rotate`, `Scale`, `ConcatTransform`, and `SetBlendMode`.
+  - Updated `RetainedVisual::{Box, Text, Image}` and `PaintPayload::{Text, Image}` with cold-boxed `BoxDecorations`, inline `TextShadow`, `Option<NonZeroUsize>` `max_lines`, and `Image` `tint`/`corner_radius`.
+
+### Added
+- **Persistent damage-tracked `Screencopy::stream`, zero-copy DMA-BUF, & dynamic live images (`core`, `ui`, `render`, `wayland`, `runtime`)**:
+  - Added `Screencopy::stream(key, target, CaptureStreamConfig, map)` over `ext_image_copy_capture_v1` with runtime-loaded `libgbm` single-plane explicit-modifier DMA-BUF rings (`Capability::ScreencopyDmabuf`), Vulkan DMA-BUF import with a WGSL normalization blit pass (`LiveTextureStore`), and automatic fallback to a reusable 2-slot damage-tracked SHM ring (`zwlr_screencopy` v2/v3 `copy_with_damage` + lazy coalescing decode worker).
+  - Added `EffectCtx::{create_dynamic_image, update_dynamic_image, update_dynamic_image_region}` and localized in-place asset invalidation (`Reconciler::invalidate_asset_in_place`) that dirties only referencing `Image` bounds without forcing a full surface redraw or hit-node rebuild.
+- **Neutral Linux-PAM crate, `output-power` DPMS, & `ScreenSaver` D-Bus server (`pam`, `wayland`, `compositor`, `dbus`, `runtime`)**:
+  - Added `waywi-pam` (`pam` Cargo feature) loading `libpam.so.0` dynamically at runtime with zero build-time C headers, exposing `Pam::{authenticate, authenticate_with_response}`, `PamClient`, `PamAuthOptions`, `PamEvent`, `PamAuthOutcome`, `PamStatus`, `authenticate_blocking`, `is_pam_available`, and `pam_service_exists*`.
+  - Added `output-power` (`zwlr_output_power_management_v1`, `Capability::OutputPower`, `OutputPower::subscribe`, `EffectCtx::set_output_power`) and DPMS controls (`dpms_off`, `dpms_on`) on `SwayClient` and `CompositorClient`.
+  - Added `LogindClient::{set_locked_hint, set_idle_hint}` and an opt-in `org.freedesktop.ScreenSaver` D-Bus server (`Dbus::screensaver_server`, `ScreenSaverServerEvent`, `ScreenSaverInhibitor`, `ScreenSaverClient::{set_server_active, server_inhibitors}`) with automatic bus-disconnect inhibitor cleanup.
+- **Process & cgroup lineage helpers (`system`)**:
+  - Added pure-`std` sans-IO `/proc/<pid>/stat` parsing (`ProcessStatInfo`, `parse_process_stat`, `parse_parent_pid`), cycle-safe bounded ancestry resolution (`resolve_ancestry_with`, `DEFAULT_MAX_ANCESTRY_DEPTH`, `MAX_ANCESTRY_DEPTH`), `/proc` lineage readers (`read_process_stat*`, `read_parent_pid*`, `read_process_ancestry*`, `read_process_lineage*`, `compare_pids*`), and cgroup comparison helpers (`CgroupRelation`, `cgroup_path_is_ancestor`, `common_cgroup_path`, `read_process_cgroup_from`).
+- **Box, image, text, procedural `Painter`, layout, & headless list primitives (`ui`, `render`)**:
+  - Added inset `BoxShadow` (`BoxShadow::inset`), GPU per-corner shadow parity, non-layout `Outline` (`.outline`, `.transition_outline`) stored via cold-boxed `BoxDecorations`, and dashed box borders (`.border_dash`).
+  - Added `Image::tint` (premultiplied multiplicative tinting) and `Image::corner_radius`, `Font::tabular_nums` (OpenType `tnum`), and zero-allocation inline `TextShadow` (sharp and 3-pass blurred shadows across CPU and GPU text caches).
+  - Upgraded `Painter` with a 2D transform stack (`translate`, `rotate`, `scale`, `concat_transform` scoped by `save`/`restore`), `clip_rounded_rect`, gradient strokes across all `stroke_*` and `arc` methods, and 11-mode Porter-Duff `BlendMode` (`set_blend_mode`) with automatic GPU layer isolation (`begin_layer`/`end_layer`) for non-default blend modes.
+  - Added per-child `ElementProps::align_self(Align)` across Flex (single-pass and two-pass), Wrap, and Grid layouts, and added `VirtualListState` backed by an `f64` Fenwick tree (`O(log N)` prefix queries, scroll-offset lookups, and `set_extent` updates with `&self` query methods pairing with `ScrollState`).
+
+### Fixed
+- **Unified rounded uniform & per-side borders (`render`)**:
+  - Replaced separate `Uniform` and straight-rectangle `PerSide` border rasterizers in `SoftwareRenderer` and `GpuRenderer` with a shared zero-allocation geometry builder (`border.rs`) using exact outer circular and inner elliptical arcs, contiguous same-color side merging (eliminating corner double-blending and AA seams), and proportional angle miter splits for multi-color borders.
+- **Multi-seat `ext-idle-notify-v1` aggregation (`wayland`)**:
+  - Replaced single-seat `bound_seat_id` tracking in `WaylandIdleState` with a sans-IO `IdleWatchTracker` and per-seat `ExtIdleNotificationV1` proxies using `all_idle` aggregation (`Idled` fires only when all active seats are idle; `Resumed` fires immediately on input from any seat), wired `new_seat`/`remove_seat` hotplug/unplug hooks, and rejected stale proxy callbacks.
+- **Polkit 127+ helper socket transport (`dbus`)**:
+  - Added support for Polkit 127+ Unix socket helper authentication with automatic fallback to the legacy setuid helper.
+
 ## [0.4.2] - 2026-12-26
 
 ### Breaking Changes
