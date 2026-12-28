@@ -7,7 +7,9 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0724", reason = "blocked upstream: accesskit_unix 0.24 and atspi still require zbus ^5; migrate once upstream supports zbus >= 6.9" },
+]
 
 [licenses]
 version = 2
