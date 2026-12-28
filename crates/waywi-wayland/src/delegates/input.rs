@@ -157,6 +157,8 @@ impl SeatHandler for WaylandState {
         self.ime.add_seat(&seat, qh);
         #[cfg(feature = "tablet")]
         self.tablet.add_seat(&seat, qh);
+        #[cfg(feature = "idle-notify")]
+        self.idle.on_seat_added(&seat, qh, &mut self.events);
         #[cfg(feature = "input-method")]
         self.input_method.on_seat_added(&seat, qh);
     }
@@ -244,6 +246,8 @@ impl SeatHandler for WaylandState {
         self.ime.remove_seat(&seat);
         #[cfg(feature = "tablet")]
         self.tablet.remove_seat(&seat);
+        #[cfg(feature = "idle-notify")]
+        self.idle.remove_seat(&seat, &mut self.events);
         #[cfg(feature = "virtual-keyboard")]
         self.virtual_keyboard.remove_seat(&seat);
         #[cfg(feature = "input-method")]

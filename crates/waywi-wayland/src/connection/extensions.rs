@@ -7,15 +7,15 @@ use crate::actions::DragStartRequest;
 use crate::connection::WaylandState;
 
 impl WaylandState {
-    /// Synchronizes active `ext-idle-notify-v1` watches against the primary seat.
+    /// Synchronizes active `ext-idle-notify-v1` watches across all live Wayland seats.
     #[cfg(feature = "idle-notify")]
     pub fn sync_idle_watches(
         &mut self,
         desired: &[(std::time::Duration, bool)],
         qh: &QueueHandle<Self>,
     ) {
-        let seat = self.seat_state.seats().next();
-        self.idle.sync(seat.as_ref(), desired, qh);
+        let seats: Vec<_> = self.seat_state.seats().collect();
+        self.idle.sync(&seats, desired, qh, &mut self.events);
     }
 
     /// Enables or disables clipboard/primary selection monitoring on the primary seat.
