@@ -1,5 +1,5 @@
 use waywi_core::color::Color;
-use waywi_core::geometry::{LogicalPx, LogicalSize};
+use waywi_core::geometry::{Bounds, LogicalPx, LogicalSize};
 
 /// Per-corner radii for rectangles and clip masks.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -200,5 +200,73 @@ impl From<Border> for BorderSides {
     #[inline]
     fn from(border: Border) -> Self {
         Self::all(border)
+    }
+}
+
+/// Non-layout outline ring drawn around a [`Container`](crate::elements::Container) border box
+/// (useful for keyboard focus rings or selection highlights without affecting layout).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Outline {
+    pub width: LogicalPx,
+    pub offset: LogicalPx,
+    pub color: Color,
+}
+
+impl Outline {
+    pub const NONE: Self = Self {
+        width: LogicalPx::ZERO,
+        offset: LogicalPx::ZERO,
+        color: Color::TRANSPARENT,
+    };
+
+    /// Creates an outline with `width` and `color` flush against the border box (`offset = 0`).
+    #[inline]
+    #[must_use]
+    pub const fn new(width: LogicalPx, color: Color) -> Self {
+        Self {
+            width,
+            offset: LogicalPx::ZERO,
+            color,
+        }
+    }
+
+    /// Sets the gap between the container's border box and the inner edge of the outline (positive
+    /// offsets expand outward, negative offsets inset inward).
+    #[inline]
+    #[must_use]
+    pub const fn offset(mut self, offset: LogicalPx) -> Self {
+        self.offset = offset;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.width.0 > 0.0 && self.color.a > 0
+    }
+
+    /// Expands `bounds` to conservatively enclose the outline when it extends beyond the box.
+    #[must_use]
+    pub fn expand_bounds(&self, bounds: Bounds) -> Bounds {
+        if !self.is_visible() {
+            return bounds;
+        }
+        let pad = (self.offset.0 + self.width.0).max(0.0);
+        if pad <= 0.0 {
+            return bounds;
+        }
+        let margin = pad + 1.0;
+        Bounds::new(
+            LogicalPx(bounds.x.0 - margin),
+            LogicalPx(bounds.y.0 - margin),
+            LogicalPx((bounds.width.0 + margin * 2.0).max(0.0)),
+            LogicalPx((bounds.height.0 + margin * 2.0).max(0.0)),
+        )
+    }
+}
+
+impl Default for Outline {
+    fn default() -> Self {
+        Self::NONE
     }
 }

@@ -36,6 +36,8 @@ pub use waywi_ui::input::tablet::{
 pub use waywi_ui::input::text_input::{
     TextInputOutcome, TextInputState, snap_char_boundary, snap_char_boundary_up,
 };
+pub use waywi_ui::input::virtual_list::VirtualListState;
 pub use waywi_ui::input::{
     cursor, dnd, events, focus, ime, keys, list_selection, scroll, slider, tablet, text_input,
+    virtual_list,
 };

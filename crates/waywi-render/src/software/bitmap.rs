@@ -5,28 +5,52 @@ use crate::software::fast_path::{BlitSource, fast_blit_premultiplied_1to1};
 use crate::software::path::{ClipMaskParams, build_pushed_clip_mask};
 use crate::software::raster::TileTarget;
 use waywi_core::asset::{ImageFilter, ImageFit};
+use waywi_core::color::Color;
 use waywi_core::geometry::BufferRect;
 use waywi_ui::reconcile::DrawCommand;
-#[cfg(feature = "renderer-software")]
 use waywi_ui::style::CornerRadius;
+
+#[cfg(feature = "renderer-software")]
+#[inline]
+const fn div255(v: u32) -> u32 {
+    let t = v + 128;
+    (t + (t >> 8)) >> 8
+}
+
+/// Paint parameters for bitmap/image/sprite/canvas blitting in `SoftwareRenderer`.
+#[derive(Clone, Copy)]
+pub(super) struct BitmapPaintOpts {
+    pub(super) fit: ImageFit,
+    pub(super) filter: ImageFilter,
+    pub(super) tint: Option<Color>,
+    pub(super) corner_radius: CornerRadius,
+}
 
 pub(super) fn draw_bitmap_region(
     tile: &mut TileTarget<'_>,
     scale_f: f32,
     cmd: &DrawCommand,
     src: &BlitSource<'_>,
-    fit: ImageFit,
-    filter: ImageFilter,
+    opts: BitmapPaintOpts,
     scratch_cell: &mut Vec<u8>,
 ) {
+    let fit = opts.fit;
+    let filter = opts.filter;
+    let tint = opts.tint;
+    let corner_radius = opts.corner_radius;
     #[cfg(not(feature = "renderer-software"))]
-    // Filtered / scaled fallback path is only compiled with `renderer-software`.
-    let _unused = (filter, scratch_cell);
+    // Filtered / scaled / tinted fallback path is only compiled with `renderer-software`.
+    let _unused = (filter, tint, corner_radius, scratch_cell);
 
     let (_, _, sw, sh) = src.src_rect;
     if sw == 0 || sh == 0 || src.full_w == 0 || src.full_h == 0 {
         return;
     }
+    if tint.is_some_and(|t| t.a == 0) {
+        return;
+    }
+    let effective_tint = tint.filter(|&t| t != Color::WHITE);
+    let has_rounded_corners = !corner_radius.is_zero();
 
     // Resolve destination rect in element-local logical coordinates before applying `cmd.affine`
     // so arbitrary scaling, horizontal/vertical flips, and rotations map accurately around pivot.
@@ -44,11 +68,14 @@ pub(super) fn draw_bitmap_region(
         || dy < cmd.local_rect.y.0 - 1e-3
         || dx + dw > cmd.local_rect.x.0 + cmd.local_rect.width.0 + 1e-3
         || dy + dh > cmd.local_rect.y.0 + cmd.local_rect.height.0 + 1e-3;
-    let clip_to_box = matches!(fit, ImageFit::Cover | ImageFit::Original) && overflows_box;
+    let clip_to_box = has_rounded_corners
+        || (matches!(fit, ImageFit::Cover | ImageFit::Original) && overflows_box);
 
-    // Fast path: axis-aligned 1:1 pixel blit with no scaling, flipping, rotation, or rounded clip.
+    // Fast path: axis-aligned 1:1 untinted pixel blit with no scaling, flipping, rotation, or rounded clip.
     if cmd.affine.is_axis_aligned_unscaled()
         && !tile.has_non_rect_clip
+        && !has_rounded_corners
+        && effective_tint.is_none()
         && (draw_w_px - sw as f32).abs() < 0.5
         && (draw_h_px - sh as f32).abs() < 0.5
     {
@@ -87,30 +114,47 @@ pub(super) fn draw_bitmap_region(
             tiny_skia::PixmapMut::from_bytes(tile.pixels.dst, tile.pixels.width, tile.pixels.height)
         {
             let (sx, sy, _, _) = src.src_rect;
-            let (cell_pixels, cw, ch): (&[u8], u32, u32) =
-                if sx == 0 && sy == 0 && sw == src.full_w && sh == src.full_h {
-                    (src.pixels, src.full_w, src.full_h)
-                } else {
-                    let cw = sw.min(src.full_w.saturating_sub(sx));
-                    let ch = sh.min(src.full_h.saturating_sub(sy));
-                    let needed = (cw as usize) * (ch as usize) * 4;
-                    if scratch_cell.len() < needed {
-                        scratch_cell.resize(needed, 0);
+            let (cell_pixels, cw, ch): (&[u8], u32, u32) = if sx == 0
+                && sy == 0
+                && sw == src.full_w
+                && sh == src.full_h
+                && effective_tint.is_none()
+            {
+                (src.pixels, src.full_w, src.full_h)
+            } else {
+                let cw = sw.min(src.full_w.saturating_sub(sx));
+                let ch = sh.min(src.full_h.saturating_sub(sy));
+                let needed = (cw as usize) * (ch as usize) * 4;
+                if scratch_cell.len() < needed {
+                    scratch_cell.resize(needed, 0);
+                }
+                let cell_slice = &mut scratch_cell[..needed];
+                let row_bytes = (cw as usize) * 4;
+                for row in 0..ch {
+                    let s_off = (((sy + row) * src.full_w + sx) as usize) * 4;
+                    let d_off = (row as usize) * row_bytes;
+                    if s_off + row_bytes <= src.pixels.len() {
+                        cell_slice[d_off..d_off + row_bytes]
+                            .copy_from_slice(&src.pixels[s_off..s_off + row_bytes]);
+                    } else {
+                        cell_slice[d_off..d_off + row_bytes].fill(0);
                     }
-                    let cell_slice = &mut scratch_cell[..needed];
-                    let row_bytes = (cw as usize) * 4;
-                    for row in 0..ch {
-                        let s_off = (((sy + row) * src.full_w + sx) as usize) * 4;
-                        let d_off = (row as usize) * row_bytes;
-                        if s_off + row_bytes <= src.pixels.len() {
-                            cell_slice[d_off..d_off + row_bytes]
-                                .copy_from_slice(&src.pixels[s_off..s_off + row_bytes]);
-                        } else {
-                            cell_slice[d_off..d_off + row_bytes].fill(0);
-                        }
+                }
+                if let Some(tint_color) = effective_tint {
+                    let pm = tint_color.to_premultiplied_rgba();
+                    let tr = u32::from(pm[0]);
+                    let tg = u32::from(pm[1]);
+                    let tb = u32::from(pm[2]);
+                    let ta = u32::from(pm[3]);
+                    for px in cell_slice.as_chunks_mut::<4>().0 {
+                        px[0] = div255(u32::from(px[0]) * tr) as u8;
+                        px[1] = div255(u32::from(px[1]) * tg) as u8;
+                        px[2] = div255(u32::from(px[2]) * tb) as u8;
+                        px[3] = div255(u32::from(px[3]) * ta) as u8;
                     }
-                    (&scratch_cell[..needed], cw, ch)
-                };
+                }
+                (&scratch_cell[..needed], cw, ch)
+            };
 
             if cw > 0
                 && ch > 0
@@ -164,7 +208,7 @@ pub(super) fn draw_bitmap_region(
                             origin_x: tile.origin_x,
                             origin_y: tile.origin_y,
                             rect: cmd.local_rect,
-                            corner_radius: CornerRadius::ZERO,
+                            corner_radius,
                             affine: cmd.affine,
                             scale_f,
                             intersected_rect: inter,

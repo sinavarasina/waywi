@@ -316,7 +316,7 @@ fn measure_node_intrinsic_ex<M: 'static, R: TextMeasurer + ?Sized, A: AssetMetad
                     align: *align,
                     bounds_mode: *bounds_mode,
                     overflow: *overflow,
-                    max_lines: *max_lines,
+                    max_lines: max_lines.map(std::num::NonZeroUsize::get),
                     spans: spans.as_deref(),
                     underline: *underline,
                     strikethrough: *strikethrough,
@@ -349,7 +349,7 @@ fn measure_node_intrinsic_ex<M: 'static, R: TextMeasurer + ?Sized, A: AssetMetad
             LogicalSize::new(LogicalPx(fw as f32), LogicalPx(fh as f32))
         }
         Some(RetainedVisual::Canvas { .. }) | None => LogicalSize::ZERO,
-        Some(RetainedVisual::Box(_)) => {
+        Some(RetainedVisual::Box { .. }) => {
             let pad = arena.layout[idx].container_padding;
             let pad_w = pad.left + pad.right;
             let pad_h = pad.top + pad.bottom;

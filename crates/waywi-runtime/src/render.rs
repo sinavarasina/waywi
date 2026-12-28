@@ -18,9 +18,9 @@ pub use elements::{
     memo as memo_el, row, sprite, stack, text, wrap,
 };
 pub use style::{
-    Align, Border, BorderSides, BoxShadow, BoxShadows, BoxStyle, Color, CornerRadius, Dash, Fill,
-    GradientStop, Justify, LineCap, LineJoin, LinearGradient, NormalizedPoint, Oklab,
-    RadialGradient, StrokeStyle,
+    Align, BlendMode, Border, BorderSides, BoxDecorations, BoxShadow, BoxShadows, BoxStyle, Color,
+    CornerRadius, Dash, Fill, GradientStop, Justify, LineCap, LineJoin, LinearGradient,
+    NormalizedPoint, Oklab, Outline, RadialGradient, StrokeStyle,
 };
 
 pub(crate) use memo::{MemoStore, enter_memo_scope};

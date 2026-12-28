@@ -6,7 +6,7 @@ use waywi_core::geometry::{Bounds, Edges, LogicalPx, LogicalSize, Percent, Point
 
 use crate::style::{
     Border, BorderSides, BoxShadow, BoxShadows, CornerRadius, Fill, GradientStop, LinearGradient,
-    RadialGradient,
+    Outline, RadialGradient,
 };
 
 /// Interpolation trait for core WayWi scalar, geometry, color, style, and transform types.
@@ -179,15 +179,54 @@ impl Lerp for BorderSides {
     }
 }
 
+impl Lerp for Outline {
+    #[inline]
+    fn lerp(&self, other: &Self, t: f32) -> Self {
+        if !self.is_visible() && !other.is_visible() {
+            return Outline::NONE;
+        }
+        let (a, b) = if !self.is_visible() {
+            (
+                Outline {
+                    width: LogicalPx::ZERO,
+                    offset: other.offset,
+                    color: Color::rgba(other.color.r, other.color.g, other.color.b, 0),
+                },
+                *other,
+            )
+        } else if !other.is_visible() {
+            (
+                *self,
+                Outline {
+                    width: LogicalPx::ZERO,
+                    offset: self.offset,
+                    color: Color::rgba(self.color.r, self.color.g, self.color.b, 0),
+                },
+            )
+        } else {
+            (*self, *other)
+        };
+        Outline {
+            width: LogicalPx(a.width.0.lerp(&b.width.0, t).max(0.0)),
+            offset: a.offset.lerp(&b.offset, t),
+            color: a.color.lerp(&b.color, t),
+        }
+    }
+}
+
 impl Lerp for BoxShadow {
     #[inline]
     fn lerp(&self, other: &Self, t: f32) -> Self {
+        if self.inset != other.inset {
+            return if t < 0.5 { *self } else { *other };
+        }
         BoxShadow {
             offset_x: self.offset_x.lerp(&other.offset_x, t),
             offset_y: self.offset_y.lerp(&other.offset_y, t),
             blur_radius: LogicalPx(self.blur_radius.0.lerp(&other.blur_radius.0, t).max(0.0)),
             spread: self.spread.lerp(&other.spread, t),
             color: self.color.lerp(&other.color, t),
+            inset: self.inset,
         }
     }
 }

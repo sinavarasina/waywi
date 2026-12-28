@@ -1,5 +1,6 @@
 //! Input events, focus management, hit-testing, accessibility metadata, and headless
-//! interaction controllers (`TextInputState`, `ScrollState`, `SliderState`, `ListSelectionState`).
+//! interaction controllers (`TextInputState`, `ScrollState`, `SliderState`, `ListSelectionState`,
+//! `VirtualListState`).
 
 pub mod a11y;
 pub mod cursor;
@@ -16,6 +17,7 @@ pub mod scroll;
 pub mod slider;
 pub mod tablet;
 pub mod text_input;
+pub mod virtual_list;
 
 pub use self::a11y::{AccessibleProps, AccessibleRole};
 pub use self::cursor::{CursorShape, PointerConstraintMode, RelativePointerEvent, VirtualKeyState};
@@ -49,3 +51,4 @@ pub use self::tablet::{
 pub use self::text_input::{
     TextInputOutcome, TextInputState, snap_char_boundary, snap_char_boundary_up,
 };
+pub use self::virtual_list::VirtualListState;

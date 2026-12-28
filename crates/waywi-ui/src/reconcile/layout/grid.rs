@@ -499,8 +499,9 @@ pub(super) fn layout_grid<M: 'static, R: TextMeasurer + ?Sized, A: AssetMetadata
         let lp = arena.layout_slot(ch).layout_props;
         let sz = resolve_node_size(arena, ch, LogicalSize::new(cell_w, cell_h), None, ctx);
         let (ow, oh) = apply_margin_outer(sz.width, sz.height, lp.margin);
+        let item_align = lp.align_self.unwrap_or(grid.align);
         let raw_x = col_x + justify_in_cell(grid.justify, cell_w, ow) + lp.margin.left;
-        let raw_y = row_y + align_in_cell(grid.align, cell_h, oh) + lp.margin.top;
+        let raw_y = row_y + align_in_cell(item_align, cell_h, oh) + lp.margin.top;
         place_resolved_bounds(arena, ch, raw_x, raw_y, sz.width, sz.height);
         layout_node_children(arena, ch, ctx);
     }

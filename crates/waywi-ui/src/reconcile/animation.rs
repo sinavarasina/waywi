@@ -170,29 +170,60 @@ pub(crate) fn tick_node_animations<M: Clone>(
                 };
             }
 
-            if let Some(RetainedVisual::Box(box_style)) = arena.visuals[idx].as_mut() {
+            if let Some(RetainedVisual::Box {
+                fill,
+                corner_radius,
+                border,
+                shadows,
+                decorations,
+                ..
+            }) = arena.visuals[idx].as_mut()
+            {
                 if let Some(ft) = tr.fill.as_mut()
                     && ft.advance(ctx.now)
                 {
-                    box_style.fill = ft.value().clone();
+                    *fill = ft.value().clone();
                     style_changed = true;
                 }
                 if let Some(rt) = tr.corner_radius.as_mut()
                     && rt.advance(ctx.now)
                 {
-                    box_style.corner_radius = *rt.value();
+                    *corner_radius = *rt.value();
                     style_changed = true;
                 }
                 if let Some(bt) = tr.border.as_mut()
                     && bt.advance(ctx.now)
                 {
-                    box_style.border = bt.value().clone();
+                    *border = bt.value().clone();
                     style_changed = true;
                 }
                 if let Some(st) = tr.shadow.as_mut()
                     && st.advance(ctx.now)
                 {
-                    box_style.shadows = st.value().clone();
+                    *shadows = st.value().clone();
+                    style_changed = true;
+                }
+                if let Some(ot) = tr.outline.as_mut()
+                    && ot.advance(ctx.now)
+                {
+                    let next = *ot.value();
+                    let visible = next.is_visible();
+                    match (visible, decorations.as_deref_mut()) {
+                        (true, Some(dec)) => dec.outline = Some(next),
+                        (true, None) => {
+                            *decorations = Some(Box::new(crate::style::BoxDecorations {
+                                outline: Some(next),
+                                border_dash: None,
+                            }));
+                        }
+                        (false, Some(dec)) => {
+                            dec.outline = None;
+                            if dec.is_empty() {
+                                *decorations = None;
+                            }
+                        }
+                        (false, None) => {}
+                    }
                     style_changed = true;
                 }
             }

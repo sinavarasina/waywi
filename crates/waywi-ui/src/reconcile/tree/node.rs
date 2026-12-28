@@ -1,7 +1,7 @@
 //! Single-node creation (`build_new_node`) and in-place reconciliation (`update_node_in_place`)
 //! over [`NodeArena`].
 
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Instant;
 
 use waywi_core::geometry::{
@@ -12,7 +12,7 @@ use crate::animation::{Motion, MotionPreference, ScalarMotion};
 use crate::elements::{Element, ElementKind};
 use crate::input::{ColdProps, ElementTransitions};
 use crate::sprite::{SpriteSheet, SpriteSourceState, SpriteTimeline};
-use crate::style::BoxStyle;
+use crate::style::{BoxStyle, Outline};
 use crate::traits::AssetMetadata;
 
 use super::super::arena::{
@@ -124,7 +124,7 @@ fn resolve_sprite_timeline(
 
 fn visual_affects_layout(prev: &RetainedVisual, next: &RetainedVisual) -> bool {
     match (prev, next) {
-        (RetainedVisual::Box(_), RetainedVisual::Box(_)) => false,
+        (RetainedVisual::Box { .. }, RetainedVisual::Box { .. }) => false,
         (
             RetainedVisual::Text {
                 content: t1,
@@ -294,6 +294,30 @@ fn apply_box_style_transitions(
         tr.shadow = None;
     }
 
+    if let Some(spec) = specs.outline {
+        let target_outline = target.outline().unwrap_or(Outline::NONE);
+        let state = match tr.outline.as_mut() {
+            Some(existing) => {
+                existing.advance(now);
+                existing.retarget(target_outline, spec, now);
+                existing.advance(now);
+                existing
+            }
+            None => {
+                let initial = prev_style
+                    .and_then(BoxStyle::outline)
+                    .unwrap_or(target_outline);
+                let mut st = Motion::new(initial);
+                st.retarget(target_outline, spec, now);
+                st.advance(now);
+                tr.outline.insert(st)
+            }
+        };
+        target.set_outline(Some(*state.value()));
+    } else {
+        tr.outline = None;
+    }
+
     target
 }
 
@@ -386,11 +410,12 @@ impl<M: Clone + 'static> Reconciler<M> {
                     align: t.align,
                     bounds_mode: t.bounds_mode,
                     overflow: t.overflow,
-                    max_lines: t.max_lines,
+                    max_lines: t.max_lines.and_then(|n| NonZeroUsize::new(n.max(1))),
                     wrap_to_width,
                     underline: t.underline,
                     strikethrough: t.strikethrough,
                     letter_spacing: t.letter_spacing,
+                    shadow: t.shadow,
                 }
             }
             ElementKind::Image(img) => {
@@ -402,6 +427,8 @@ impl<M: Clone + 'static> Reconciler<M> {
                     fit: img.fit,
                     filter: img.filter,
                     source_rect: img.source_rect,
+                    tint: img.tint,
+                    corner_radius: img.corner_radius,
                 }
             }
             ElementKind::Sprite(sp) => {
@@ -445,7 +472,7 @@ impl<M: Clone + 'static> Reconciler<M> {
                 } else {
                     c.style
                 };
-                RetainedVisual::Box(style)
+                RetainedVisual::from_box_style(style)
             }
             ElementKind::MemoHit { .. } => unreachable!("handled by sibling reconciler"),
         };
@@ -684,11 +711,12 @@ impl<M: Clone + 'static> Reconciler<M> {
                     align: t.align,
                     bounds_mode: t.bounds_mode,
                     overflow: t.overflow,
-                    max_lines: t.max_lines,
+                    max_lines: t.max_lines.and_then(|n| NonZeroUsize::new(n.max(1))),
                     wrap_to_width,
                     underline: t.underline,
                     strikethrough: t.strikethrough,
                     letter_spacing: t.letter_spacing,
+                    shadow: t.shadow,
                 }
             }
             ElementKind::Image(img) => {
@@ -700,6 +728,8 @@ impl<M: Clone + 'static> Reconciler<M> {
                     fit: img.fit,
                     filter: img.filter,
                     source_rect: img.source_rect,
+                    tint: img.tint,
+                    corner_radius: img.corner_radius,
                 }
             }
             ElementKind::Sprite(sp) => {
@@ -759,15 +789,20 @@ impl<M: Clone + 'static> Reconciler<M> {
                     .as_deref_mut()
                     .and_then(|cold| cold.transitions.as_deref_mut())
                 {
-                    let prev_style = match self.arena.visuals[idx].as_ref() {
-                        Some(RetainedVisual::Box(s)) => Some(s),
-                        _ => None,
-                    };
-                    apply_box_style_transitions(tr, prev_style, c.style, &tr_specs, pass.now)
+                    let prev_style = self.arena.visuals[idx]
+                        .as_ref()
+                        .and_then(RetainedVisual::to_box_style);
+                    apply_box_style_transitions(
+                        tr,
+                        prev_style.as_ref(),
+                        c.style,
+                        &tr_specs,
+                        pass.now,
+                    )
                 } else {
                     c.style
                 };
-                RetainedVisual::Box(style)
+                RetainedVisual::from_box_style(style)
             }
             ElementKind::MemoHit { .. } => unreachable!("handled by sibling reconciler"),
         };

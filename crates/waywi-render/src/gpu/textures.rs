@@ -499,10 +499,21 @@ impl GpuTextureCache {
 
     #[cfg(feature = "text")]
     #[must_use]
-    pub(crate) fn text_quad_padding_px(font_size: LogicalPx, scale: ScaleFactor) -> u32 {
-        ((font_size.0 * scale.as_f32()) * 0.45)
-            .ceil()
-            .clamp(4.0, 32.0) as u32
+    pub(crate) fn text_quad_padding_px(
+        font_size: LogicalPx,
+        scale: ScaleFactor,
+        shadow: waywi_ui::text::TextShadow,
+    ) -> u32 {
+        let scale_f = scale.as_f32();
+        let base = ((font_size.0 * scale_f) * 0.45).ceil().clamp(4.0, 32.0);
+        let extra = if shadow.is_visible() {
+            ((shadow.offset_x.0.abs().max(shadow.offset_y.0.abs()) + shadow.blur_radius.0.max(0.0))
+                * scale_f)
+                .ceil()
+        } else {
+            0.0
+        };
+        (base + extra).clamp(4.0, 96.0) as u32
     }
 
     #[cfg(feature = "text")]
@@ -520,7 +531,7 @@ impl GpuTextureCache {
             return None;
         }
         let s = params.style;
-        let pad_px = Self::text_quad_padding_px(s.font_size, params.scale);
+        let pad_px = Self::text_quad_padding_px(s.font_size, params.scale, params.shadow);
         let tex_w = box_w_px.saturating_add(pad_px.saturating_mul(2));
         let tex_h = box_h_px.saturating_add(pad_px.saturating_mul(2));
 
@@ -542,6 +553,21 @@ impl GpuTextureCache {
         s.overflow.hash(&mut h);
         s.max_lines.hash(&mut h);
         s.spans.hash(&mut h);
+        s.underline.hash(&mut h);
+        s.strikethrough.hash(&mut h);
+        (s.letter_spacing.0 * 100.0).round().to_bits().hash(&mut h);
+        if params.shadow.is_visible() {
+            true.hash(&mut h);
+            ((params.shadow.offset_x.0 * 100.0).round() as i32).hash(&mut h);
+            ((params.shadow.offset_y.0 * 100.0).round() as i32).hash(&mut h);
+            ((params.shadow.blur_radius.0 * 100.0).round() as u32).hash(&mut h);
+            params.shadow.color.r.hash(&mut h);
+            params.shadow.color.g.hash(&mut h);
+            params.shadow.color.b.hash(&mut h);
+            params.shadow.color.a.hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
         text_engine.custom_font_revision().hash(&mut h);
         params.scale.as_120ths().hash(&mut h);
         tex_w.hash(&mut h);
@@ -765,18 +791,38 @@ mod tests {
 
     #[cfg(feature = "text")]
     #[test]
-    fn text_quad_padding_gives_margin_for_glyph_overhang() {
+    fn text_quad_padding_gives_margin_for_glyph_overhang_and_shadows() {
+        use waywi_ui::text::TextShadow;
+
         assert_eq!(
-            GpuTextureCache::text_quad_padding_px(LogicalPx(12.0), ScaleFactor::ONE),
+            GpuTextureCache::text_quad_padding_px(
+                LogicalPx(12.0),
+                ScaleFactor::ONE,
+                TextShadow::NONE,
+            ),
             6
         );
         assert_eq!(
-            GpuTextureCache::text_quad_padding_px(LogicalPx(6.0), ScaleFactor::ONE),
+            GpuTextureCache::text_quad_padding_px(
+                LogicalPx(6.0),
+                ScaleFactor::ONE,
+                TextShadow::NONE,
+            ),
             4
         );
         assert_eq!(
-            GpuTextureCache::text_quad_padding_px(LogicalPx(64.0), ScaleFactor::from_integer(2)),
+            GpuTextureCache::text_quad_padding_px(
+                LogicalPx(64.0),
+                ScaleFactor::from_integer(2),
+                TextShadow::NONE,
+            ),
             32
         );
+        let with_shadow = GpuTextureCache::text_quad_padding_px(
+            LogicalPx(12.0),
+            ScaleFactor::ONE,
+            TextShadow::new(LogicalPx(6.0), LogicalPx(8.0), LogicalPx(4.0), Color::BLACK),
+        );
+        assert_eq!(with_shadow, 18);
     }
 }

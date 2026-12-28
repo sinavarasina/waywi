@@ -121,7 +121,7 @@ fn infer_node_role<M>(arena: &NodeArena<M>, link: SlotLink) -> AccessibleRole {
         RetainedVisual::Text { .. } => AccessibleRole::Label,
         RetainedVisual::Image { .. } | RetainedVisual::Sprite { .. } => AccessibleRole::Image,
         RetainedVisual::Canvas { .. } => AccessibleRole::Canvas,
-        RetainedVisual::Box(_) => AccessibleRole::Generic,
+        RetainedVisual::Box { .. } => AccessibleRole::Generic,
     }
 }
 
@@ -636,6 +636,7 @@ mod tests {
                 underline: false,
                 strikethrough: false,
                 letter_spacing: LogicalPx::ZERO,
+                shadow: waywi_ui::text::TextShadow::NONE,
             },
             Some(Box::new(NodeCold {
                 props: Some(Box::new(ColdProps {

@@ -31,6 +31,8 @@ const _: () = {
     assert!(size_of::<input::NodeId>() == 8);
     assert!(size_of::<Option<input::NodeId>>() == 8);
     assert!(size_of::<reconcile::RetainedVisual>() <= 128);
+    assert!(size_of::<Option<reconcile::RetainedVisual>>() <= 128);
+    assert!(size_of::<style::BoxStyle>() <= 128);
     assert!(size_of::<canvas::CanvasDrawHandle>() == 16);
     assert!(size_of::<input::CommonProps<()>>() <= 256);
     assert!(size_of::<elements::Element<()>>() <= 400);

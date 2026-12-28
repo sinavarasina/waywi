@@ -4,8 +4,10 @@ pub use waywi_core::asset::{AssetId, ImageAsset, ImageFilter, ImageFit, SourceRe
 pub use waywi_core::memory::AssetRetention;
 
 use waywi_core::arena::FrameSharedFn;
+use waywi_core::color::Color;
 
 use crate::input::{CommonProps, ElementProps, SealedElement};
+use crate::style::CornerRadius;
 
 /// Raster or vector image element backed by an [`ImageAsset`].
 #[must_use]
@@ -16,6 +18,8 @@ pub struct Image<M = ()> {
     pub(crate) fit: ImageFit,
     pub(crate) filter: ImageFilter,
     pub(crate) source_rect: Option<SourceRect>,
+    pub(crate) tint: Option<Color>,
+    pub(crate) corner_radius: CornerRadius,
     pub(crate) flip_x: bool,
     pub(crate) flip_y: bool,
 }
@@ -39,6 +43,8 @@ impl<M: 'static> Image<M> {
             fit: ImageFit::Fill,
             filter: ImageFilter::Bilinear,
             source_rect: None,
+            tint: None,
+            corner_radius: CornerRadius::ZERO,
             flip_x: false,
             flip_y: false,
         }
@@ -56,6 +62,20 @@ impl<M: 'static> Image<M> {
 
     pub fn region(mut self, rect: impl Into<SourceRect>) -> Self {
         self.source_rect = Some(rect.into());
+        self
+    }
+
+    /// Applies a multiplicative RGBA channel tint to the rendered image (ideal for dynamically
+    /// recoloring white monochrome icons or tinting textures).
+    pub fn tint(mut self, color: Color) -> Self {
+        self.tint = Some(color);
+        self
+    }
+
+    /// Rounds the image's rendered bounds to `radius` without requiring an enclosing clipping
+    /// container.
+    pub fn corner_radius(mut self, radius: impl Into<CornerRadius>) -> Self {
+        self.corner_radius = radius.into();
         self
     }
 
@@ -84,6 +104,8 @@ impl<M: 'static> Image<M> {
             fit: self.fit,
             filter: self.filter,
             source_rect: self.source_rect,
+            tint: self.tint,
+            corner_radius: self.corner_radius,
             flip_x: self.flip_x,
             flip_y: self.flip_y,
         }

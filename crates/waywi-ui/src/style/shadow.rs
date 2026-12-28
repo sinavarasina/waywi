@@ -1,7 +1,7 @@
 use waywi_core::color::Color;
 use waywi_core::geometry::{Bounds, LogicalPx};
 
-/// Drop shadow attached to a [`Container`](crate::elements::Container).
+/// Outer or inset box shadow attached to a [`Container`](crate::elements::Container).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BoxShadow {
     pub offset_x: LogicalPx,
@@ -9,10 +9,12 @@ pub struct BoxShadow {
     pub blur_radius: LogicalPx,
     pub spread: LogicalPx,
     pub color: Color,
+    /// When `true`, renders inside the container's border box rather than outside it.
+    pub inset: bool,
 }
 
 impl BoxShadow {
-    /// Creates a drop shadow with `(offset_x, offset_y)`, `blur_radius`, and `color` (zero spread).
+    /// Creates an outer drop shadow with `(offset_x, offset_y)`, `blur_radius`, and `color` (zero spread).
     #[inline]
     #[must_use]
     pub const fn new(
@@ -27,6 +29,26 @@ impl BoxShadow {
             blur_radius,
             spread: LogicalPx::ZERO,
             color,
+            inset: false,
+        }
+    }
+
+    /// Creates an inset shadow rendered inside the container's rounded bounds.
+    #[inline]
+    #[must_use]
+    pub const fn inset(
+        offset_x: LogicalPx,
+        offset_y: LogicalPx,
+        blur_radius: LogicalPx,
+        color: Color,
+    ) -> Self {
+        Self {
+            offset_x,
+            offset_y,
+            blur_radius,
+            spread: LogicalPx::ZERO,
+            color,
+            inset: true,
         }
     }
 
@@ -49,8 +71,12 @@ impl BoxShadow {
     }
 
     /// Expands `bounds` to conservatively enclose the rendered shadow region (for dirty rects).
+    /// Inset shadows are clipped strictly inside `bounds` and never expand dirty bounds.
     #[must_use]
     pub fn expand_bounds(&self, bounds: Bounds) -> Bounds {
+        if self.inset {
+            return bounds;
+        }
         let pad = self.blur_radius.0.max(0.0) + self.spread.0.max(0.0) + 1.0;
         let sx = bounds.x.0 + self.offset_x.0 - pad;
         let sy = bounds.y.0 + self.offset_y.0 - pad;

@@ -3,12 +3,12 @@
 
 use waywi_core::asset::AssetId;
 use waywi_core::color::Color;
-use waywi_core::geometry::{Bounds, LogicalPx, LogicalSize, ScaleFactor};
+use waywi_core::geometry::{Affine2D, Bounds, LogicalPx, LogicalSize, ScaleFactor};
 use waywi_core::shared_str::SharedStr;
 
 use crate::canvas::PathOp;
 use crate::input::NodeId;
-use crate::style::{CornerRadius, Fill, StrokeStyle};
+use crate::style::{BlendMode, CornerRadius, Fill, StrokeStyle};
 use crate::text::{Font, TextAlign, TextBoundsMode, TextOverflow, TextSpan};
 
 /// Immutable text measurement parameters passed to [`TextMeasurer::measure_text`].
@@ -98,16 +98,22 @@ pub trait CanvasSink {
     fn save(&mut self);
     fn restore(&mut self);
     fn clip_rect(&mut self, rect: Bounds);
+    fn clip_rounded_rect(&mut self, rect: Bounds, radius: CornerRadius);
     fn clip_path(&mut self, ops: &[PathOp]);
+    fn translate(&mut self, dx: LogicalPx, dy: LogicalPx);
+    fn rotate(&mut self, radians: f32);
+    fn scale(&mut self, sx: f32, sy: f32);
+    fn concat_transform(&mut self, matrix: Affine2D);
+    fn set_blend_mode(&mut self, mode: BlendMode);
     fn fill_rect(&mut self, rect: Bounds, fill: &Fill);
     fn fill_rounded_rect(&mut self, rect: Bounds, radius: CornerRadius, fill: &Fill);
-    fn stroke_rect(&mut self, rect: Bounds, style: &StrokeStyle, color: Color);
+    fn stroke_rect(&mut self, rect: Bounds, style: &StrokeStyle, fill: &Fill);
     fn stroke_rounded_rect(
         &mut self,
         rect: Bounds,
         radius: CornerRadius,
         style: &StrokeStyle,
-        color: Color,
+        fill: &Fill,
     );
     fn fill_circle(&mut self, cx: LogicalPx, cy: LogicalPx, radius: LogicalPx, fill: &Fill);
     fn stroke_circle(
@@ -116,7 +122,7 @@ pub trait CanvasSink {
         cy: LogicalPx,
         radius: LogicalPx,
         style: &StrokeStyle,
-        color: Color,
+        fill: &Fill,
     );
     fn stroke_line(
         &mut self,
@@ -125,10 +131,10 @@ pub trait CanvasSink {
         x2: LogicalPx,
         y2: LogicalPx,
         style: &StrokeStyle,
-        color: Color,
+        fill: &Fill,
     );
     fn fill_path(&mut self, ops: &[PathOp], fill: &Fill);
-    fn stroke_path(&mut self, ops: &[PathOp], style: &StrokeStyle, color: Color);
+    fn stroke_path(&mut self, ops: &[PathOp], style: &StrokeStyle, fill: &Fill);
 }
 
 /// Recorded backend-agnostic vector command captured by [`RecordingCanvasSink`].
@@ -138,23 +144,29 @@ pub enum CanvasOp {
     Save,
     Restore,
     ClipRect(Bounds),
+    ClipRoundedRect(Bounds, CornerRadius),
     ClipPath(Vec<PathOp>),
+    Translate(LogicalPx, LogicalPx),
+    Rotate(f32),
+    Scale(f32, f32),
+    ConcatTransform(Affine2D),
+    SetBlendMode(BlendMode),
     FillRect(Bounds, Fill),
     FillRoundedRect(Bounds, CornerRadius, Fill),
-    StrokeRect(Bounds, StrokeStyle, Color),
-    StrokeRoundedRect(Bounds, CornerRadius, StrokeStyle, Color),
+    StrokeRect(Bounds, StrokeStyle, Fill),
+    StrokeRoundedRect(Bounds, CornerRadius, StrokeStyle, Fill),
     FillCircle(LogicalPx, LogicalPx, LogicalPx, Fill),
-    StrokeCircle(LogicalPx, LogicalPx, LogicalPx, StrokeStyle, Color),
+    StrokeCircle(LogicalPx, LogicalPx, LogicalPx, StrokeStyle, Fill),
     StrokeLine(
         LogicalPx,
         LogicalPx,
         LogicalPx,
         LogicalPx,
         StrokeStyle,
-        Color,
+        Fill,
     ),
     FillPath(Vec<PathOp>, Fill),
-    StrokePath(Vec<PathOp>, StrokeStyle, Color),
+    StrokePath(Vec<PathOp>, StrokeStyle, Fill),
 }
 
 /// Recording [`CanvasSink`] capturing vector operations into a `Vec<CanvasOp>` for GPU playback
@@ -198,8 +210,32 @@ impl CanvasSink for RecordingCanvasSink {
         self.ops.push(CanvasOp::ClipRect(rect));
     }
 
+    fn clip_rounded_rect(&mut self, rect: Bounds, radius: CornerRadius) {
+        self.ops.push(CanvasOp::ClipRoundedRect(rect, radius));
+    }
+
     fn clip_path(&mut self, ops: &[PathOp]) {
         self.ops.push(CanvasOp::ClipPath(ops.to_vec()));
+    }
+
+    fn translate(&mut self, dx: LogicalPx, dy: LogicalPx) {
+        self.ops.push(CanvasOp::Translate(dx, dy));
+    }
+
+    fn rotate(&mut self, radians: f32) {
+        self.ops.push(CanvasOp::Rotate(radians));
+    }
+
+    fn scale(&mut self, sx: f32, sy: f32) {
+        self.ops.push(CanvasOp::Scale(sx, sy));
+    }
+
+    fn concat_transform(&mut self, matrix: Affine2D) {
+        self.ops.push(CanvasOp::ConcatTransform(matrix));
+    }
+
+    fn set_blend_mode(&mut self, mode: BlendMode) {
+        self.ops.push(CanvasOp::SetBlendMode(mode));
     }
 
     fn fill_rect(&mut self, rect: Bounds, fill: &Fill) {
@@ -211,9 +247,9 @@ impl CanvasSink for RecordingCanvasSink {
             .push(CanvasOp::FillRoundedRect(rect, radius, fill.clone()));
     }
 
-    fn stroke_rect(&mut self, rect: Bounds, style: &StrokeStyle, color: Color) {
+    fn stroke_rect(&mut self, rect: Bounds, style: &StrokeStyle, fill: &Fill) {
         self.ops
-            .push(CanvasOp::StrokeRect(rect, style.clone(), color));
+            .push(CanvasOp::StrokeRect(rect, style.clone(), fill.clone()));
     }
 
     fn stroke_rounded_rect(
@@ -221,13 +257,13 @@ impl CanvasSink for RecordingCanvasSink {
         rect: Bounds,
         radius: CornerRadius,
         style: &StrokeStyle,
-        color: Color,
+        fill: &Fill,
     ) {
         self.ops.push(CanvasOp::StrokeRoundedRect(
             rect,
             radius,
             style.clone(),
-            color,
+            fill.clone(),
         ));
     }
 
@@ -242,10 +278,15 @@ impl CanvasSink for RecordingCanvasSink {
         cy: LogicalPx,
         radius: LogicalPx,
         style: &StrokeStyle,
-        color: Color,
+        fill: &Fill,
     ) {
-        self.ops
-            .push(CanvasOp::StrokeCircle(cx, cy, radius, style.clone(), color));
+        self.ops.push(CanvasOp::StrokeCircle(
+            cx,
+            cy,
+            radius,
+            style.clone(),
+            fill.clone(),
+        ));
     }
 
     fn stroke_line(
@@ -255,10 +296,16 @@ impl CanvasSink for RecordingCanvasSink {
         x2: LogicalPx,
         y2: LogicalPx,
         style: &StrokeStyle,
-        color: Color,
+        fill: &Fill,
     ) {
-        self.ops
-            .push(CanvasOp::StrokeLine(x1, y1, x2, y2, style.clone(), color));
+        self.ops.push(CanvasOp::StrokeLine(
+            x1,
+            y1,
+            x2,
+            y2,
+            style.clone(),
+            fill.clone(),
+        ));
     }
 
     fn fill_path(&mut self, ops: &[PathOp], fill: &Fill) {
@@ -266,8 +313,11 @@ impl CanvasSink for RecordingCanvasSink {
             .push(CanvasOp::FillPath(ops.to_vec(), fill.clone()));
     }
 
-    fn stroke_path(&mut self, ops: &[PathOp], style: &StrokeStyle, color: Color) {
-        self.ops
-            .push(CanvasOp::StrokePath(ops.to_vec(), style.clone(), color));
+    fn stroke_path(&mut self, ops: &[PathOp], style: &StrokeStyle, fill: &Fill) {
+        self.ops.push(CanvasOp::StrokePath(
+            ops.to_vec(),
+            style.clone(),
+            fill.clone(),
+        ));
     }
 }

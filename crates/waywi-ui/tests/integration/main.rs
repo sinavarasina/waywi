@@ -188,6 +188,42 @@ fn canvas_painter_records_ops_without_unsafe_or_renderer_deps() {
     assert!(matches!(sink.ops()[1], CanvasOp::Save));
     assert!(matches!(sink.ops()[2], CanvasOp::FillRect(_, _)));
     assert!(matches!(sink.ops()[3], CanvasOp::Restore));
+
+    // Verify transform stack, rounded clip, blend mode, and gradient stroke ops record cleanly.
+    use waywi_core::geometry::{Affine2D, Bounds};
+    use waywi_ui::style::{BlendMode, CornerRadius, Fill, LinearGradient};
+    let mut ext_sink = RecordingCanvasSink::new();
+    let mut ext_painter = Painter::new(LogicalSize::new(px(100.0), px(50.0)), &mut ext_sink);
+    ext_painter.save();
+    ext_painter.translate(px(10.0), px(5.0));
+    ext_painter.rotate(0.5);
+    ext_painter.scale(2.0, 1.5);
+    ext_painter.concat_transform(Affine2D::IDENTITY);
+    ext_painter.clip_rounded_rect(
+        Bounds::new(px(0.0), px(0.0), px(50.0), px(25.0)),
+        CornerRadius::all(px(6.0)),
+    );
+    ext_painter.set_blend_mode(BlendMode::DestinationOut);
+    ext_painter.stroke_rect(
+        Bounds::new(px(2.0), px(2.0), px(20.0), px(10.0)),
+        px(2.0),
+        LinearGradient::horizontal(Color::RED, Color::BLUE),
+    );
+    ext_painter.restore();
+    assert_eq!(ext_sink.ops().len(), 9);
+    assert!(matches!(ext_sink.ops()[1], CanvasOp::Translate(_, _)));
+    assert!(matches!(ext_sink.ops()[2], CanvasOp::Rotate(_)));
+    assert!(matches!(ext_sink.ops()[3], CanvasOp::Scale(_, _)));
+    assert!(matches!(ext_sink.ops()[4], CanvasOp::ConcatTransform(_)));
+    assert!(matches!(ext_sink.ops()[5], CanvasOp::ClipRoundedRect(_, _)));
+    assert!(matches!(
+        ext_sink.ops()[6],
+        CanvasOp::SetBlendMode(BlendMode::DestinationOut)
+    ));
+    assert!(matches!(
+        ext_sink.ops()[7],
+        CanvasOp::StrokeRect(_, _, Fill::Linear(_))
+    ));
 }
 
 // ---- 3. SoA `NodeArena` O(1) Focus Lookup, Ancestor Walk, & Slot Reclamation ----
@@ -406,4 +442,126 @@ fn invalidate_asset_in_place_dirties_only_image_bounds_without_full_redraw_or_hi
     assert!((dirty.y.0 - 0.0).abs() < 0.01);
     assert!((dirty.width.0 - 32.0).abs() < 0.01);
     assert!((dirty.height.0 - 24.0).abs() < 0.01);
+}
+
+#[test]
+fn align_self_overrides_flex_wrap_and_grid_alignment() {
+    use waywi_core::geometry::{Align, Axis, Justify};
+    use waywi_ui::elements::{grid, wrap};
+
+    let outputs = default_outputs();
+    let mut reconciler = Reconciler::<()>::new();
+    let mut memo_store = MemoStore::default();
+
+    // 1. Row fast-path (Justify::Start, no flex) with parent Align::Start:
+    //    child 0 inherits Start (y=0), child 1 overrides Center (y=40), child 2 overrides End (y=80).
+    let report = reconcile_once(&mut reconciler, &mut memo_store, &outputs, || {
+        Surface::floating("align-self-flex", Output::Primary)
+            .size((px(200.0), px(100.0)))
+            .child(
+                row()
+                    .size(Size::fill())
+                    .align(Align::Start)
+                    .child(container().width(px(40.0)).height(px(20.0)))
+                    .child(
+                        container()
+                            .width(px(40.0))
+                            .height(px(20.0))
+                            .align_self(Align::Center),
+                    )
+                    .child(
+                        container()
+                            .width(px(40.0))
+                            .height(px(20.0))
+                            .align_self(Align::End),
+                    ),
+            )
+            .into()
+    });
+    let rk = report.created_surfaces[0];
+    let root = reconciler.surfaces[&rk].roots.first.expect("root");
+    let c0 = reconciler.arena.tree_slot(root).first_child.expect("c0");
+    let c1 = reconciler.arena.next_sibling(c0).expect("c1");
+    let c2 = reconciler.arena.next_sibling(c1).expect("c2");
+    assert!((reconciler.arena.geom(c0).bounds.y.0 - 0.0).abs() < 0.01);
+    assert!((reconciler.arena.geom(c1).bounds.y.0 - 40.0).abs() < 0.01);
+    assert!((reconciler.arena.geom(c2).bounds.y.0 - 80.0).abs() < 0.01);
+
+    // 2. Two-pass flex (Justify::Center) + Column + Wrap + Grid.
+    let mut r2 = Reconciler::<()>::new();
+    let mut m2 = MemoStore::default();
+    let rep2 = reconcile_once(&mut r2, &mut m2, &outputs, || {
+        Surface::floating("align-self-grid-wrap", Output::Primary)
+            .size((px(200.0), px(200.0)))
+            .child(
+                column()
+                    .size(Size::fill())
+                    .child(
+                        // Two-pass row (Justify::SpaceBetween)
+                        row()
+                            .width(px(200.0))
+                            .height(px(60.0))
+                            .justify(Justify::SpaceBetween)
+                            .align(Align::Start)
+                            .child(
+                                container()
+                                    .width(px(30.0))
+                                    .height(px(20.0))
+                                    .align_self(Align::End),
+                            )
+                            .child(container().width(px(30.0)).height(px(20.0))),
+                    )
+                    .child(
+                        // Wrap row
+                        wrap(Axis::Horizontal)
+                            .width(px(200.0))
+                            .height(px(60.0))
+                            .align(Align::Start)
+                            .child(container().width(px(50.0)).height(px(40.0)))
+                            .child(
+                                container()
+                                    .width(px(50.0))
+                                    .height(px(10.0))
+                                    .align_self(Align::End),
+                            ),
+                    )
+                    .child(
+                        // Grid (2 cols, 1 row of 80px)
+                        grid([Track::Fraction(1.0), Track::Fraction(1.0)])
+                            .width(px(200.0))
+                            .height(px(80.0))
+                            .rows([Track::Px(px(80.0))])
+                            .align(Align::Start)
+                            .child(container().width(px(40.0)).height(px(20.0)))
+                            .child(
+                                container()
+                                    .width(px(40.0))
+                                    .height(px(20.0))
+                                    .align_self(Align::Center),
+                            ),
+                    ),
+            )
+            .into()
+    });
+    let rk2 = rep2.created_surfaces[0];
+    let col_root = r2.surfaces[&rk2].roots.first.expect("col");
+    let two_pass_row = r2.arena.tree_slot(col_root).first_child.expect("row1");
+    let wrap_row = r2.arena.next_sibling(two_pass_row).expect("wrap");
+    let grid_node = r2.arena.next_sibling(wrap_row).expect("grid");
+
+    let tp_y = r2.arena.geom(two_pass_row).bounds.y.0;
+    let tp_c0 = r2.arena.tree_slot(two_pass_row).first_child.expect("tp_c0");
+    assert!((r2.arena.geom(tp_c0).bounds.y.0 - (tp_y + 40.0)).abs() < 0.01);
+
+    let wr_y = r2.arena.geom(wrap_row).bounds.y.0;
+    let wr_c0 = r2.arena.tree_slot(wrap_row).first_child.expect("wr_c0");
+    let wr_c1 = r2.arena.next_sibling(wr_c0).expect("wr_c1");
+    // Run height is 40px; wr_c1 has height 10px with Align::End -> parent y + 30px.
+    assert!((r2.arena.geom(wr_c1).bounds.y.0 - (wr_y + 30.0)).abs() < 0.01);
+
+    let gr_y = r2.arena.geom(grid_node).bounds.y.0;
+    let gr_c0 = r2.arena.tree_slot(grid_node).first_child.expect("gr_c0");
+    let gr_c1 = r2.arena.next_sibling(gr_c0).expect("gr_c1");
+    assert!((r2.arena.geom(gr_c0).bounds.y.0 - gr_y).abs() < 0.01);
+    assert!((r2.arena.geom(gr_c1).bounds.y.0 - (gr_y + 30.0)).abs() < 0.01);
 }

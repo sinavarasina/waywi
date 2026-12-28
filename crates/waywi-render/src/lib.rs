@@ -6,6 +6,8 @@
 pub mod active;
 pub mod asset;
 pub mod backend;
+#[cfg(any(feature = "renderer-software", feature = "renderer-gpu", test))]
+pub(crate) mod border;
 #[cfg(feature = "renderer-gpu")]
 pub mod gpu;
 pub mod software;

@@ -245,17 +245,18 @@ fn layout_flex_single<M: 'static, R: TextMeasurer + ?Sized, A: AssetMetadata + ?
                 } else {
                     let sz = resolve_node_size(arena, ch, inner_avail, None, ctx);
                     let (ow, oh) = apply_margin_outer(sz.width, sz.height, lp.margin);
+                    let item_align = lp.align_self.unwrap_or(params.align);
                     let (raw_x, raw_y) = if is_row {
                         let x = inner_rect.x + cursor_main + lp.margin.left;
                         let y = inner_rect.y
-                            + cross_align_offset(params.align, avail_cross, oh)
+                            + cross_align_offset(item_align, avail_cross, oh)
                             + lp.margin.top;
                         cursor_main = cursor_main + ow + params.gap;
                         (x, y)
                     } else {
                         let y = inner_rect.y + cursor_main + lp.margin.top;
                         let x = inner_rect.x
-                            + cross_align_offset(params.align, avail_cross, ow)
+                            + cross_align_offset(item_align, avail_cross, ow)
                             + lp.margin.left;
                         cursor_main = cursor_main + oh + params.gap;
                         (x, y)
@@ -367,16 +368,15 @@ fn layout_flex_single<M: 'static, R: TextMeasurer + ?Sized, A: AssetMetadata + ?
         let main_override = ctx.scratch.main_overrides[o_base + i].map(|v| (params.axis, v));
         let sz = resolve_node_size(arena, ch, inner_avail, main_override, ctx);
         let (ow, oh) = apply_margin_outer(sz.width, sz.height, lp.margin);
+        let item_align = lp.align_self.unwrap_or(params.align);
         let (raw_x, raw_y) = if is_row {
             let x = inner_rect.x + cursor_main + lp.margin.left;
-            let y =
-                inner_rect.y + cross_align_offset(params.align, avail_cross, oh) + lp.margin.top;
+            let y = inner_rect.y + cross_align_offset(item_align, avail_cross, oh) + lp.margin.top;
             cursor_main = cursor_main + ow + eff_gap;
             (x, y)
         } else {
             let y = inner_rect.y + cursor_main + lp.margin.top;
-            let x =
-                inner_rect.x + cross_align_offset(params.align, avail_cross, ow) + lp.margin.left;
+            let x = inner_rect.x + cross_align_offset(item_align, avail_cross, ow) + lp.margin.left;
             cursor_main = cursor_main + oh + eff_gap;
             (x, y)
         };
@@ -490,11 +490,12 @@ fn layout_flex_wrap<M: 'static, R: TextMeasurer + ?Sized, A: AssetMetadata + ?Si
             let sz = ctx.scratch.measured[m_base + pos];
             let lp = arena.layout_slot(ch).layout_props;
             let (ow, oh) = apply_margin_outer(sz.width, sz.height, lp.margin);
+            let item_align = lp.align_self.unwrap_or(params.align);
             let (raw_x, raw_y) = if is_row {
                 let x = inner_rect.x + cursor_main + lp.margin.left;
                 let y = inner_rect.y
                     + cursor_cross
-                    + cross_align_offset(params.align, run_cross, oh)
+                    + cross_align_offset(item_align, run_cross, oh)
                     + lp.margin.top;
                 cursor_main = cursor_main + ow + eff_gap;
                 (x, y)
@@ -502,7 +503,7 @@ fn layout_flex_wrap<M: 'static, R: TextMeasurer + ?Sized, A: AssetMetadata + ?Si
                 let y = inner_rect.y + cursor_main + lp.margin.top;
                 let x = inner_rect.x
                     + cursor_cross
-                    + cross_align_offset(params.align, run_cross, ow)
+                    + cross_align_offset(item_align, run_cross, ow)
                     + lp.margin.left;
                 cursor_main = cursor_main + oh + eff_gap;
                 (x, y)

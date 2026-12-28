@@ -580,6 +580,8 @@ mod tests {
                 filter: ImageFilter::default(),
                 source_rect: None,
                 asset_revision: 1,
+                tint: None,
+                corner_radius: waywi_ui::style::CornerRadius::ZERO,
             },
         };
 

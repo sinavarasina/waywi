@@ -1,6 +1,7 @@
 //! Retained paint commands, transition states, measurement caches, and draw/hit flattening over
 //! [`NodeArena`].
 
+use std::num::NonZeroUsize;
 use std::time::Instant;
 
 use waywi_core::asset::{ImageAsset, ImageFilter, ImageFit, SourceRect};
@@ -12,8 +13,10 @@ use crate::animation::{ExitLayout, Motion, PresenceTransition, ScalarMotion, Tra
 use crate::canvas::CanvasDrawHandle;
 use crate::input::{EventHandlers, HitTestNode, NodeId};
 use crate::sprite::{SpriteSheet, SpriteSourceState};
-use crate::style::{BorderSides, BoxShadows, BoxStyle, CornerRadius, Fill};
-use crate::text::{Font, TextAlign, TextBoundsMode, TextOverflow, TextSpan};
+use crate::style::{
+    BorderSides, BoxDecorations, BoxShadows, BoxStyle, CornerRadius, Fill, Outline,
+};
+use crate::text::{Font, TextAlign, TextBoundsMode, TextOverflow, TextShadow, TextSpan};
 
 use super::arena::{ChildList, NodeArena, SlotLink};
 
@@ -30,11 +33,12 @@ pub enum PaintPayload {
         align: TextAlign,
         bounds_mode: TextBoundsMode,
         overflow: TextOverflow,
-        max_lines: Option<usize>,
+        max_lines: Option<NonZeroUsize>,
         wrap_to_width: bool,
         underline: bool,
         strikethrough: bool,
         letter_spacing: LogicalPx,
+        shadow: TextShadow,
     },
     Image {
         asset: ImageAsset,
@@ -42,6 +46,8 @@ pub enum PaintPayload {
         fit: ImageFit,
         filter: ImageFilter,
         source_rect: Option<SourceRect>,
+        tint: Option<Color>,
+        corner_radius: CornerRadius,
     },
     Canvas {
         cache_key: Option<u64>,
@@ -229,6 +235,7 @@ pub struct RetainedTransitions {
     pub(crate) corner_radius: Option<Motion<CornerRadius>>,
     pub(crate) border: Option<Motion<BorderSides>>,
     pub(crate) shadow: Option<Motion<BoxShadows>>,
+    pub(crate) outline: Option<Motion<Outline>>,
     pub(crate) layout_offset: Option<RetainedLayoutTransition>,
     pub(crate) size: Option<RetainedSizeTransition>,
     pub(crate) exit_spec: Option<(PresenceTransition, ExitLayout)>,
@@ -248,6 +255,7 @@ impl RetainedTransitions {
             || self.corner_radius.as_ref().is_some_and(Motion::is_active)
             || self.border.as_ref().is_some_and(Motion::is_active)
             || self.shadow.as_ref().is_some_and(Motion::is_active)
+            || self.outline.as_ref().is_some_and(Motion::is_active)
             || self
                 .layout_offset
                 .as_ref()
@@ -278,7 +286,14 @@ impl RetainedTransitions {
 
 #[derive(Debug, Clone)]
 pub enum RetainedVisual {
-    Box(BoxStyle),
+    Box {
+        fill: Fill,
+        corner_radius: CornerRadius,
+        border: BorderSides,
+        shadows: BoxShadows,
+        decorations: Option<Box<BoxDecorations>>,
+        clip: bool,
+    },
     Text {
         content: SharedStr,
         spans: Option<Box<[TextSpan]>>,
@@ -289,11 +304,12 @@ pub enum RetainedVisual {
         align: TextAlign,
         bounds_mode: TextBoundsMode,
         overflow: TextOverflow,
-        max_lines: Option<usize>,
+        max_lines: Option<NonZeroUsize>,
         wrap_to_width: bool,
         underline: bool,
         strikethrough: bool,
         letter_spacing: LogicalPx,
+        shadow: TextShadow,
     },
     Image {
         asset: ImageAsset,
@@ -301,6 +317,8 @@ pub enum RetainedVisual {
         fit: ImageFit,
         filter: ImageFilter,
         source_rect: Option<SourceRect>,
+        tint: Option<Color>,
+        corner_radius: CornerRadius,
     },
     Sprite {
         sheet: SpriteSheet,
@@ -317,14 +335,67 @@ pub enum RetainedVisual {
 
 const _: () = {
     assert!(std::mem::size_of::<RetainedVisual>() <= 128);
+    assert!(std::mem::size_of::<Option<RetainedVisual>>() <= 128);
 };
 
 impl RetainedVisual {
+    /// Constructs a retained box visual from a [`BoxStyle`].
+    #[inline]
+    #[must_use]
+    pub fn from_box_style(style: BoxStyle) -> Self {
+        Self::Box {
+            fill: style.fill,
+            corner_radius: style.corner_radius,
+            border: style.border,
+            shadows: style.shadows,
+            decorations: style.decorations,
+            clip: style.clip,
+        }
+    }
+
+    /// Reconstructs an owned [`BoxStyle`] when `self` is [`Self::Box`].
+    #[inline]
+    #[must_use]
+    pub fn to_box_style(&self) -> Option<BoxStyle> {
+        match self {
+            Self::Box {
+                fill,
+                corner_radius,
+                border,
+                shadows,
+                decorations,
+                clip,
+            } => Some(BoxStyle {
+                fill: fill.clone(),
+                corner_radius: *corner_radius,
+                border: border.clone(),
+                shadows: shadows.clone(),
+                decorations: decorations.clone(),
+                clip: *clip,
+            }),
+            _ => None,
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn has_paint(&self) -> bool {
         match self {
-            Self::Box(style) => style.has_paint(),
+            Self::Box {
+                fill,
+                border,
+                shadows,
+                decorations,
+                ..
+            } => {
+                fill.is_visible()
+                    || border.is_visible()
+                    || shadows.is_visible()
+                    || decorations
+                        .as_deref()
+                        .and_then(|d| d.outline)
+                        .is_some_and(|o| o.is_visible())
+            }
             _ => true,
         }
     }
@@ -332,14 +403,25 @@ impl RetainedVisual {
     #[inline]
     #[must_use]
     pub fn is_clip(&self) -> bool {
-        matches!(self, Self::Box(style) if style.clip)
+        matches!(self, Self::Box { clip: true, .. })
     }
 
     #[inline]
     #[must_use]
     pub fn dirty_bounds(&self, world_bounds: Bounds) -> Bounds {
         match self {
-            Self::Box(style) => style.dirty_bounds(world_bounds),
+            Self::Box {
+                shadows,
+                decorations,
+                ..
+            } => {
+                let mut expanded = shadows.expand_bounds(world_bounds);
+                if let Some(outline) = decorations.as_deref().and_then(|d| d.outline) {
+                    expanded = expanded.union(outline.expand_bounds(world_bounds));
+                }
+                expanded
+            }
+            Self::Text { shadow, .. } => shadow.expand_bounds(world_bounds),
             _ => world_bounds,
         }
     }
@@ -347,7 +429,24 @@ impl RetainedVisual {
     #[must_use]
     pub fn visual_changed(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Box(b1), Self::Box(b2)) => b1 != b2,
+            (
+                Self::Box {
+                    fill: f1,
+                    corner_radius: cr1,
+                    border: b1,
+                    shadows: s1,
+                    decorations: d1,
+                    clip: c1,
+                },
+                Self::Box {
+                    fill: f2,
+                    corner_radius: cr2,
+                    border: b2,
+                    shadows: s2,
+                    decorations: d2,
+                    clip: c2,
+                },
+            ) => f1 != f2 || cr1 != cr2 || b1 != b2 || s1 != s2 || d1 != d2 || c1 != c2,
             (
                 Self::Text {
                     content: t1,
@@ -364,6 +463,7 @@ impl RetainedVisual {
                     underline: u1,
                     strikethrough: st1,
                     letter_spacing: ls1,
+                    shadow: sh1,
                 },
                 Self::Text {
                     content: t2,
@@ -380,6 +480,7 @@ impl RetainedVisual {
                     underline: u2,
                     strikethrough: st2,
                     letter_spacing: ls2,
+                    shadow: sh2,
                 },
             ) => {
                 t1 != t2
@@ -396,6 +497,10 @@ impl RetainedVisual {
                     || u1 != u2
                     || st1 != st2
                     || (ls1.0 - ls2.0).abs() > f32::EPSILON
+                    || (sh1.offset_x.0 - sh2.offset_x.0).abs() > f32::EPSILON
+                    || (sh1.offset_y.0 - sh2.offset_y.0).abs() > f32::EPSILON
+                    || (sh1.blur_radius.0 - sh2.blur_radius.0).abs() > f32::EPSILON
+                    || sh1.color != sh2.color
             }
             (
                 Self::Image {
@@ -404,6 +509,8 @@ impl RetainedVisual {
                     fit: f1,
                     filter: fl1,
                     source_rect: sr1,
+                    tint: tn1,
+                    corner_radius: cr1,
                 },
                 Self::Image {
                     asset: a2,
@@ -411,8 +518,18 @@ impl RetainedVisual {
                     fit: f2,
                     filter: fl2,
                     source_rect: sr2,
+                    tint: tn2,
+                    corner_radius: cr2,
                 },
-            ) => a1 != a2 || r1 != r2 || f1 != f2 || fl1 != fl2 || sr1 != sr2,
+            ) => {
+                a1 != a2
+                    || r1 != r2
+                    || f1 != f2
+                    || fl1 != fl2
+                    || sr1 != sr2
+                    || tn1 != tn2
+                    || cr1 != cr2
+            }
             (
                 Self::Sprite {
                     sheet: s1,
@@ -513,8 +630,15 @@ fn collect_node_recursive<M: Clone + 'static>(
     }
 
     let visual = arena.visual(link);
-    if let RetainedVisual::Box(style) = visual {
-        if style.has_paint() {
+    if let RetainedVisual::Box {
+        corner_radius,
+        clip,
+        ..
+    } = visual
+    {
+        if let Some(style) = visual.to_box_style()
+            && style.has_paint()
+        {
             commands.push(DrawCommand {
                 node_id,
                 local_rect: geom.bounds,
@@ -524,10 +648,10 @@ fn collect_node_recursive<M: Clone + 'static>(
                 z_index: slot.z_index,
                 paint_order,
                 opacity: effective_opacity,
-                payload: PaintPayload::Box(style.clone()),
+                payload: PaintPayload::Box(style),
             });
         }
-        if style.clip {
+        if *clip {
             let mut clip_children = Vec::new();
             let mut ch = slot.first_child;
             while let Some(child) = ch {
@@ -554,7 +678,7 @@ fn collect_node_recursive<M: Clone + 'static>(
                 paint_order,
                 opacity: effective_opacity,
                 payload: PaintPayload::ClipPush {
-                    corner_radius: style.corner_radius,
+                    corner_radius: *corner_radius,
                 },
             });
             for mut child_cmd in clip_children {
@@ -594,7 +718,7 @@ fn collect_node_recursive<M: Clone + 'static>(
     }
 
     let payload = match visual {
-        RetainedVisual::Box(_) => unreachable!(),
+        RetainedVisual::Box { .. } => unreachable!(),
         RetainedVisual::Text {
             content,
             spans,
@@ -610,6 +734,7 @@ fn collect_node_recursive<M: Clone + 'static>(
             underline,
             strikethrough,
             letter_spacing,
+            shadow,
         } => PaintPayload::Text {
             content: content.clone(),
             spans: spans.clone(),
@@ -625,6 +750,7 @@ fn collect_node_recursive<M: Clone + 'static>(
             underline: *underline,
             strikethrough: *strikethrough,
             letter_spacing: *letter_spacing,
+            shadow: *shadow,
         },
         RetainedVisual::Image {
             asset,
@@ -632,12 +758,16 @@ fn collect_node_recursive<M: Clone + 'static>(
             fit,
             filter,
             source_rect,
+            tint,
+            corner_radius,
         } => PaintPayload::Image {
             asset: *asset,
             asset_revision: *asset_revision,
             fit: *fit,
             filter: *filter,
             source_rect: *source_rect,
+            tint: *tint,
+            corner_radius: *corner_radius,
         },
         RetainedVisual::Sprite {
             sheet,
@@ -651,6 +781,8 @@ fn collect_node_recursive<M: Clone + 'static>(
             fit: ImageFit::Fill,
             filter: *filter,
             source_rect: Some(SourceRect::from(sheet.frame_source_rect(*resolved_frame))),
+            tint: None,
+            corner_radius: CornerRadius::ZERO,
         },
         RetainedVisual::Canvas { cache_key, draw } => PaintPayload::Canvas {
             cache_key: *cache_key,
@@ -662,7 +794,7 @@ fn collect_node_recursive<M: Clone + 'static>(
         node_id,
         local_rect: geom.bounds,
         affine: geom.affine,
-        world_bounds: geom.world_bounds,
+        world_bounds: visual.dirty_bounds(geom.world_bounds),
         clip_rect: geom.clip_rect,
         z_index: slot.z_index,
         paint_order,

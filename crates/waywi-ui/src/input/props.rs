@@ -3,7 +3,7 @@
 
 use waywi_core::arena::FrameSharedFn;
 use waywi_core::geometry::{
-    Bounds, Edges, ElementAnchor, Length, LogicalPx, LogicalSize, Position, Size, Transform,
+    Align, Bounds, Edges, ElementAnchor, Length, LogicalPx, LogicalSize, Position, Size, Transform,
 };
 use waywi_core::shared_str::SharedStr;
 use waywi_core::sound::SoundPlay;
@@ -31,6 +31,7 @@ pub struct LayoutProps {
     pub flex: f32,
     pub aspect_ratio: Option<f32>,
     pub anchor: ElementAnchor,
+    pub align_self: Option<Align>,
     pub col_span: u16,
     pub row_span: u16,
 }
@@ -48,6 +49,7 @@ impl Default for LayoutProps {
             flex: 0.0,
             aspect_ratio: None,
             anchor: ElementAnchor::TopLeft,
+            align_self: None,
             col_span: 1,
             row_span: 1,
         }
@@ -85,6 +87,7 @@ pub struct ElementTransitions {
     pub corner_radius: Option<TransitionSpec>,
     pub border: Option<TransitionSpec>,
     pub shadow: Option<TransitionSpec>,
+    pub outline: Option<TransitionSpec>,
     pub layout: Option<TransitionSpec>,
     pub size: Option<TransitionSpec>,
     pub enter: Option<PresenceTransition>,
@@ -101,6 +104,7 @@ impl ElementTransitions {
             || self.corner_radius.is_some()
             || self.border.is_some()
             || self.shadow.is_some()
+            || self.outline.is_some()
             || self.layout.is_some()
             || self.size.is_some()
             || self.enter.is_some()
@@ -308,6 +312,13 @@ pub trait ElementProps<M: 'static>: SealedElement<M> + Sized {
         } else {
             0.0
         };
+        self
+    }
+
+    /// Overrides the parent container's cross-axis (flex/wrap) or vertical cell (grid) alignment
+    /// for this element alone.
+    fn align_self(mut self, align: Align) -> Self {
+        self.common_props_mut().layout.align_self = Some(align);
         self
     }
 

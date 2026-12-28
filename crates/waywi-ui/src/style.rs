@@ -1,14 +1,16 @@
 //! Neutral box paint styling primitives (`Fill`, `Border`, `CornerRadius`, `BoxShadow`,
-//! `BoxStyle`, and `StrokeStyle`).
+//! `BoxStyle`, `StrokeStyle`, and `BlendMode`).
 
+pub mod blend;
 pub mod border;
 pub mod box_style;
 pub mod fill;
 pub mod shadow;
 pub mod stroke;
 
-pub use self::border::{Border, BorderSides, CornerRadius};
-pub use self::box_style::BoxStyle;
+pub use self::blend::BlendMode;
+pub use self::border::{Border, BorderSides, CornerRadius, Outline};
+pub use self::box_style::{BoxDecorations, BoxStyle};
 pub use self::fill::{Fill, GradientStop, LinearGradient, RadialGradient};
 pub use self::shadow::{BoxShadow, BoxShadows};
 pub use self::stroke::{Dash, LineCap, LineJoin, StrokeStyle};

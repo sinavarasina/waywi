@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use waywi_core::geometry::{Bounds, LogicalPx, LogicalSize, Point, ScaleFactor};
 use waywi_core::shared_str::SharedStr;
 use waywi_ui::input::text_input::snap_char_boundary;
-use waywi_ui::text::{Font, FontStyle, TextAlign, TextBoundsMode, TextOverflow};
+use waywi_ui::text::{Font, FontStyle, TextAlign, TextBoundsMode, TextOverflow, TextShadow};
 use waywi_ui::traits::TextMeasureStyle;
 
 use super::engine::{CachedTextBuffer, TextDrawParams, TextEngine, TextShapeKey};
@@ -26,6 +26,7 @@ impl TextEngine {
             style,
             wrap_to_width: style.max_width.is_some(),
             scale,
+            shadow: TextShadow::NONE,
         };
         let key = Self::make_key(params);
         self.ensure_shaped(key, params, frame_seq).logical_size
@@ -65,6 +66,7 @@ impl TextEngine {
             style,
             wrap_to_width: style.max_width.is_some(),
             scale,
+            shadow: TextShadow::NONE,
         };
         let key = Self::make_key(params);
         let shaped = self.ensure_shaped(key, params, frame_seq);
@@ -150,6 +152,7 @@ impl TextEngine {
             style,
             wrap_to_width: style.max_width.is_some(),
             scale,
+            shadow: TextShadow::NONE,
         };
         let key = Self::make_key(params);
         let shaped = self.ensure_shaped(key, params, frame_seq);
@@ -230,6 +233,7 @@ impl TextEngine {
             style,
             wrap_to_width: style.max_width.is_some(),
             scale,
+            shadow: TextShadow::NONE,
         };
         let key = Self::make_key(params);
         let shaped = self.ensure_shaped(key, params, frame_seq);
@@ -628,13 +632,20 @@ fn font_to_cosmic_attrs(font: &Font) -> cosmic_text::Attrs<'_> {
         (None, true) => cosmic_text::Family::Monospace,
         (None, false) => cosmic_text::Family::SansSerif,
     };
-    cosmic_text::Attrs::new()
+    let mut attrs = cosmic_text::Attrs::new()
         .family(family)
         .weight(cosmic_text::Weight(font.weight.to_numeric()))
         .style(match font.style {
             FontStyle::Normal => cosmic_text::Style::Normal,
             FontStyle::Italic => cosmic_text::Style::Italic,
-        })
+        });
+    if font.tabular_nums {
+        let mut features = cosmic_text::FontFeatures::new();
+        features.enable(cosmic_text::FeatureTag::new(b"tnum"));
+        features.disable(cosmic_text::FeatureTag::new(b"pnum"));
+        attrs = attrs.font_features(features);
+    }
+    attrs
 }
 
 fn compute_line_byte_starts(text: &str) -> Vec<usize> {

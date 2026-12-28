@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use waywi_core::geometry::{BufferRect, LogicalSize, ScaleFactor};
 use waywi_core::shared_str::SharedStr;
-use waywi_ui::text::{Font, TextAlign, TextBoundsMode, TextOverflow, TextSpan};
+use waywi_ui::text::{Font, TextAlign, TextBoundsMode, TextOverflow, TextShadow, TextSpan};
 use waywi_ui::traits::TextMeasureStyle;
 
 /// Shaping and layout parameters for a single text measurement or draw call.
@@ -16,6 +16,7 @@ pub struct TextDrawParams<'a> {
     pub style: TextMeasureStyle<'a>,
     pub wrap_to_width: bool,
     pub scale: ScaleFactor,
+    pub shadow: TextShadow,
 }
 
 impl fmt::Debug for TextDrawParams<'_> {
@@ -63,6 +64,8 @@ pub struct TextEngine {
     pub(super) max_mapped_font_files: usize,
     pub(super) font_system_bloated: bool,
     pub(super) bloated_at_frame: u64,
+    pub(super) shadow_alpha_a: Vec<u8>,
+    pub(super) shadow_alpha_b: Vec<u8>,
 }
 
 impl fmt::Debug for TextEngine {
@@ -142,6 +145,8 @@ impl TextEngine {
             max_mapped_font_files,
             font_system_bloated: false,
             bloated_at_frame: 0,
+            shadow_alpha_a: Vec::new(),
+            shadow_alpha_b: Vec::new(),
         }
     }
 
@@ -164,6 +169,8 @@ impl TextEngine {
     pub fn trim(&mut self) {
         self.buffer_cache.clear();
         self.buffer_cache.shrink_to_fit();
+        self.shadow_alpha_a = Vec::new();
+        self.shadow_alpha_b = Vec::new();
         self.swash_cache = cosmic_text::SwashCache::new();
         if self.font_system_bloated || self.has_mapped_fonts() {
             self.rebuild_font_system();
@@ -231,6 +238,7 @@ mod tests {
                     },
                     wrap_to_width: false,
                     scale,
+                    shadow: TextShadow::NONE,
                 };
                 let key = TextEngine::make_key(params);
                 let shaped = engine.ensure_shaped(key, params, 2);
@@ -346,6 +354,7 @@ mod tests {
                 style: optical_style,
                 wrap_to_width: false,
                 scale: ScaleFactor::ONE,
+                shadow: TextShadow::NONE,
             },
             Color::WHITE,
             1.0,
@@ -471,6 +480,7 @@ mod tests {
             style,
             wrap_to_width: false,
             scale: ScaleFactor::ONE,
+            shadow: TextShadow::NONE,
         };
         engine.draw_text_premultiplied_rgba(&mut target, (0.0, 0.0), params, Color::WHITE, 1.0, 1);
 
@@ -564,6 +574,7 @@ mod tests {
                 style: rich_style,
                 wrap_to_width: false,
                 scale: ScaleFactor::ONE,
+                shadow: TextShadow::NONE,
             },
             Color::WHITE,
             1.0,
@@ -607,5 +618,39 @@ mod tests {
                 .load_font_source(Arc::new(&b"not-a-font"[..]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn tabular_nums_distinguishes_font_and_shapes_cleanly() {
+        let mut engine = TextEngine::new();
+        let prop_font = Font::sans();
+        let tab_font = Font::sans().tabular_nums(true);
+        assert_ne!(prop_font, tab_font);
+        assert!(tab_font.tabular_nums);
+        assert!(!prop_font.tabular_nums);
+
+        let digits = SharedStr::from("12:34:56");
+        fn make_style(font: &Font) -> TextMeasureStyle<'_> {
+            TextMeasureStyle {
+                font_size: LogicalPx(16.0),
+                line_height_multiplier: 1.25,
+                max_width: None,
+                font,
+                align: TextAlign::Left,
+                bounds_mode: TextBoundsMode::Typographic,
+                overflow: TextOverflow::Clip,
+                max_lines: None,
+                spans: None,
+                underline: false,
+                strikethrough: false,
+                letter_spacing: LogicalPx::ZERO,
+            }
+        }
+        let prop_size = engine.measure_text(&digits, make_style(&prop_font), ScaleFactor::ONE, 1);
+        let tab_size = engine.measure_text(&digits, make_style(&tab_font), ScaleFactor::ONE, 2);
+        assert!(prop_size.width.0 > 0.0 && prop_size.height.0 > 0.0);
+        assert!(tab_size.width.0 > 0.0 && tab_size.height.0 > 0.0);
+        // Distinct cache entries must be stored for proportional vs tabular shaping keys.
+        assert!(engine.buffer_cache.len() >= 2);
     }
 }

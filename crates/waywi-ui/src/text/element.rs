@@ -5,7 +5,7 @@ use waywi_core::shared_str::SharedStr;
 
 use crate::input::{CommonProps, ElementProps, SealedElement};
 
-use super::font::{Font, TextAlign, TextBoundsMode, TextOverflow, TextSpan};
+use super::font::{Font, TextAlign, TextBoundsMode, TextOverflow, TextShadow, TextSpan};
 
 /// Styled text primitive supporting plain strings, rich inline [`TextSpan`]s, line clamping,
 /// and ellipsis overflow.
@@ -26,6 +26,7 @@ pub struct Text<M = ()> {
     pub(crate) underline: bool,
     pub(crate) strikethrough: bool,
     pub(crate) letter_spacing: LogicalPx,
+    pub(crate) shadow: TextShadow,
 }
 
 impl<M> std::fmt::Debug for Text<M> {
@@ -56,6 +57,7 @@ impl<M: 'static> Text<M> {
             underline: false,
             strikethrough: false,
             letter_spacing: LogicalPx::ZERO,
+            shadow: TextShadow::NONE,
         }
     }
 
@@ -153,6 +155,12 @@ impl<M: 'static> Text<M> {
         self
     }
 
+    /// Sets a drop shadow rendered behind the text glyphs.
+    pub fn shadow(mut self, shadow: TextShadow) -> Self {
+        self.shadow = shadow;
+        self
+    }
+
     pub fn map<N: 'static, F>(self, f: F) -> Text<N>
     where
         F: Fn(M) -> N + 'static,
@@ -177,6 +185,7 @@ impl<M: 'static> Text<M> {
             underline: self.underline,
             strikethrough: self.strikethrough,
             letter_spacing: self.letter_spacing,
+            shadow: self.shadow,
         }
     }
 }

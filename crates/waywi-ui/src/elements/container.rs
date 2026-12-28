@@ -7,7 +7,7 @@ use waywi_core::geometry::{Align, Axis, Edges, Justify, Layout, LogicalPx, Track
 
 use crate::animation::TransitionSpec;
 use crate::input::{CommonProps, ElementProps, SealedElement};
-use crate::style::{Border, BorderSides, BoxShadow, BoxStyle, CornerRadius, Fill};
+use crate::style::{Border, BorderSides, BoxShadow, BoxStyle, CornerRadius, Dash, Fill, Outline};
 
 use super::element::Element;
 use super::into_element::IntoElement;
@@ -213,7 +213,19 @@ impl<M: 'static> Container<M> {
         self
     }
 
-    /// Appends a drop shadow beneath this container (supports multiple layered shadows).
+    /// Applies a repeating [`Dash`] pattern to this container's border.
+    pub fn border_dash(mut self, dash: Dash) -> Self {
+        self.style.set_border_dash(Some(dash));
+        self
+    }
+
+    /// Sets a non-layout [`Outline`] ring around this container's border box.
+    pub fn outline(mut self, outline: Outline) -> Self {
+        self.style.set_outline(Some(outline));
+        self
+    }
+
+    /// Appends an outer or inset shadow on this container (supports multiple layered shadows).
     pub fn shadow(mut self, shadow: BoxShadow) -> Self {
         self.style.shadows.push(shadow);
         self
@@ -252,6 +264,12 @@ impl<M: 'static> Container<M> {
     /// Opt-in retained drop-shadow transition.
     pub fn transition_shadow(mut self, spec: TransitionSpec) -> Self {
         self.common.cold_mut().transitions.shadow = Some(spec);
+        self
+    }
+
+    /// Opt-in retained non-layout outline transition.
+    pub fn transition_outline(mut self, spec: TransitionSpec) -> Self {
+        self.common.cold_mut().transitions.outline = Some(spec);
         self
     }
 

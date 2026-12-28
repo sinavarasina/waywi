@@ -6,6 +6,9 @@ use super::engine::{TextDrawParams, TextEngine, TextRasterTarget};
 use super::fonts::exceeds_mapped_font_limit_db;
 use super::shaping::shape_text_buffer;
 
+const MAX_TEXT_SHADOW_BLUR_PX: f32 = 32.0;
+const MAX_SHADOW_SCRATCH_RETAIN_BYTES: usize = 256 * 1024;
+
 impl TextEngine {
     /// Rasterizes text directly onto an RGBA8888 premultiplied pixel slice clipped to `target.clip`.
     pub fn draw_text_premultiplied_rgba(
@@ -21,7 +24,10 @@ impl TextEngine {
             .style
             .spans
             .is_some_and(|spans| spans.iter().any(|sp| sp.color.is_some_and(|c| c.a > 0)));
-        if params.content.is_empty() || (color.a == 0 && !has_opaque_span) || opacity <= 0.0 {
+        if params.content.is_empty()
+            || (color.a == 0 && !has_opaque_span && !params.shadow.is_visible())
+            || opacity <= 0.0
+        {
             return;
         }
         if self.font_system_bloated && frame_seq > self.bloated_at_frame {
@@ -43,6 +49,8 @@ impl TextEngine {
             max_mapped_font_files,
             font_system_bloated,
             bloated_at_frame,
+            shadow_alpha_a,
+            shadow_alpha_b,
             ..
         } = self;
 
@@ -70,6 +78,69 @@ impl TextEngine {
         let ox = (origin.0 * scale_f).round() as i32 + cached.draw_offset_px.0;
         let oy = (origin.1 * scale_f).round() as i32 + cached.draw_offset_px.1;
 
+        if params.shadow.is_visible() {
+            let shadow = params.shadow;
+            let dx_px = (shadow.offset_x.0 * scale_f).round() as i32;
+            let dy_px = (shadow.offset_y.0 * scale_f).round() as i32;
+            let blur_px = (shadow.blur_radius.0.max(0.0) * scale_f).min(MAX_TEXT_SHADOW_BLUR_PX);
+            let shadow_color = cosmic_text::Color::rgba(
+                shadow.color.r,
+                shadow.color.g,
+                shadow.color.b,
+                shadow.color.a,
+            );
+            let sh_ox = ox.saturating_add(dx_px);
+            let sh_oy = oy.saturating_add(dy_px);
+
+            if blur_px <= 0.5 {
+                for run in cached.buffer.layout_runs() {
+                    for glyph in run.glyphs {
+                        let physical_glyph = glyph.physical((0.0, run.line_y), 1.0);
+                        if let Some(image) =
+                            swash_cache.get_image(font_system, physical_glyph.cache_key)
+                        {
+                            let gx = sh_ox + physical_glyph.x + image.placement.left;
+                            let gy = sh_oy + physical_glyph.y - image.placement.top;
+                            blit_swash_alpha_tint(
+                                target,
+                                (gx, gy),
+                                image,
+                                shadow_color,
+                                clamped_opacity,
+                            );
+                        }
+                    }
+                    if !run.decorations.is_empty() {
+                        let mut deco = DecorationRectBlitter {
+                            target,
+                            ox: sh_ox,
+                            oy: sh_oy,
+                            opacity: clamped_opacity,
+                            color_override: Some(shadow_color),
+                        };
+                        cosmic_text::render_decoration(&mut deco, &run, shadow_color);
+                    }
+                }
+            } else {
+                draw_blurred_text_shadow(
+                    target,
+                    &cached.buffer,
+                    font_system,
+                    swash_cache,
+                    (sh_ox, sh_oy),
+                    blur_px,
+                    shadow_color,
+                    clamped_opacity,
+                    shadow_alpha_a,
+                    shadow_alpha_b,
+                );
+            }
+        }
+
+        if color.a == 0 && !has_opaque_span {
+            return;
+        }
+
         for run in cached.buffer.layout_runs() {
             for glyph in run.glyphs {
                 let physical_glyph = glyph.physical((0.0, run.line_y), 1.0);
@@ -86,6 +157,7 @@ impl TextEngine {
                     ox,
                     oy,
                     opacity: clamped_opacity,
+                    color_override: None,
                 };
                 cosmic_text::render_decoration(&mut deco, &run, text_color);
             }
@@ -104,6 +176,7 @@ struct DecorationRectBlitter<'a, 'b> {
     ox: i32,
     oy: i32,
     opacity: f32,
+    color_override: Option<cosmic_text::Color>,
 }
 
 impl cosmic_text::Renderer for DecorationRectBlitter<'_, '_> {
@@ -115,12 +188,377 @@ impl cosmic_text::Renderer for DecorationRectBlitter<'_, '_> {
             self.target,
             (self.ox + x, self.oy + y),
             (w, h),
-            color,
+            self.color_override.unwrap_or(color),
             self.opacity,
         );
     }
 
     fn glyph(&mut self, _physical_glyph: cosmic_text::PhysicalGlyph, _color: cosmic_text::Color) {}
+}
+
+struct AlphaDecorationBlitter<'a> {
+    buf: &'a mut [u8],
+    width: usize,
+    height: usize,
+    base_x: i32,
+    base_y: i32,
+    ox: i32,
+    oy: i32,
+}
+
+impl cosmic_text::Renderer for AlphaDecorationBlitter<'_> {
+    fn rectangle(&mut self, x: i32, y: i32, w: u32, h: u32, _color: cosmic_text::Color) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let gx = self.ox + x - self.base_x;
+        let gy = self.oy + y - self.base_y;
+        let x0 = gx.max(0) as usize;
+        let y0 = gy.max(0) as usize;
+        let x1 = (gx + w as i32).min(self.width as i32).max(0) as usize;
+        let y1 = (gy + h as i32).min(self.height as i32).max(0) as usize;
+        for yy in y0..y1 {
+            let row = yy * self.width;
+            for xx in x0..x1 {
+                self.buf[row + xx] = 255;
+            }
+        }
+    }
+
+    fn glyph(&mut self, _physical_glyph: cosmic_text::PhysicalGlyph, _color: cosmic_text::Color) {}
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper borrowing disjoint TextEngine fields directly"
+)]
+fn draw_blurred_text_shadow(
+    target: &mut TextRasterTarget<'_>,
+    buffer: &cosmic_text::Buffer,
+    font_system: &mut cosmic_text::FontSystem,
+    swash_cache: &mut cosmic_text::SwashCache,
+    origin: (i32, i32),
+    blur_px: f32,
+    color: cosmic_text::Color,
+    opacity: f32,
+    scratch_a: &mut Vec<u8>,
+    scratch_b: &mut Vec<u8>,
+) {
+    let base_a = if opacity < 1.0 {
+        (f32::from(color.a()) * opacity).round() as u32
+    } else {
+        u32::from(color.a())
+    };
+    if base_a == 0 {
+        return;
+    }
+
+    let radius = (blur_px.ceil() as i32).clamp(1, MAX_TEXT_SHADOW_BLUR_PX as i32);
+    let (sh_ox, sh_oy) = origin;
+
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            let physical = glyph.physical((0.0, run.line_y), 1.0);
+            if let Some(img) = swash_cache.get_image(font_system, physical.cache_key)
+                && img.placement.width > 0
+                && img.placement.height > 0
+            {
+                let gx = sh_ox + physical.x + img.placement.left;
+                let gy = sh_oy + physical.y - img.placement.top;
+                min_x = min_x.min(gx);
+                min_y = min_y.min(gy);
+                max_x = max_x.max(gx + img.placement.width as i32);
+                max_y = max_y.max(gy + img.placement.height as i32);
+            }
+        }
+    }
+    if min_x >= max_x || min_y >= max_y {
+        return;
+    }
+
+    let clip = target.clip;
+    let clip_x0 = clip.x.max(0);
+    let clip_y0 = clip.y.max(0);
+    let clip_x1 = (clip.x + clip.width).min(target.width as i32);
+    let clip_y1 = (clip.y + clip.height).min(target.height as i32);
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+        return;
+    }
+
+    let pad = radius;
+    let bx0 = (min_x - pad).max(clip_x0 - pad);
+    let by0 = (min_y - pad).max(clip_y0 - pad);
+    let bx1 = (max_x + pad).min(clip_x1 + pad);
+    let by1 = (max_y + pad).min(clip_y1 + pad);
+    if bx1 <= bx0 || by1 <= by0 {
+        return;
+    }
+
+    let bw = (bx1 - bx0) as usize;
+    let bh = (by1 - by0) as usize;
+    let Some(len) = bw.checked_mul(bh) else {
+        return;
+    };
+    if len == 0 {
+        return;
+    }
+
+    scratch_a.clear();
+    scratch_a.resize(len, 0);
+    scratch_b.clear();
+    scratch_b.resize(len, 0);
+
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            let physical = glyph.physical((0.0, run.line_y), 1.0);
+            if let Some(img) = swash_cache.get_image(font_system, physical.cache_key) {
+                let gx = sh_ox + physical.x + img.placement.left - bx0;
+                let gy = sh_oy + physical.y - img.placement.top - by0;
+                stamp_swash_alpha(scratch_a, bw, bh, gx, gy, img);
+            }
+        }
+        if !run.decorations.is_empty() {
+            let mut deco = AlphaDecorationBlitter {
+                buf: scratch_a,
+                width: bw,
+                height: bh,
+                base_x: bx0,
+                base_y: by0,
+                ox: sh_ox,
+                oy: sh_oy,
+            };
+            cosmic_text::render_decoration(&mut deco, &run, color);
+        }
+    }
+
+    // 3-pass separable box blur closely approximates a Gaussian kernel in O(W * H).
+    let box_r = ((blur_px * 0.5).round() as usize).clamp(1, MAX_TEXT_SHADOW_BLUR_PX as usize);
+    for _ in 0..3 {
+        box_blur_horizontal(scratch_a, scratch_b, bw, bh, box_r);
+        box_blur_vertical(scratch_b, scratch_a, bw, bh, box_r);
+    }
+
+    let gr = u32::from(color.r());
+    let gg = u32::from(color.g());
+    let gb = u32::from(color.b());
+    let dst_stride = target.width as usize * 4;
+    let draw_x0 = bx0.max(clip_x0);
+    let draw_y0 = by0.max(clip_y0);
+    let draw_x1 = bx1.min(clip_x1);
+    let draw_y1 = by1.min(clip_y1);
+
+    for yy in draw_y0..draw_y1 {
+        let src_row = (yy - by0) as usize * bw + (draw_x0 - bx0) as usize;
+        let span = (draw_x1 - draw_x0) as usize;
+        let dst_off = yy as usize * dst_stride + draw_x0 as usize * 4;
+        let dst_row = target.dst[dst_off..dst_off + span * 4]
+            .as_chunks_mut::<4>()
+            .0;
+        for (&cov, d) in scratch_a[src_row..src_row + span].iter().zip(dst_row) {
+            if cov == 0 {
+                continue;
+            }
+            let sa = div255(u32::from(cov) * base_a);
+            if sa == 0 {
+                continue;
+            }
+            let inv = 255 - sa;
+            d[0] = (div255(gr * sa) + div255(u32::from(d[0]) * inv)).min(255) as u8;
+            d[1] = (div255(gg * sa) + div255(u32::from(d[1]) * inv)).min(255) as u8;
+            d[2] = (div255(gb * sa) + div255(u32::from(d[2]) * inv)).min(255) as u8;
+            d[3] = (sa + div255(u32::from(d[3]) * inv)).min(255) as u8;
+        }
+    }
+
+    if scratch_a.capacity() > MAX_SHADOW_SCRATCH_RETAIN_BYTES
+        && len <= MAX_SHADOW_SCRATCH_RETAIN_BYTES
+    {
+        scratch_a.clear();
+        scratch_a.shrink_to(MAX_SHADOW_SCRATCH_RETAIN_BYTES);
+        scratch_b.clear();
+        scratch_b.shrink_to(MAX_SHADOW_SCRATCH_RETAIN_BYTES);
+    }
+}
+
+fn stamp_swash_alpha(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    gx: i32,
+    gy: i32,
+    img: &cosmic_text::SwashImage,
+) {
+    let img_w = img.placement.width as usize;
+    let img_h = img.placement.height as usize;
+    if img_w == 0 || img_h == 0 {
+        return;
+    }
+    let x0 = gx.max(0);
+    let y0 = gy.max(0);
+    let x1 = (gx + img_w as i32).min(dst_w as i32);
+    let y1 = (gy + img_h as i32).min(dst_h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let src_x0 = (x0 - gx) as usize;
+    let span = (x1 - x0) as usize;
+    match img.content {
+        cosmic_text::SwashContent::Mask => {
+            for yy in y0..y1 {
+                let s_off = (yy - gy) as usize * img_w + src_x0;
+                let d_off = yy as usize * dst_w + x0 as usize;
+                for (&cov, d) in img.data[s_off..s_off + span]
+                    .iter()
+                    .zip(&mut dst[d_off..d_off + span])
+                {
+                    *d = (*d).max(cov);
+                }
+            }
+        }
+        cosmic_text::SwashContent::Color => {
+            for yy in y0..y1 {
+                let s_off = ((yy - gy) as usize * img_w + src_x0) * 4;
+                let d_off = yy as usize * dst_w + x0 as usize;
+                for (px, d) in img.data[s_off..s_off + span * 4]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(&mut dst[d_off..d_off + span])
+                {
+                    *d = (*d).max(px[3]);
+                }
+            }
+        }
+        cosmic_text::SwashContent::SubpixelMask => {
+            for yy in y0..y1 {
+                let s_off = ((yy - gy) as usize * img_w + src_x0) * 3;
+                let d_off = yy as usize * dst_w + x0 as usize;
+                for (px, d) in img.data[s_off..s_off + span * 3]
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .zip(&mut dst[d_off..d_off + span])
+                {
+                    let cov =
+                        ((u32::from(px[0]) + u32::from(px[1]) + u32::from(px[2]) + 1) / 3) as u8;
+                    *d = (*d).max(cov);
+                }
+            }
+        }
+    }
+}
+
+fn box_blur_horizontal(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    let denom = (radius * 2 + 1) as u32;
+    let half = denom / 2;
+    for y in 0..h {
+        let row = y * w;
+        let mut sum: u32 = 0;
+        for dx in 0..=radius {
+            let x_r = dx.min(w - 1);
+            sum += u32::from(src[row + x_r]);
+        }
+        sum += u32::from(src[row]) * (radius as u32);
+        for x in 0..w {
+            dst[row + x] = ((sum + half) / denom).min(255) as u8;
+            let remove_x = x.saturating_sub(radius);
+            let add_x = (x + radius + 1).min(w - 1);
+            sum = sum + u32::from(src[row + add_x]) - u32::from(src[row + remove_x]);
+        }
+    }
+}
+
+fn box_blur_vertical(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize) {
+    let denom = (radius * 2 + 1) as u32;
+    let half = denom / 2;
+    for x in 0..w {
+        let mut sum: u32 = 0;
+        for dy in 0..=radius {
+            let y_b = dy.min(h - 1);
+            sum += u32::from(src[y_b * w + x]);
+        }
+        sum += u32::from(src[x]) * (radius as u32);
+        for y in 0..h {
+            dst[y * w + x] = ((sum + half) / denom).min(255) as u8;
+            let remove_y = y.saturating_sub(radius);
+            let add_y = (y + radius + 1).min(h - 1);
+            sum = sum + u32::from(src[add_y * w + x]) - u32::from(src[remove_y * w + x]);
+        }
+    }
+}
+
+fn blit_swash_alpha_tint(
+    target: &mut TextRasterTarget<'_>,
+    pos: (i32, i32),
+    img: &cosmic_text::SwashImage,
+    color: cosmic_text::Color,
+    opacity: f32,
+) {
+    if matches!(img.content, cosmic_text::SwashContent::Color) {
+        // Tint color-emoji glyphs using their alpha channel so their shadow matches `color`.
+        let (gx, gy) = pos;
+        let img_w = img.placement.width as usize;
+        let img_h = img.placement.height as usize;
+        if img_w == 0 || img_h == 0 {
+            return;
+        }
+        let base_a = if opacity < 1.0 {
+            (f32::from(color.a()) * opacity).round() as u32
+        } else {
+            u32::from(color.a())
+        };
+        if base_a == 0 {
+            return;
+        }
+        let clip = target.clip;
+        let x0 = gx.max(clip.x).max(0);
+        let y0 = gy.max(clip.y).max(0);
+        let x1 = (gx + img_w as i32)
+            .min(clip.x + clip.width)
+            .min(target.width as i32);
+        let y1 = (gy + img_h as i32)
+            .min(clip.y + clip.height)
+            .min(target.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let src_x0 = (x0 - gx) as usize;
+        let span_w = (x1 - x0) as usize;
+        let dst_stride = target.width as usize * 4;
+        let dst_x0_byte = x0 as usize * 4;
+        let dst_x1_byte = x1 as usize * 4;
+        let gr = u32::from(color.r());
+        let gg = u32::from(color.g());
+        let gb = u32::from(color.b());
+        for yy in y0..y1 {
+            let s_off = ((yy - gy) as usize * img_w + src_x0) * 4;
+            let dst_off = yy as usize * dst_stride;
+            let src_row = img.data[s_off..s_off + span_w * 4].as_chunks::<4>().0;
+            let dst_row = target.dst[dst_off + dst_x0_byte..dst_off + dst_x1_byte]
+                .as_chunks_mut::<4>()
+                .0;
+            for (s, d) in src_row.iter().zip(dst_row) {
+                if s[3] == 0 {
+                    continue;
+                }
+                let sa = div255(u32::from(s[3]) * base_a);
+                if sa == 0 {
+                    continue;
+                }
+                let inv = 255 - sa;
+                d[0] = (div255(gr * sa) + div255(u32::from(d[0]) * inv)).min(255) as u8;
+                d[1] = (div255(gg * sa) + div255(u32::from(d[1]) * inv)).min(255) as u8;
+                d[2] = (div255(gb * sa) + div255(u32::from(d[2]) * inv)).min(255) as u8;
+                d[3] = (sa + div255(u32::from(d[3]) * inv)).min(255) as u8;
+            }
+        }
+    } else {
+        blit_swash_image(target, pos, img, color, opacity);
+    }
 }
 
 fn blit_solid_rect(

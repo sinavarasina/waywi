@@ -695,7 +695,7 @@ mod tests {
             dummy_slot(Some(ElementKey(1))),
             GeometrySlot::default(),
             LayoutSlot::default(),
-            RetainedVisual::Box(BoxStyle::default()),
+            RetainedVisual::from_box_style(BoxStyle::default()),
             None,
         );
         let id_a = arena.node_id(a);
@@ -713,7 +713,7 @@ mod tests {
             dummy_slot(Some(ElementKey(2))),
             GeometrySlot::default(),
             LayoutSlot::default(),
-            RetainedVisual::Box(BoxStyle::default()),
+            RetainedVisual::from_box_style(BoxStyle::default()),
             None,
         );
         let id_b = arena.node_id(b);
@@ -730,28 +730,28 @@ mod tests {
             dummy_slot(None),
             GeometrySlot::default(),
             LayoutSlot::default(),
-            RetainedVisual::Box(BoxStyle::default()),
+            RetainedVisual::from_box_style(BoxStyle::default()),
             None,
         );
         let c1 = arena.alloc(
             dummy_slot(None),
             GeometrySlot::default(),
             LayoutSlot::default(),
-            RetainedVisual::Box(BoxStyle::default()),
+            RetainedVisual::from_box_style(BoxStyle::default()),
             None,
         );
         let c2 = arena.alloc(
             dummy_slot(None),
             GeometrySlot::default(),
             LayoutSlot::default(),
-            RetainedVisual::Box(BoxStyle::default()),
+            RetainedVisual::from_box_style(BoxStyle::default()),
             None,
         );
         let gc = arena.alloc(
             dummy_slot(None),
             GeometrySlot::default(),
             LayoutSlot::default(),
-            RetainedVisual::Box(BoxStyle::default()),
+            RetainedVisual::from_box_style(BoxStyle::default()),
             None,
         );
 

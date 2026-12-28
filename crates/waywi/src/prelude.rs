@@ -42,14 +42,14 @@ pub use crate::input::{
     ScrollState, SliderState, TabletEvent, TabletId, TabletPadAxisSource, TabletPadEvent,
     TabletPadEventKind, TabletPadId, TabletToolAxes, TabletToolEvent, TabletToolEventKind,
     TabletToolId, TabletToolType, TextInputOutcome, TextInputState, TouchEvent, TouchPhase,
-    VirtualKeyState,
+    VirtualKeyState, VirtualListState,
 };
 pub use crate::render::{
-    Border, BorderSides, BoxShadow, BoxShadows, BoxStyle, Canvas, Color, Container, CornerRadius,
-    Dash, Element, Fill, GradientStop, IntoElement, LineCap, LineJoin, LinearGradient,
-    NormalizedPoint, Oklab, Painter, PathBuilder, PathOp, RadialGradient, RendererPreference,
-    StrokeStyle, canvas_el as canvas, column, container, grid, image, memo_el as memo, row, sprite,
-    stack, text, wrap,
+    BlendMode, Border, BorderSides, BoxDecorations, BoxShadow, BoxShadows, BoxStyle, Canvas, Color,
+    Container, CornerRadius, Dash, Element, Fill, GradientStop, IntoElement, LineCap, LineJoin,
+    LinearGradient, NormalizedPoint, Oklab, Outline, Painter, PathBuilder, PathOp, RadialGradient,
+    RendererPreference, StrokeStyle, canvas_el as canvas, column, container, grid, image,
+    memo_el as memo, row, sprite, stack, text, wrap,
 };
 pub use crate::sprite::{Fps, FpsExt, Frames, PlaybackMode, Sprite, SpriteFrame, SpriteSheet};
 pub use crate::subscription::{IntoSubscriptionKey, Subscription, SubscriptionKey, Subscriptions};
@@ -69,7 +69,7 @@ pub use crate::system::{
 };
 pub use crate::text::{
     Font, FontStyle, FontWeight, SharedStr, Text, TextAlign, TextBoundsMode, TextCursorMetrics,
-    TextLayoutOptions, TextOverflow, TextSelectionMetrics, TextSpan,
+    TextLayoutOptions, TextOverflow, TextSelectionMetrics, TextShadow, TextSpan,
 };
 pub use crate::timer::Timer;
 #[cfg(feature = "gamma-control")]

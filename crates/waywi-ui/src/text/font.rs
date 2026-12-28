@@ -1,4 +1,5 @@
 use waywi_core::color::Color;
+use waywi_core::geometry::{Bounds, LogicalPx};
 use waywi_core::shared_str::SharedStr;
 
 /// Font weight selection.
@@ -44,6 +45,8 @@ pub struct Font {
     pub weight: FontWeight,
     pub style: FontStyle,
     pub monospace: bool,
+    /// Enables OpenType tabular (fixed-width) numerals (`tnum`) when supported by the font.
+    pub tabular_nums: bool,
 }
 
 impl Font {
@@ -54,6 +57,7 @@ impl Font {
             weight: FontWeight::Normal,
             style: FontStyle::Normal,
             monospace: false,
+            tabular_nums: false,
         }
     }
 
@@ -64,6 +68,7 @@ impl Font {
             weight: FontWeight::Normal,
             style: FontStyle::Normal,
             monospace: true,
+            tabular_nums: false,
         }
     }
 
@@ -85,6 +90,85 @@ impl Font {
     pub const fn style(mut self, style: FontStyle) -> Self {
         self.style = style;
         self
+    }
+
+    /// Enables or disables OpenType tabular numerals (`tnum`) so changing digits keep constant
+    /// horizontal advance widths in clocks, timers, and numeric telemetry readouts.
+    #[must_use]
+    pub const fn tabular_nums(mut self, enabled: bool) -> Self {
+        self.tabular_nums = enabled;
+        self
+    }
+}
+
+/// Drop shadow rendered behind [`Text`](super::element::Text) glyphs.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextShadow {
+    pub offset_x: LogicalPx,
+    pub offset_y: LogicalPx,
+    pub blur_radius: LogicalPx,
+    pub color: Color,
+}
+
+impl TextShadow {
+    pub const NONE: Self = Self {
+        offset_x: LogicalPx::ZERO,
+        offset_y: LogicalPx::ZERO,
+        blur_radius: LogicalPx::ZERO,
+        color: Color::TRANSPARENT,
+    };
+
+    /// Creates a text drop shadow with `(offset_x, offset_y)`, `blur_radius`, and `color`.
+    #[inline]
+    #[must_use]
+    pub const fn new(
+        offset_x: LogicalPx,
+        offset_y: LogicalPx,
+        blur_radius: LogicalPx,
+        color: Color,
+    ) -> Self {
+        Self {
+            offset_x,
+            offset_y,
+            blur_radius,
+            color,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.color.a > 0
+            && (self.blur_radius.0 > 0.0 || self.offset_x.0 != 0.0 || self.offset_y.0 != 0.0)
+    }
+
+    /// Expands `bounds` to conservatively enclose the rendered text shadow (for dirty rects).
+    #[must_use]
+    pub fn expand_bounds(&self, bounds: Bounds) -> Bounds {
+        if !self.is_visible() {
+            return bounds;
+        }
+        let pad = self.blur_radius.0.max(0.0) + 1.0;
+        let sx = bounds.x.0 + self.offset_x.0 - pad;
+        let sy = bounds.y.0 + self.offset_y.0 - pad;
+        let sx2 = bounds.x.0 + bounds.width.0 + self.offset_x.0 + pad;
+        let sy2 = bounds.y.0 + bounds.height.0 + self.offset_y.0 + pad;
+        let min_x = bounds.x.0.min(sx);
+        let min_y = bounds.y.0.min(sy);
+        let max_x = (bounds.x.0 + bounds.width.0).max(sx2);
+        let max_y = (bounds.y.0 + bounds.height.0).max(sy2);
+        Bounds::new(
+            LogicalPx(min_x),
+            LogicalPx(min_y),
+            LogicalPx((max_x - min_x).max(0.0)),
+            LogicalPx((max_y - min_y).max(0.0)),
+        )
+    }
+}
+
+impl Default for TextShadow {
+    fn default() -> Self {
+        Self::NONE
     }
 }
 

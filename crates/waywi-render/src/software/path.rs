@@ -278,7 +278,7 @@ pub(crate) struct ShadowDrawParams {
     pub(crate) transform: tiny_skia::Transform,
 }
 
-/// Renders a soft layered drop shadow beneath `rect` on `tiny_skia::PixmapMut` without allocating
+/// Renders a soft layered outer or inset box shadow on `tiny_skia::PixmapMut` without allocating
 /// an intermediate blur pixmap.
 #[cfg(feature = "renderer-software")]
 pub(crate) fn draw_skia_box_shadow(
@@ -286,6 +286,10 @@ pub(crate) fn draw_skia_box_shadow(
     params: &ShadowDrawParams,
     mask: Option<&tiny_skia::Mask>,
 ) {
+    if params.shadow.inset {
+        draw_skia_inset_box_shadow(pixmap, params, mask);
+        return;
+    }
     let rect = params.rect;
     let corner_radius = params.corner_radius;
     let shadow = params.shadow;
@@ -357,6 +361,192 @@ pub(crate) fn draw_skia_box_shadow(
             pixmap.fill_path(&path, &paint, tiny_skia::FillRule::Winding, transform, mask);
         }
     }
+}
+
+#[cfg(feature = "renderer-software")]
+fn build_skia_outer_minus_cutout(
+    outer_wall: Bounds,
+    cutout: Bounds,
+    cutout_radius: CornerRadius,
+    scale: f32,
+) -> Option<tiny_skia::Path> {
+    let mut pb = tiny_skia::PathBuilder::new();
+    let ox = outer_wall.x.0 * scale;
+    let oy = outer_wall.y.0 * scale;
+    let ow = outer_wall.width.0 * scale;
+    let oh = outer_wall.height.0 * scale;
+    if ow <= 0.0 || oh <= 0.0 {
+        return None;
+    }
+    pb.move_to(ox, oy);
+    pb.line_to(ox + ow, oy);
+    pb.line_to(ox + ow, oy + oh);
+    pb.line_to(ox, oy + oh);
+    pb.close();
+
+    if cutout.width.0 > 0.0 && cutout.height.0 > 0.0 {
+        let cx = cutout.x.0 * scale;
+        let cy = cutout.y.0 * scale;
+        let cw = cutout.width.0 * scale;
+        let ch = cutout.height.0 * scale;
+        let [tl, tr, br, bl] = cutout_radius.clamped(
+            waywi_core::geometry::LogicalSize::new(cutout.width, cutout.height),
+            scale,
+        );
+        const K: f32 = 0.552_284_8;
+        pb.move_to(cx + tl, cy);
+        pb.line_to(cx + cw - tr, cy);
+        if tr > 0.0 {
+            pb.cubic_to(
+                cx + cw - tr + tr * K,
+                cy,
+                cx + cw,
+                cy + tr - tr * K,
+                cx + cw,
+                cy + tr,
+            );
+        }
+        pb.line_to(cx + cw, cy + ch - br);
+        if br > 0.0 {
+            pb.cubic_to(
+                cx + cw,
+                cy + ch - br + br * K,
+                cx + cw - br + br * K,
+                cy + ch,
+                cx + cw - br,
+                cy + ch,
+            );
+        }
+        pb.line_to(cx + bl, cy + ch);
+        if bl > 0.0 {
+            pb.cubic_to(
+                cx + bl - bl * K,
+                cy + ch,
+                cx,
+                cy + ch - bl + bl * K,
+                cx,
+                cy + ch - bl,
+            );
+        }
+        pb.line_to(cx, cy + tl);
+        if tl > 0.0 {
+            pb.cubic_to(cx, cy + tl - tl * K, cx + tl - tl * K, cy, cx + tl, cy);
+        }
+        pb.close();
+    }
+    pb.finish()
+}
+
+#[cfg(feature = "renderer-software")]
+fn draw_skia_inset_box_shadow(
+    pixmap: &mut tiny_skia::PixmapMut<'_>,
+    params: &ShadowDrawParams,
+    mask: Option<&tiny_skia::Mask>,
+) {
+    let rect = params.rect;
+    let corner_radius = params.corner_radius;
+    let shadow = params.shadow;
+    let scale = params.scale;
+    let opacity = params.opacity;
+    let transform = params.transform;
+    let base_color = shadow.color.with_opacity(opacity);
+    if base_color.a == 0 || rect.width.0 <= 0.0 || rect.height.0 <= 0.0 {
+        return;
+    }
+
+    let Some(clip_path) = build_rounded_rect_path(rect, corner_radius, scale) else {
+        return;
+    };
+    let mut inset_mask = if let Some(pm) = mask {
+        let mut cloned = pm.clone();
+        cloned.intersect_path(&clip_path, tiny_skia::FillRule::Winding, true, transform);
+        cloned
+    } else {
+        let Some(mut m) = tiny_skia::Mask::new(pixmap.width(), pixmap.height()) else {
+            return;
+        };
+        m.fill_path(&clip_path, tiny_skia::FillRule::Winding, true, transform);
+        m
+    };
+    let inset_mask_ref = Some(&inset_mask);
+
+    let spread = shadow.spread.0;
+    let blur = shadow.blur_radius.0.max(0.0);
+    let wall_pad = shadow.offset_x.0.abs() + shadow.offset_y.0.abs() + spread.abs() + blur + 4.0;
+    let outer_wall = Bounds::new(
+        LogicalPx(rect.x.0 - wall_pad),
+        LogicalPx(rect.y.0 - wall_pad),
+        LogicalPx(rect.width.0 + wall_pad * 2.0),
+        LogicalPx(rect.height.0 + wall_pad * 2.0),
+    );
+    let base_cutout = Bounds::new(
+        LogicalPx(rect.x.0 + shadow.offset_x.0 + spread),
+        LogicalPx(rect.y.0 + shadow.offset_y.0 + spread),
+        LogicalPx((rect.width.0 - spread * 2.0).max(0.0)),
+        LogicalPx((rect.height.0 - spread * 2.0).max(0.0)),
+    );
+
+    if blur <= 0.5 {
+        let rad = CornerRadius::new(
+            LogicalPx((corner_radius.top_left.0 - spread).max(0.0)),
+            LogicalPx((corner_radius.top_right.0 - spread).max(0.0)),
+            LogicalPx((corner_radius.bottom_right.0 - spread).max(0.0)),
+            LogicalPx((corner_radius.bottom_left.0 - spread).max(0.0)),
+        );
+        if let Some(path) = build_skia_outer_minus_cutout(outer_wall, base_cutout, rad, scale) {
+            let mut paint = tiny_skia::Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
+            paint.set_color_rgba8(base_color.r, base_color.g, base_color.b, base_color.a);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::EvenOdd,
+                transform,
+                inset_mask_ref,
+            );
+        }
+        return;
+    }
+
+    let steps: usize = ((blur * 0.5).ceil() as usize).clamp(3, 8);
+    let base_alpha = f32::from(base_color.a) / 255.0;
+    let per_step_alpha = 1.0 - (1.0 - base_alpha).powf(1.0 / steps as f32);
+    for i in (0..steps).rev() {
+        let t = (i as f32 + 0.5) / steps as f32;
+        let shrink = blur * t;
+        let weight = (-2.2 * t * t).exp();
+        let layer_a = (per_step_alpha * weight * 255.0).round().clamp(1.0, 255.0) as u8;
+        let layer_cutout = Bounds::new(
+            LogicalPx(base_cutout.x.0 + shrink),
+            LogicalPx(base_cutout.y.0 + shrink),
+            LogicalPx((base_cutout.width.0 - shrink * 2.0).max(0.0)),
+            LogicalPx((base_cutout.height.0 - shrink * 2.0).max(0.0)),
+        );
+        let rad = CornerRadius::new(
+            LogicalPx((corner_radius.top_left.0 - spread - shrink).max(0.0)),
+            LogicalPx((corner_radius.top_right.0 - spread - shrink).max(0.0)),
+            LogicalPx((corner_radius.bottom_right.0 - spread - shrink).max(0.0)),
+            LogicalPx((corner_radius.bottom_left.0 - spread - shrink).max(0.0)),
+        );
+        if let Some(path) = build_skia_outer_minus_cutout(outer_wall, layer_cutout, rad, scale) {
+            let mut paint = tiny_skia::Paint {
+                anti_alias: true,
+                ..Default::default()
+            };
+            paint.set_color_rgba8(base_color.r, base_color.g, base_color.b, layer_a);
+            pixmap.fill_path(
+                &path,
+                &paint,
+                tiny_skia::FillRule::EvenOdd,
+                transform,
+                inset_mask_ref,
+            );
+        }
+    }
+    // Keep `inset_mask` live through all draw calls above.
+    let _ = &mut inset_mask;
 }
 
 #[cfg(all(test, feature = "renderer-software"))]

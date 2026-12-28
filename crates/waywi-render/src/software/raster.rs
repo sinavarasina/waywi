@@ -3,7 +3,12 @@
 use std::collections::HashMap;
 
 use crate::asset::AssetCache;
-use crate::software::bitmap::draw_bitmap_region;
+#[cfg(feature = "renderer-software")]
+use crate::border::{
+    BorderFillRule, BorderPathSink, BorderRenderTarget, BorderStrokeTarget,
+    emit_box_border_centerlines, emit_box_borders, emit_box_outline, sanitize_dash_intervals,
+};
+use crate::software::bitmap::{BitmapPaintOpts, draw_bitmap_region};
 use crate::software::fast_path::{BlitSource, PixelTarget, fast_fill_rect_rgba};
 #[cfg(feature = "renderer-software")]
 use crate::software::path::{
@@ -11,15 +16,11 @@ use crate::software::path::{
 };
 use crate::software::{CachedCanvasPixmap, SoftwareRenderer};
 use waywi_core::asset::{ImageFilter, ImageFit};
-#[cfg(feature = "renderer-software")]
-use waywi_core::geometry::{Bounds, LogicalPx};
 use waywi_core::geometry::{LogicalSize, ScaleFactor};
 use waywi_ui::canvas::Painter;
 use waywi_ui::input::NodeId;
 use waywi_ui::reconcile::{DrawCommand, PaintPayload};
-#[cfg(feature = "renderer-software")]
-use waywi_ui::style::CornerRadius;
-use waywi_ui::style::Fill;
+use waywi_ui::style::{CornerRadius, Fill};
 
 #[cfg(feature = "text")]
 use crate::text::TextEngine;
@@ -63,6 +64,7 @@ impl SoftwareRenderer {
                     && style.corner_radius.is_zero()
                     && !style.border.is_visible()
                     && !style.shadows.is_visible()
+                    && style.outline().is_none_or(|o| !o.is_visible())
                 {
                     let eff_fill = solid.with_opacity(cmd.opacity);
                     let x = (cmd.local_rect.x.0 + cmd.affine.tx) * scale_f - tile.origin_x as f32;
@@ -88,7 +90,7 @@ impl SoftwareRenderer {
                         let mask_ref = tile.clip_mask;
 
                         for sh in style.shadows.as_slice() {
-                            if sh.is_visible() {
+                            if !sh.inset && sh.is_visible() {
                                 draw_skia_box_shadow(
                                     &mut pixmap,
                                     &ShadowDrawParams {
@@ -124,84 +126,238 @@ impl SoftwareRenderer {
                                 mask_ref,
                             );
                         }
-                        if let Some(b) = style.border.uniform() {
-                            let eff_b = b.color.with_opacity(cmd.opacity);
-                            if eff_b.a > 0 {
-                                let bw = b.width.0;
-                                // Inset stroke centerline by `bw * 0.5` to match GPU backend border bounds.
-                                let half = bw * 0.5;
-                                let inset = Bounds::new(
-                                    LogicalPx(cmd.local_rect.x.0 + half),
-                                    LogicalPx(cmd.local_rect.y.0 + half),
-                                    LogicalPx((cmd.local_rect.width.0 - bw).max(0.0)),
-                                    LogicalPx((cmd.local_rect.height.0 - bw).max(0.0)),
+
+                        for sh in style.shadows.as_slice() {
+                            if sh.inset && sh.is_visible() {
+                                draw_skia_box_shadow(
+                                    &mut pixmap,
+                                    &ShadowDrawParams {
+                                        rect: cmd.local_rect,
+                                        corner_radius: style.corner_radius,
+                                        shadow: *sh,
+                                        scale: scale_f,
+                                        opacity: cmd.opacity,
+                                        transform: skia_transform,
+                                    },
+                                    mask_ref,
                                 );
-                                if let Some(border_path) =
-                                    build_rounded_rect_path(inset, style.corner_radius, scale_f)
+                            }
+                        }
+
+                        let has_outline = style.outline().is_some_and(|o| o.is_visible());
+                        if style.border.is_visible() || has_outline {
+                            struct SkiaBorderTarget<'a, 'b> {
+                                pixmap: &'a mut tiny_skia::PixmapMut<'b>,
+                                scale: f32,
+                                transform: tiny_skia::Transform,
+                                mask: Option<&'a tiny_skia::Mask>,
+                                pb: tiny_skia::PathBuilder,
+                            }
+
+                            impl BorderPathSink for SkiaBorderTarget<'_, '_> {
+                                fn move_to(&mut self, x: f32, y: f32) {
+                                    self.pb.move_to(x * self.scale, y * self.scale);
+                                }
+
+                                fn line_to(&mut self, x: f32, y: f32) {
+                                    self.pb.line_to(x * self.scale, y * self.scale);
+                                }
+
+                                fn cubic_to(
+                                    &mut self,
+                                    cx1: f32,
+                                    cy1: f32,
+                                    cx2: f32,
+                                    cy2: f32,
+                                    x: f32,
+                                    y: f32,
+                                ) {
+                                    self.pb.cubic_to(
+                                        cx1 * self.scale,
+                                        cy1 * self.scale,
+                                        cx2 * self.scale,
+                                        cy2 * self.scale,
+                                        x * self.scale,
+                                        y * self.scale,
+                                    );
+                                }
+
+                                fn close(&mut self) {
+                                    self.pb.close();
+                                }
+                            }
+
+                            impl BorderRenderTarget for SkiaBorderTarget<'_, '_> {
+                                fn begin_path(&mut self) {
+                                    self.pb = tiny_skia::PathBuilder::new();
+                                }
+
+                                fn fill(
+                                    &mut self,
+                                    color: waywi_core::color::Color,
+                                    rule: BorderFillRule,
+                                ) {
+                                    let pb = std::mem::replace(
+                                        &mut self.pb,
+                                        tiny_skia::PathBuilder::new(),
+                                    );
+                                    if let Some(path) = pb.finish() {
+                                        let mut paint = tiny_skia::Paint::default();
+                                        paint.set_color_rgba8(color.r, color.g, color.b, color.a);
+                                        paint.anti_alias = true;
+                                        let fill_rule = match rule {
+                                            BorderFillRule::Winding => tiny_skia::FillRule::Winding,
+                                            BorderFillRule::EvenOdd => tiny_skia::FillRule::EvenOdd,
+                                        };
+                                        self.pixmap.fill_path(
+                                            &path,
+                                            &paint,
+                                            fill_rule,
+                                            self.transform,
+                                            self.mask,
+                                        );
+                                    }
+                                }
+                            }
+
+                            if style.border.is_visible() {
+                                if let Some(dash) = style.border_dash()
+                                    && let Some((intervals, dash_offset)) =
+                                        sanitize_dash_intervals(dash, scale_f)
                                 {
-                                    let mut paint = tiny_skia::Paint::default();
-                                    paint.set_color_rgba8(eff_b.r, eff_b.g, eff_b.b, eff_b.a);
-                                    paint.anti_alias = true;
-                                    let stroke = tiny_skia::Stroke {
-                                        width: bw * scale_f,
-                                        ..Default::default()
+                                    struct SkiaDashedBorderTarget<'a, 'b> {
+                                        pixmap: &'a mut tiny_skia::PixmapMut<'b>,
+                                        scale: f32,
+                                        transform: tiny_skia::Transform,
+                                        mask: Option<&'a tiny_skia::Mask>,
+                                        intervals: Vec<f32>,
+                                        dash_offset: f32,
+                                        pb: tiny_skia::PathBuilder,
+                                    }
+
+                                    impl BorderPathSink for SkiaDashedBorderTarget<'_, '_> {
+                                        fn move_to(&mut self, x: f32, y: f32) {
+                                            self.pb.move_to(x * self.scale, y * self.scale);
+                                        }
+
+                                        fn line_to(&mut self, x: f32, y: f32) {
+                                            self.pb.line_to(x * self.scale, y * self.scale);
+                                        }
+
+                                        fn cubic_to(
+                                            &mut self,
+                                            cx1: f32,
+                                            cy1: f32,
+                                            cx2: f32,
+                                            cy2: f32,
+                                            x: f32,
+                                            y: f32,
+                                        ) {
+                                            self.pb.cubic_to(
+                                                cx1 * self.scale,
+                                                cy1 * self.scale,
+                                                cx2 * self.scale,
+                                                cy2 * self.scale,
+                                                x * self.scale,
+                                                y * self.scale,
+                                            );
+                                        }
+
+                                        fn close(&mut self) {
+                                            self.pb.close();
+                                        }
+                                    }
+
+                                    impl BorderStrokeTarget for SkiaDashedBorderTarget<'_, '_> {
+                                        fn begin_path(&mut self) {
+                                            self.pb = tiny_skia::PathBuilder::new();
+                                        }
+
+                                        fn stroke(
+                                            &mut self,
+                                            width: f32,
+                                            color: waywi_core::color::Color,
+                                        ) {
+                                            let pb = std::mem::replace(
+                                                &mut self.pb,
+                                                tiny_skia::PathBuilder::new(),
+                                            );
+                                            if let Some(path) = pb.finish() {
+                                                let mut paint = tiny_skia::Paint::default();
+                                                paint.set_color_rgba8(
+                                                    color.r, color.g, color.b, color.a,
+                                                );
+                                                paint.anti_alias = true;
+                                                let stroke = tiny_skia::Stroke {
+                                                    width: (width * self.scale).max(0.5),
+                                                    dash: tiny_skia::StrokeDash::new(
+                                                        self.intervals.clone(),
+                                                        self.dash_offset,
+                                                    ),
+                                                    ..Default::default()
+                                                };
+                                                self.pixmap.stroke_path(
+                                                    &path,
+                                                    &paint,
+                                                    &stroke,
+                                                    self.transform,
+                                                    self.mask,
+                                                );
+                                            }
+                                        }
+                                    }
+
+                                    let mut dashed_target = SkiaDashedBorderTarget {
+                                        pixmap: &mut pixmap,
+                                        scale: scale_f,
+                                        transform: skia_transform,
+                                        mask: mask_ref,
+                                        intervals,
+                                        dash_offset,
+                                        pb: tiny_skia::PathBuilder::new(),
                                     };
-                                    pixmap.stroke_path(
-                                        &border_path,
-                                        &paint,
-                                        &stroke,
-                                        skia_transform,
-                                        mask_ref,
+                                    emit_box_border_centerlines(
+                                        cmd.local_rect,
+                                        style.corner_radius,
+                                        &style.border,
+                                        cmd.opacity,
+                                        &mut dashed_target,
+                                    );
+                                } else {
+                                    let mut border_target = SkiaBorderTarget {
+                                        pixmap: &mut pixmap,
+                                        scale: scale_f,
+                                        transform: skia_transform,
+                                        mask: mask_ref,
+                                        pb: tiny_skia::PathBuilder::new(),
+                                    };
+                                    emit_box_borders(
+                                        cmd.local_rect,
+                                        style.corner_radius,
+                                        &style.border,
+                                        cmd.opacity,
+                                        &mut border_target,
                                     );
                                 }
                             }
-                        } else if style.border.is_visible() {
-                            let r = cmd.local_rect;
-                            let [top, right, bottom, left] = style.border.sides();
-                            let sides = [
-                                (top, Bounds::new(r.x, r.y, r.width, top.width)),
-                                (
-                                    right,
-                                    Bounds::new(
-                                        LogicalPx(r.x.0 + r.width.0 - right.width.0),
-                                        r.y,
-                                        right.width,
-                                        r.height,
-                                    ),
-                                ),
-                                (
-                                    bottom,
-                                    Bounds::new(
-                                        r.x,
-                                        LogicalPx(r.y.0 + r.height.0 - bottom.width.0),
-                                        r.width,
-                                        bottom.width,
-                                    ),
-                                ),
-                                (left, Bounds::new(r.x, r.y, left.width, r.height)),
-                            ];
-                            for (side, rect) in sides {
-                                if !side.is_visible() {
-                                    continue;
-                                }
-                                let eff_b = side.color.with_opacity(cmd.opacity);
-                                if eff_b.a == 0 {
-                                    continue;
-                                }
-                                if let Some(path) =
-                                    build_rounded_rect_path(rect, CornerRadius::ZERO, scale_f)
-                                {
-                                    let mut paint = tiny_skia::Paint::default();
-                                    paint.set_color_rgba8(eff_b.r, eff_b.g, eff_b.b, eff_b.a);
-                                    paint.anti_alias = true;
-                                    pixmap.fill_path(
-                                        &path,
-                                        &paint,
-                                        tiny_skia::FillRule::Winding,
-                                        skia_transform,
-                                        mask_ref,
-                                    );
-                                }
+
+                            if let Some(outline) = style.outline()
+                                && outline.is_visible()
+                            {
+                                let mut outline_target = SkiaBorderTarget {
+                                    pixmap: &mut pixmap,
+                                    scale: scale_f,
+                                    transform: skia_transform,
+                                    mask: mask_ref,
+                                    pb: tiny_skia::PathBuilder::new(),
+                                };
+                                emit_box_outline(
+                                    cmd.local_rect,
+                                    style.corner_radius,
+                                    outline,
+                                    cmd.opacity,
+                                    &mut outline_target,
+                                );
                             }
                         }
                     }
@@ -222,6 +378,7 @@ impl SoftwareRenderer {
                 underline,
                 strikethrough,
                 letter_spacing,
+                shadow,
             } => {
                 #[cfg(feature = "text")]
                 {
@@ -244,7 +401,7 @@ impl SoftwareRenderer {
                             align: *align,
                             bounds_mode: *bounds_mode,
                             overflow: *overflow,
-                            max_lines: *max_lines,
+                            max_lines: max_lines.map(std::num::NonZeroUsize::get),
                             spans: spans.as_deref(),
                             underline: *underline,
                             strikethrough: *strikethrough,
@@ -252,6 +409,7 @@ impl SoftwareRenderer {
                         },
                         wrap_to_width: *wrap_to_width,
                         scale,
+                        shadow: *shadow,
                     };
                     text_engine.draw_text_premultiplied_rgba(
                         &mut text_target,
@@ -280,6 +438,7 @@ impl SoftwareRenderer {
                         underline,
                         strikethrough,
                         letter_spacing,
+                        shadow,
                         frame_seq,
                     );
                 }
@@ -289,6 +448,8 @@ impl SoftwareRenderer {
                 fit,
                 filter,
                 source_rect,
+                tint,
+                corner_radius,
                 ..
             } => {
                 let Some(decoded) = assets.get(asset.id) else {
@@ -308,8 +469,12 @@ impl SoftwareRenderer {
                         full_h: decoded.height,
                         src_rect,
                     },
-                    *fit,
-                    *filter,
+                    BitmapPaintOpts {
+                        fit: *fit,
+                        filter: *filter,
+                        tint: *tint,
+                        corner_radius: *corner_radius,
+                    },
                     &mut self.scratch_sprite_cell,
                 );
             }
@@ -332,8 +497,12 @@ impl SoftwareRenderer {
                                 full_h: *pre_h,
                                 src_rect: (0, 0, *pre_w, *pre_h),
                             },
-                            ImageFit::Fill,
-                            ImageFilter::Bilinear,
+                            BitmapPaintOpts {
+                                fit: ImageFit::Fill,
+                                filter: ImageFilter::Bilinear,
+                                tint: None,
+                                corner_radius: CornerRadius::ZERO,
+                            },
                             &mut self.scratch_sprite_cell,
                         );
                         return;
@@ -364,8 +533,12 @@ impl SoftwareRenderer {
                             full_h: px_h,
                             src_rect: (0, 0, px_w, px_h),
                         },
-                        ImageFit::Fill,
-                        ImageFilter::Bilinear,
+                        BitmapPaintOpts {
+                            fit: ImageFit::Fill,
+                            filter: ImageFilter::Bilinear,
+                            tint: None,
+                            corner_radius: CornerRadius::ZERO,
+                        },
                         &mut self.scratch_sprite_cell,
                     );
                     self.scratch_canvas = scratch;
@@ -435,8 +608,12 @@ impl SoftwareRenderer {
                             full_h: px_h,
                             src_rect: (0, 0, px_w, px_h),
                         },
-                        ImageFit::Fill,
-                        ImageFilter::Bilinear,
+                        BitmapPaintOpts {
+                            fit: ImageFit::Fill,
+                            filter: ImageFilter::Bilinear,
+                            tint: None,
+                            corner_radius: CornerRadius::ZERO,
+                        },
                         &mut self.scratch_sprite_cell,
                     );
                 }
