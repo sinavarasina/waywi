@@ -75,8 +75,8 @@ impl TextEngine {
 
         let clamped_opacity = opacity.clamp(0.0, 1.0);
         let text_color = cosmic_text::Color::rgba(color.r, color.g, color.b, color.a);
-        let ox = (origin.0 * scale_f).round() as i32 + cached.draw_offset_px.0;
-        let oy = (origin.1 * scale_f).round() as i32 + cached.draw_offset_px.1;
+        let ox = ((origin.0 * scale_f).round() as i32).saturating_add(cached.draw_offset_px.0);
+        let oy = ((origin.1 * scale_f).round() as i32).saturating_add(cached.draw_offset_px.1);
 
         if params.shadow.is_visible() {
             let shadow = params.shadow;
@@ -99,8 +99,12 @@ impl TextEngine {
                         if let Some(image) =
                             swash_cache.get_image(font_system, physical_glyph.cache_key)
                         {
-                            let gx = sh_ox + physical_glyph.x + image.placement.left;
-                            let gy = sh_oy + physical_glyph.y - image.placement.top;
+                            let gx = sh_ox
+                                .saturating_add(physical_glyph.x)
+                                .saturating_add(image.placement.left);
+                            let gy = sh_oy
+                                .saturating_add(physical_glyph.y)
+                                .saturating_sub(image.placement.top);
                             blit_swash_alpha_tint(
                                 target,
                                 (gx, gy),
@@ -146,8 +150,12 @@ impl TextEngine {
                 let physical_glyph = glyph.physical((0.0, run.line_y), 1.0);
                 let glyph_color = glyph.color_opt.unwrap_or(text_color);
                 if let Some(image) = swash_cache.get_image(font_system, physical_glyph.cache_key) {
-                    let gx = ox + physical_glyph.x + image.placement.left;
-                    let gy = oy + physical_glyph.y - image.placement.top;
+                    let gx = ox
+                        .saturating_add(physical_glyph.x)
+                        .saturating_add(image.placement.left);
+                    let gy = oy
+                        .saturating_add(physical_glyph.y)
+                        .saturating_sub(image.placement.top);
                     blit_swash_image(target, (gx, gy), image, glyph_color, clamped_opacity);
                 }
             }
@@ -186,11 +194,38 @@ impl cosmic_text::Renderer for DecorationRectBlitter<'_, '_> {
         }
         blit_solid_rect(
             self.target,
-            (self.ox + x, self.oy + y),
+            (self.ox.saturating_add(x), self.oy.saturating_add(y)),
             (w, h),
             self.color_override.unwrap_or(color),
             self.opacity,
         );
+    }
+
+    fn glyph(&mut self, _physical_glyph: cosmic_text::PhysicalGlyph, _color: cosmic_text::Color) {}
+}
+
+struct DecorationBoundsMeasurer {
+    ox: i32,
+    oy: i32,
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+}
+
+impl cosmic_text::Renderer for DecorationBoundsMeasurer {
+    fn rectangle(&mut self, x: i32, y: i32, w: u32, h: u32, _color: cosmic_text::Color) {
+        if w == 0 || h == 0 {
+            return;
+        }
+        let gx = self.ox.saturating_add(x);
+        let gy = self.oy.saturating_add(y);
+        let w_i = i32::try_from(w).unwrap_or(i32::MAX);
+        let h_i = i32::try_from(h).unwrap_or(i32::MAX);
+        self.min_x = self.min_x.min(gx);
+        self.min_y = self.min_y.min(gy);
+        self.max_x = self.max_x.max(gx.saturating_add(w_i));
+        self.max_y = self.max_y.max(gy.saturating_add(h_i));
     }
 
     fn glyph(&mut self, _physical_glyph: cosmic_text::PhysicalGlyph, _color: cosmic_text::Color) {}
@@ -211,17 +246,20 @@ impl cosmic_text::Renderer for AlphaDecorationBlitter<'_> {
         if w == 0 || h == 0 {
             return;
         }
-        let gx = self.ox + x - self.base_x;
-        let gy = self.oy + y - self.base_y;
-        let x0 = gx.max(0) as usize;
-        let y0 = gy.max(0) as usize;
-        let x1 = (gx + w as i32).min(self.width as i32).max(0) as usize;
-        let y1 = (gy + h as i32).min(self.height as i32).max(0) as usize;
-        for yy in y0..y1 {
+        let gx = self.ox.saturating_add(x).saturating_sub(self.base_x);
+        let gy = self.oy.saturating_add(y).saturating_sub(self.base_y);
+        let w_i = i32::try_from(w).unwrap_or(i32::MAX);
+        let h_i = i32::try_from(h).unwrap_or(i32::MAX);
+        let x0 = gx.max(0);
+        let y0 = gy.max(0);
+        let x1 = gx.saturating_add(w_i).min(self.width as i32);
+        let y1 = gy.saturating_add(h_i).min(self.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        for yy in (y0 as usize)..(y1 as usize) {
             let row = yy * self.width;
-            for xx in x0..x1 {
-                self.buf[row + xx] = 255;
-            }
+            self.buf[row + x0 as usize..row + x1 as usize].fill(255);
         }
     }
 
@@ -253,7 +291,18 @@ fn draw_blurred_text_shadow(
         return;
     }
 
-    let radius = (blur_px.ceil() as i32).clamp(1, MAX_TEXT_SHADOW_BLUR_PX as i32);
+    let clip = target.clip;
+    let clip_x0 = clip.x.max(0);
+    let clip_y0 = clip.y.max(0);
+    let clip_x1 = clip.x.saturating_add(clip.width).min(target.width as i32);
+    let clip_y1 = clip.y.saturating_add(clip.height).min(target.height as i32);
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+        return;
+    }
+
+    // 3-pass separable box blur with radius `box_r` spreads ink by `3 * box_r` pixels.
+    let box_r = ((blur_px * 0.5).round() as usize).clamp(1, MAX_TEXT_SHADOW_BLUR_PX as usize);
+    let pad = (box_r * 3) as i32;
     let (sh_ox, sh_oy) = origin;
 
     let mut min_x = i32::MAX;
@@ -267,39 +316,58 @@ fn draw_blurred_text_shadow(
                 && img.placement.width > 0
                 && img.placement.height > 0
             {
-                let gx = sh_ox + physical.x + img.placement.left;
-                let gy = sh_oy + physical.y - img.placement.top;
+                let gx = sh_ox
+                    .saturating_add(physical.x)
+                    .saturating_add(img.placement.left);
+                let gy = sh_oy
+                    .saturating_add(physical.y)
+                    .saturating_sub(img.placement.top);
+                let w_i = i32::try_from(img.placement.width).unwrap_or(i32::MAX);
+                let h_i = i32::try_from(img.placement.height).unwrap_or(i32::MAX);
                 min_x = min_x.min(gx);
                 min_y = min_y.min(gy);
-                max_x = max_x.max(gx + img.placement.width as i32);
-                max_y = max_y.max(gy + img.placement.height as i32);
+                max_x = max_x.max(gx.saturating_add(w_i));
+                max_y = max_y.max(gy.saturating_add(h_i));
             }
+        }
+        if !run.decorations.is_empty() {
+            let mut measurer = DecorationBoundsMeasurer {
+                ox: sh_ox,
+                oy: sh_oy,
+                min_x,
+                min_y,
+                max_x,
+                max_y,
+            };
+            cosmic_text::render_decoration(&mut measurer, &run, color);
+            min_x = measurer.min_x;
+            min_y = measurer.min_y;
+            max_x = measurer.max_x;
+            max_y = measurer.max_y;
         }
     }
     if min_x >= max_x || min_y >= max_y {
         return;
     }
 
-    let clip = target.clip;
-    let clip_x0 = clip.x.max(0);
-    let clip_y0 = clip.y.max(0);
-    let clip_x1 = (clip.x + clip.width).min(target.width as i32);
-    let clip_y1 = (clip.y + clip.height).min(target.height as i32);
-    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+    let bx0 = min_x.saturating_sub(pad).max(clip_x0.saturating_sub(pad));
+    let by0 = min_y.saturating_sub(pad).max(clip_y0.saturating_sub(pad));
+    let bx1 = max_x.saturating_add(pad).min(clip_x1.saturating_add(pad));
+    let by1 = max_y.saturating_add(pad).min(clip_y1.saturating_add(pad));
+    let draw_x0 = bx0.max(clip_x0);
+    let draw_y0 = by0.max(clip_y0);
+    let draw_x1 = bx1.min(clip_x1);
+    let draw_y1 = by1.min(clip_y1);
+    if bx1 <= bx0 || by1 <= by0 || draw_x1 <= draw_x0 || draw_y1 <= draw_y0 {
         return;
     }
 
-    let pad = radius;
-    let bx0 = (min_x - pad).max(clip_x0 - pad);
-    let by0 = (min_y - pad).max(clip_y0 - pad);
-    let bx1 = (max_x + pad).min(clip_x1 + pad);
-    let by1 = (max_y + pad).min(clip_y1 + pad);
-    if bx1 <= bx0 || by1 <= by0 {
+    let Ok(bw) = usize::try_from(i64::from(bx1) - i64::from(bx0)) else {
         return;
-    }
-
-    let bw = (bx1 - bx0) as usize;
-    let bh = (by1 - by0) as usize;
+    };
+    let Ok(bh) = usize::try_from(i64::from(by1) - i64::from(by0)) else {
+        return;
+    };
     let Some(len) = bw.checked_mul(bh) else {
         return;
     };
@@ -316,8 +384,14 @@ fn draw_blurred_text_shadow(
         for glyph in run.glyphs {
             let physical = glyph.physical((0.0, run.line_y), 1.0);
             if let Some(img) = swash_cache.get_image(font_system, physical.cache_key) {
-                let gx = sh_ox + physical.x + img.placement.left - bx0;
-                let gy = sh_oy + physical.y - img.placement.top - by0;
+                let gx = sh_ox
+                    .saturating_add(physical.x)
+                    .saturating_add(img.placement.left)
+                    .saturating_sub(bx0);
+                let gy = sh_oy
+                    .saturating_add(physical.y)
+                    .saturating_sub(img.placement.top)
+                    .saturating_sub(by0);
                 stamp_swash_alpha(scratch_a, bw, bh, gx, gy, img);
             }
         }
@@ -336,7 +410,6 @@ fn draw_blurred_text_shadow(
     }
 
     // 3-pass separable box blur closely approximates a Gaussian kernel in O(W * H).
-    let box_r = ((blur_px * 0.5).round() as usize).clamp(1, MAX_TEXT_SHADOW_BLUR_PX as usize);
     for _ in 0..3 {
         box_blur_horizontal(scratch_a, scratch_b, bw, bh, box_r);
         box_blur_vertical(scratch_b, scratch_a, bw, bh, box_r);
@@ -346,14 +419,11 @@ fn draw_blurred_text_shadow(
     let gg = u32::from(color.g());
     let gb = u32::from(color.b());
     let dst_stride = target.width as usize * 4;
-    let draw_x0 = bx0.max(clip_x0);
-    let draw_y0 = by0.max(clip_y0);
-    let draw_x1 = bx1.min(clip_x1);
-    let draw_y1 = by1.min(clip_y1);
+    let span = (draw_x1 - draw_x0) as usize;
+    let src_col = (draw_x0 - bx0) as usize;
 
     for yy in draw_y0..draw_y1 {
-        let src_row = (yy - by0) as usize * bw + (draw_x0 - bx0) as usize;
-        let span = (draw_x1 - draw_x0) as usize;
+        let src_row = (yy - by0) as usize * bw + src_col;
         let dst_off = yy as usize * dst_stride + draw_x0 as usize * 4;
         let dst_row = target.dst[dst_off..dst_off + span * 4]
             .as_chunks_mut::<4>()
@@ -399,8 +469,8 @@ fn stamp_swash_alpha(
     }
     let x0 = gx.max(0);
     let y0 = gy.max(0);
-    let x1 = (gx + img_w as i32).min(dst_w as i32);
-    let y1 = (gy + img_h as i32).min(dst_h as i32);
+    let x1 = gx.saturating_add(img_w as i32).min(dst_w as i32);
+    let y1 = gy.saturating_add(img_h as i32).min(dst_h as i32);
     if x1 <= x0 || y1 <= y0 {
         return;
     }
@@ -517,11 +587,13 @@ fn blit_swash_alpha_tint(
         let clip = target.clip;
         let x0 = gx.max(clip.x).max(0);
         let y0 = gy.max(clip.y).max(0);
-        let x1 = (gx + img_w as i32)
-            .min(clip.x + clip.width)
+        let x1 = gx
+            .saturating_add(img_w as i32)
+            .min(clip.x.saturating_add(clip.width))
             .min(target.width as i32);
-        let y1 = (gy + img_h as i32)
-            .min(clip.y + clip.height)
+        let y1 = gy
+            .saturating_add(img_h as i32)
+            .min(clip.y.saturating_add(clip.height))
             .min(target.height as i32);
         if x1 <= x0 || y1 <= y0 {
             return;
@@ -579,13 +651,17 @@ fn blit_solid_rect(
         return;
     }
     let clip = target.clip;
+    let w_i = i32::try_from(w).unwrap_or(i32::MAX);
+    let h_i = i32::try_from(h).unwrap_or(i32::MAX);
     let x0 = gx.max(clip.x).max(0);
     let y0 = gy.max(clip.y).max(0);
-    let x1 = (gx + w as i32)
-        .min(clip.x + clip.width)
+    let x1 = gx
+        .saturating_add(w_i)
+        .min(clip.x.saturating_add(clip.width))
         .min(target.width as i32);
-    let y1 = (gy + h as i32)
-        .min(clip.y + clip.height)
+    let y1 = gy
+        .saturating_add(h_i)
+        .min(clip.y.saturating_add(clip.height))
         .min(target.height as i32);
     if x1 <= x0 || y1 <= y0 {
         return;
@@ -640,11 +716,13 @@ fn blit_swash_image(
     let clip = target.clip;
     let x0 = gx.max(clip.x).max(0);
     let y0 = gy.max(clip.y).max(0);
-    let x1 = (gx + img_w as i32)
-        .min(clip.x + clip.width)
+    let x1 = gx
+        .saturating_add(img_w as i32)
+        .min(clip.x.saturating_add(clip.width))
         .min(target.width as i32);
-    let y1 = (gy + img_h as i32)
-        .min(clip.y + clip.height)
+    let y1 = gy
+        .saturating_add(img_h as i32)
+        .min(clip.y.saturating_add(clip.height))
         .min(target.height as i32);
     if x1 <= x0 || y1 <= y0 {
         return;

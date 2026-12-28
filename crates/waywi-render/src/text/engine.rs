@@ -653,4 +653,224 @@ mod tests {
         // Distinct cache entries must be stored for proportional vs tabular shaping keys.
         assert!(engine.buffer_cache.len() >= 2);
     }
+
+    #[test]
+    fn blurred_text_shadow_tile_clip_decorations_and_extreme_coords() {
+        let mut engine = TextEngine::new();
+        let font = Font::sans();
+        let content = SharedStr::from("H");
+        let style = TextMeasureStyle {
+            font_size: LogicalPx(24.0),
+            line_height_multiplier: 1.25,
+            max_width: None,
+            font: &font,
+            align: TextAlign::Left,
+            bounds_mode: TextBoundsMode::Typographic,
+            overflow: TextOverflow::Clip,
+            max_lines: None,
+            spans: None,
+            underline: false,
+            strikethrough: false,
+            letter_spacing: LogicalPx::ZERO,
+        };
+        let blur_shadow =
+            TextShadow::new(LogicalPx(4.0), LogicalPx(4.0), LogicalPx(8.0), Color::BLUE);
+
+        // 1. Shadow placed strictly inside the margin right outside clip_x1 / clip_y1 and clip_x0 / clip_y0:
+        //    previously triggered `draw_x1 <= draw_x0` underflow and `span * 4` overflow.
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        for clip in [
+            BufferRect {
+                x: 0,
+                y: 0,
+                width: 10,
+                height: 64,
+            },
+            BufferRect {
+                x: 54,
+                y: 0,
+                width: 10,
+                height: 64,
+            },
+            BufferRect {
+                x: 0,
+                y: 0,
+                width: 64,
+                height: 6,
+            },
+            BufferRect {
+                x: 0,
+                y: 58,
+                width: 64,
+                height: 6,
+            },
+        ] {
+            buf.fill(0);
+            let mut target = TextRasterTarget {
+                dst: &mut buf,
+                width: 64,
+                height: 64,
+                clip,
+            };
+            engine.draw_text_premultiplied_rgba(
+                &mut target,
+                (24.0, 20.0),
+                TextDrawParams {
+                    content: &content,
+                    style,
+                    wrap_to_width: false,
+                    scale: ScaleFactor::ONE,
+                    shadow: blur_shadow,
+                },
+                Color::TRANSPARENT,
+                1.0,
+                1,
+            );
+        }
+
+        // 2. Tile-boundary split equivalence: rendering blurred shadow across two adjacent clips
+        //    must match a single full-buffer pass pixel-for-pixel (no seam at x = 24).
+        let mut full_buf = vec![0u8; 64 * 64 * 4];
+        {
+            let mut target = TextRasterTarget {
+                dst: &mut full_buf,
+                width: 64,
+                height: 64,
+                clip: BufferRect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                },
+            };
+            engine.draw_text_premultiplied_rgba(
+                &mut target,
+                (16.0, 16.0),
+                TextDrawParams {
+                    content: &content,
+                    style,
+                    wrap_to_width: false,
+                    scale: ScaleFactor::ONE,
+                    shadow: blur_shadow,
+                },
+                Color::TRANSPARENT,
+                1.0,
+                2,
+            );
+        }
+        let mut split_buf = vec![0u8; 64 * 64 * 4];
+        for clip in [
+            BufferRect {
+                x: 0,
+                y: 0,
+                width: 24,
+                height: 64,
+            },
+            BufferRect {
+                x: 24,
+                y: 0,
+                width: 40,
+                height: 64,
+            },
+        ] {
+            let mut target = TextRasterTarget {
+                dst: &mut split_buf,
+                width: 64,
+                height: 64,
+                clip,
+            };
+            engine.draw_text_premultiplied_rgba(
+                &mut target,
+                (16.0, 16.0),
+                TextDrawParams {
+                    content: &content,
+                    style,
+                    wrap_to_width: false,
+                    scale: ScaleFactor::ONE,
+                    shadow: blur_shadow,
+                },
+                Color::TRANSPARENT,
+                1.0,
+                3,
+            );
+        }
+        assert_eq!(
+            full_buf, split_buf,
+            "blurred text shadow split across tile boundary must match single-pass render"
+        );
+
+        // 3. Underlined whitespace with blurred shadow must include decoration bounds and render ink.
+        let spaces = SharedStr::from("   ");
+        let underlined_style = TextMeasureStyle {
+            underline: true,
+            ..style
+        };
+        let mut deco_buf = vec![0u8; 64 * 64 * 4];
+        {
+            let mut target = TextRasterTarget {
+                dst: &mut deco_buf,
+                width: 64,
+                height: 64,
+                clip: BufferRect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                },
+            };
+            engine.draw_text_premultiplied_rgba(
+                &mut target,
+                (8.0, 12.0),
+                TextDrawParams {
+                    content: &spaces,
+                    style: underlined_style,
+                    wrap_to_width: false,
+                    scale: ScaleFactor::ONE,
+                    shadow: blur_shadow,
+                },
+                Color::TRANSPARENT,
+                1.0,
+                4,
+            );
+        }
+        assert!(
+            deco_buf.as_chunks::<4>().0.iter().any(|p| p[3] > 0),
+            "underlined whitespace with blurred shadow must render blurred decoration shadow"
+        );
+
+        // 4. Far off-screen coordinates must never overflow or panic.
+        for origin in [
+            (-1e7_f32, 1e7_f32),
+            (1e7_f32, -1e7_f32),
+            (1e12_f32, 1e12_f32),
+        ] {
+            buf.fill(0);
+            let mut target = TextRasterTarget {
+                dst: &mut buf,
+                width: 64,
+                height: 64,
+                clip: BufferRect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                },
+            };
+            engine.draw_text_premultiplied_rgba(
+                &mut target,
+                origin,
+                TextDrawParams {
+                    content: &content,
+                    style,
+                    wrap_to_width: false,
+                    scale: ScaleFactor::ONE,
+                    shadow: blur_shadow,
+                },
+                Color::WHITE,
+                1.0,
+                5,
+            );
+            assert!(buf.iter().all(|&b| b == 0));
+        }
+    }
 }

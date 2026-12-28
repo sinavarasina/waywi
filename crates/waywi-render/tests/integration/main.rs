@@ -464,6 +464,20 @@ fn image_tint_and_corner_radius_render_accurately() {
         &assets,
     );
     assert!(invisible.iter().all(|&b| b == 0));
+
+    // 3. Rounded image with zero-width box or off-tile position never leaks unclipped pixels.
+    let zero_box = render_single_element_with_assets(
+        16,
+        16,
+        ScaleFactor::ONE,
+        Image::new(asset)
+            .width(LogicalPx(0.0))
+            .height(LogicalPx(16.0))
+            .corner_radius(CornerRadius::all(LogicalPx(4.0)))
+            .into(),
+        &assets,
+    );
+    assert!(zero_box.iter().all(|&b| b == 0));
 }
 
 #[cfg(all(feature = "renderer-software", feature = "text"))]

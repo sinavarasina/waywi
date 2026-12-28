@@ -507,13 +507,14 @@ impl GpuTextureCache {
         let scale_f = scale.as_f32();
         let base = ((font_size.0 * scale_f) * 0.45).ceil().clamp(4.0, 32.0);
         let extra = if shadow.is_visible() {
-            ((shadow.offset_x.0.abs().max(shadow.offset_y.0.abs()) + shadow.blur_radius.0.max(0.0))
+            ((shadow.offset_x.0.abs().max(shadow.offset_y.0.abs())
+                + shadow.blur_radius.0.max(0.0) * 1.5)
                 * scale_f)
                 .ceil()
         } else {
             0.0
         };
-        (base + extra).clamp(4.0, 96.0) as u32
+        (base + extra).clamp(4.0, 128.0) as u32
     }
 
     #[cfg(feature = "text")]
@@ -823,6 +824,6 @@ mod tests {
             ScaleFactor::ONE,
             TextShadow::new(LogicalPx(6.0), LogicalPx(8.0), LogicalPx(4.0), Color::BLACK),
         );
-        assert_eq!(with_shadow, 18);
+        assert_eq!(with_shadow, 20);
     }
 }

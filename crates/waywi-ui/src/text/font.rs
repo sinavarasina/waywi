@@ -139,6 +139,9 @@ impl TextShadow {
     #[must_use]
     pub fn is_visible(&self) -> bool {
         self.color.a > 0
+            && self.offset_x.0.is_finite()
+            && self.offset_y.0.is_finite()
+            && self.blur_radius.0.is_finite()
             && (self.blur_radius.0 > 0.0 || self.offset_x.0 != 0.0 || self.offset_y.0 != 0.0)
     }
 
@@ -148,7 +151,8 @@ impl TextShadow {
         if !self.is_visible() {
             return bounds;
         }
-        let pad = self.blur_radius.0.max(0.0) + 1.0;
+        // 3-pass separable box blur with radius `round(blur * 0.5)` spreads up to ~1.5 * blur.
+        let pad = self.blur_radius.0.max(0.0) * 1.5 + 2.0;
         let sx = bounds.x.0 + self.offset_x.0 - pad;
         let sy = bounds.y.0 + self.offset_y.0 - pad;
         let sx2 = bounds.x.0 + bounds.width.0 + self.offset_x.0 + pad;
@@ -277,5 +281,40 @@ impl From<String> for TextSpan {
 impl From<SharedStr> for TextSpan {
     fn from(s: SharedStr) -> Self {
         Self::new(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_shadow_rejects_non_finite_values_and_expands_bounds_for_blur_reach() {
+        let nan_shadow = TextShadow::new(
+            LogicalPx(f32::NAN),
+            LogicalPx(2.0),
+            LogicalPx(4.0),
+            Color::BLACK,
+        );
+        let inf_shadow = TextShadow::new(
+            LogicalPx(0.0),
+            LogicalPx(0.0),
+            LogicalPx(f32::INFINITY),
+            Color::BLACK,
+        );
+        assert!(!nan_shadow.is_visible());
+        assert!(!inf_shadow.is_visible());
+
+        let rect = Bounds::from_xywh(10.0, 20.0, 50.0, 16.0);
+        assert_eq!(nan_shadow.expand_bounds(rect), rect);
+
+        let valid = TextShadow::new(LogicalPx(4.0), LogicalPx(6.0), LogicalPx(8.0), Color::BLACK);
+        assert!(valid.is_visible());
+        let expanded = valid.expand_bounds(rect);
+        // pad = 8.0 * 1.5 + 2.0 = 14.0
+        assert!((expanded.x.0 - 0.0).abs() < 1e-4);
+        assert!((expanded.y.0 - 12.0).abs() < 1e-4);
+        assert!((expanded.width.0 - 78.0).abs() < 1e-4);
+        assert!((expanded.height.0 - 44.0).abs() < 1e-4);
     }
 }
