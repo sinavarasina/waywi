@@ -3,8 +3,9 @@
 use proptest::prelude::*;
 use waywi_system::{
     ByteSize, DataRate, FreqUnit, PipeWireNodeProps, SystemProviders, VCP_LUMINANCE,
-    classify_pipewire_node, decode_ddc_vcp_reply, encode_ddc_get_vcp, encode_ddc_set_vcp,
-    parse_process_cgroup,
+    cgroup_path_is_ancestor, classify_pipewire_node, common_cgroup_path, decode_ddc_vcp_reply,
+    encode_ddc_get_vcp, encode_ddc_set_vcp, parse_parent_pid, parse_process_cgroup,
+    parse_process_stat,
 };
 
 #[test]
@@ -58,5 +59,25 @@ proptest! {
     #[test]
     fn cgroup_parser_never_panics_on_arbitrary_input(text in "\\PC{0,512}") {
         let _cg = parse_process_cgroup(42, &text);
+    }
+
+    #[test]
+    fn process_stat_parsers_never_panic_on_arbitrary_input(text in "\\PC{0,512}") {
+        let _stat = parse_process_stat(&text);
+        let _ppid = parse_parent_pid(&text);
+    }
+
+    #[test]
+    fn cgroup_path_helpers_preserve_symmetry_and_reflexivity(
+        a in "/[a-z0-9._/-]{0,64}",
+        b in "/[a-z0-9._/-]{0,64}",
+    ) {
+        prop_assert!(cgroup_path_is_ancestor(&a, &a));
+        prop_assert!(cgroup_path_is_ancestor("/", &a));
+        let common_ab = common_cgroup_path(&a, &b).expect("valid slash-prefixed paths");
+        let common_ba = common_cgroup_path(&b, &a).expect("valid slash-prefixed paths");
+        prop_assert_eq!(&common_ab, &common_ba);
+        prop_assert!(cgroup_path_is_ancestor(&common_ab, &a));
+        prop_assert!(cgroup_path_is_ancestor(&common_ab, &b));
     }
 }
