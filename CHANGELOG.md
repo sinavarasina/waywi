@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [0.4.4] - 2026-12-28
+
+### Fixed
+- **Software text shadow tile clipping, blur reach, & bitmap clip bounds (`render`, `ui`)**:
+  - Fixed a slice/arithmetic overflow (`span * 4`) in `draw_blurred_text_shadow` when a blurred text shadow fell strictly inside the outer tile padding margin (`draw_x1 <= draw_x0 || draw_y1 <= draw_y0`), moving the clip overlap check ahead of scratch allocation, glyph stamping, and blur passes.
+  - Matched software blur padding (`3 * box_r`), GPU text quad padding (`text_quad_padding_px`), and `TextShadow::expand_bounds` to the full 3-pass separable box blur reach, eliminating tile-boundary blur seams.
+  - Included text decoration (`underline`/`strikethrough`) bounds in blurred text shadow rasterization, hardened text rasterization against `i32` coordinate overflows on far off-screen origins, rejected non-finite `TextShadow` values in `TextShadow::is_visible()`, and added early-return clip checks for empty or off-tile clipped bitmaps in `SoftwareRenderer`.
+
 ## [0.4.3] - 2026-12-28
 
 ### Breaking Changes
